@@ -6,6 +6,8 @@ of DSP program/data that came from Creative's files. This rewrites every such va
 files, so the sequence can be shipped and replayed with the user's own copy of the files:
     @S:k:f    = word k of catalog section S; program words: (file word & ~reloc mask) | f   (f = relocation fields)
                                              data words:    (file word + f) mod 2^32        (f = relocation delta)
+    @S:k:^x   = program word k of section S XOR x: the driver's own patch of a word it placed there before (operand
+                fields outside the relocation mask; the EAX load's 581, 2026-11-22)
 Values that are not file content (fill, zeros, pointer tables, descriptors, parameters, core registers) stay
 literal. The catalog (#SEC lines) names each section by file / module header offset / section index / part (XY =
 interleaved X/Y pairs -> parts X and Y). Files are identified by SHA-256 (#FILE lines).
@@ -128,6 +130,7 @@ def make(full, out, paths):
                 index[part][w].append((e, k))
     rows = load_rows(full)
     owner = {}                                       # (part, word address) -> (entry, k)
+    loaded = {}                                      # program word address -> (entry, k) of the word really loaded there
     out_vals = [None] * len(rows)                    # token per row (None = keep literal)
     stats = collections.Counter()
     i = 0
@@ -177,11 +180,22 @@ def make(full, out, paths):
                         owner[(part, start_w + k, wa[q][1] if gp_part else 0)] = (e, k)
             own = owner.get(okey(q))
             f = word_ref(cat[own[0]], own[1], vals[q]) if own else None
+            ld = loaded.get(wa[q][0]) if part == 'prog' else None
+            if f is None and ld and vals[q] not in FILLS and not vals[q] & ~ms.MASK25:
+                f = word_ref(cat[ld[0]], ld[1], vals[q])
+                own = ld
+                if f is None:
+                    f = f"^{vals[q] ^ cat[ld[0]][3][ld[1]]:x}"	# the driver's patch of a word it already placed
             if f is not None:
-                out_vals[i + q] = f"@{own[0]}:{own[1]}:{f:x}"
-                stats[f'{part} ref'] += 1
+                fs = f if isinstance(f, str) else f"{f:x}"
+                out_vals[i + q] = f"@{own[0]}:{own[1]}:{fs}"
+                stats[f'{part} ' + ('patch' if isinstance(f, str) else 'ref')] += 1
+                if part == 'prog' and not isinstance(f, str):
+                    loaded[wa[q][0]] = own
             else:
                 stats[f'{part} literal' + (' fill' if vals[q] in FILLS else '')] += 1
+                if part == 'prog':
+                    loaded.pop(wa[q][0], None)
             q += 1
         i = j
     with open(out, 'w') as fo:
@@ -199,7 +213,8 @@ def make(full, out, paths):
     print(f"  => program words left literal (not fill): {lit_code}")
 
 
-def resolve(seq, root):
+def open_seq(seq, root):
+    """(catalog entries by #SEC number, the unresolved rows) of a sequence, with the user's own driver files"""
     meta_files, secs, rows = {}, {}, []
     for line in open(seq):
         if line.startswith('#FILE'):
@@ -220,16 +235,21 @@ def resolve(seq, root):
     if set(meta_files) - set(files):
         sys.exit(f"fw_seq: no matching copy (SHA-256) of {sorted(set(meta_files) - set(files))} under {root}")
     cat = {c[0]: c for c in catalog(files)}
-    entries = {e: cat[k] for e, k in secs.items()}
-    out = []
-    for t, a, v, b in rows:
-        if v.startswith('@'):
-            e, k, f = v[1:].split(':')
-            val = word_val(entries[int(e)], int(k), int(f, 16))
-        else:
-            val = int(v, 16)
-        out.append((float(t), int(a, 16), val, b))
-    return out
+    return {e: cat[k] for e, k in secs.items()}, rows
+
+
+def value(entries, v):
+    """a value of a sequence or of a recipe's control: a literal, or a reference into the driver files (see above)"""
+    if not v.startswith('@'):
+        return int(v, 16)
+    e, k, f = v[1:].split(':')
+    return (entries[int(e)][3][int(k)] ^ int(f[1:], 16) if f[0] == '^' else
+            word_val(entries[int(e)], int(k), int(f, 16)))
+
+
+def resolve(seq, root):
+    entries, rows = open_seq(seq, root)
+    return [(float(t), int(a, 16), value(entries, v), b) for t, a, v, b in rows]
 
 
 def main():

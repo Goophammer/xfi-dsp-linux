@@ -31,6 +31,7 @@ struct hw20k1 {
 
 static u32 hw_read_20kx(struct hw *hw, u32 reg);
 static void hw_write_20kx(struct hw *hw, u32 reg, u32 data);
+static void hw_write_20kx_raw(struct hw *hw, u32 reg, u32 data);
 static u32 hw_read_pci(struct hw *hw, u32 reg);
 static void hw_write_pci(struct hw *hw, u32 reg, u32 data);
 
@@ -1920,6 +1921,56 @@ static irqreturn_t ct_20k1_interrupt(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+/*
+ * Switch every sample rate converter off (SRCCTL state 0), raw. A converter left running by an earlier driver keeps
+ * fetching its loop; once its transport is gone (unload, or transport off at probe) that fetch faults, and on the
+ * playback converter a fault seems to leave it running past its loop until a power-off (2026-11-20: IOMMU fault at
+ * 0x1b7ec40 = inside converter 220's loop, then playback stuck; hypothesis, not proven). So: converters off first,
+ * then the transport.
+ */
+static void hw_srcs_off(struct hw *hw)
+{
+	for (u32 n = 0; n < 256; n++)
+		hw_write_20kx_raw(hw, SRCCTL + n * 0x100, 0);
+	udelay(100);
+}
+
+/*
+ * The tank (the DSP's delay-line engine) keeps its scan entries across reloads and PCI PM resets. Enabled again (GCTL_ET) before
+ * the transport has a page table, it fetched a tank address at once: an IOMMU fault ~90 ms after the probe (2026-11-25, mode
+ * switch test: 3 of 6 probes, addresses 0x12b500/0x125de0/0x14a8a0, all in the tank range), which the PCIe-to-PCI bridge returns
+ * to the card as a Target Abort (card <TAbort+, bridge >TAbort+); once it left the card's transport dead (no host DMA: playback and
+ * recording 0 frames, card-internal converters running) until the next reload. Windows clears the scan entries 20 times (and the
+ * scan data once) before it sets GCTL_ET. Raw: also under Windows mode's freeze.
+ */
+static void hw_tank_scan_clear(struct hw *hw)
+{
+	for (int k = 0; k < 20; k++)
+		for (u32 a = TKSCCTL_START; a <= TKSCCTL_END; a += 4) {
+			hw_write_20kx_raw(hw, a, 0);
+			hw_write_20kx_raw(hw, a - TKSCCTL_START + TKSCADR_START, 0);
+		}
+	for (u32 a = TKSCDATAX_START; a <= TKSCDATAX_END; a += 4)
+		hw_write_20kx_raw(hw, a, 0);
+}
+
+/* the tank off (GCTL_ET) and its scan entries cleared: before the transport goes off (unload, probe) */
+static void hw_tank_off(struct hw *hw)
+{
+	u32 gctl = hw_read_20kx(hw, GCTL);
+
+	if (gctl != 0xffffffff)
+		hw_write_20kx_raw(hw, GCTL, gctl & ~GCTL_ET);
+	udelay(100);
+	hw_tank_scan_clear(hw);
+}
+
+/* for the restarts of Windows mode's start (ct_winmode.c) */
+void ct20k1_srcs_off(struct hw *hw)
+{
+	hw_srcs_off(hw);
+}
+
 static int hw_card_start(struct hw *hw)
 {
 	int err;
@@ -1966,6 +2017,13 @@ static int hw_card_start(struct hw *hw)
 		hw->card->sync_irq = hw->irq;
 	}
 
+	/* A driver before us may have left the card's transport running on ITS page table (the card keeps its state across
+	 * reloads and PCI PM resets): with bus mastering back on, the card walked that freed table at once = a burst of
+	 * IOMMU faults at every probe (2026-11-20, probetrace: TRNCTL 0xbff00017, PTPAL = the old table). Converters, then
+	 * transport off first; hw_trn_init turns the transport on again on our own table. Raw: Windows mode's freeze must not drop it. */
+	hw_srcs_off(hw);
+	hw_tank_off(hw);
+	hw_write_20kx_raw(hw, TRNCTL, 0x00);
 	pci_set_master(pci);
 
 	return 0;
@@ -1982,12 +2040,15 @@ static int hw_card_stop(struct hw *hw)
 {
 	unsigned int data;
 
-	/* disable transport bus master and queueing of request */
-	hw_write_20kx(hw, TRNCTL, 0x00);
+	/* disable transport bus master and queueing of request. Raw: also in Windows mode, whose freeze drops normal
+	 * writes - with them this stopped nothing on unload (2026-11-20). The converters first (hw_srcs_off). */
+	hw_srcs_off(hw);
+	hw_tank_off(hw);
+	hw_write_20kx_raw(hw, TRNCTL, 0x00);
 
 	/* disable pll */
 	data = hw_read_20kx(hw, PLLCTL);
-	hw_write_20kx(hw, PLLCTL, (data & (~(0x0F<<12))));
+	hw_write_20kx_raw(hw, PLLCTL, (data & (~(0x0F<<12))));
 
 	return 0;
 }
@@ -2037,7 +2098,8 @@ static int hw_card_init(struct hw *hw, struct card_conf *info)
 	if (err < 0)
 		return err;
 
-	/* Enable audio ring */
+	/* Enable audio ring - the tank's scan entries cleared first, as Windows does (hw_tank_scan_clear) */
+	hw_tank_scan_clear(hw);
 	gctl = hw_read_20kx(hw, GCTL);
 	set_field(&gctl, GCTL_EAC, 1);
 	set_field(&gctl, GCTL_DBP, 1);
@@ -2285,6 +2347,42 @@ void ct20k1_dac_mute(struct hw *hw, unsigned int how)
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(vol); i++)
 		codec_write_raw(hw, DAC_DEV, vol[i], 0x00);
+}
+
+/*
+ * The codecs' reset line (SB073x: GPIO bit 1) around the clock switch of a 4x (Entertainment) start, as Windows does it: low 10 ms before the PLL write,
+ * high after it, then the codecs' setup. Without it the I2S receivers give the mic's converters no samples on about half the starts (2026-11-24: mic
+ * good on 48 of 48 starts with the reset, 18 of 36 without). A reset clears the DAC's registers: all of hw_dac_init's are written again, with the
+ * power-down first, or it starts by itself in the wrong format and pops.
+ */
+void ct20k1_codec_reset(struct hw *hw, bool low, unsigned int dac_how)
+{
+	static const u8 mix[] = { 0x06, 0x09, 0x0C, 0x0F };
+	u32 v;
+
+	if (hw->model != CTSB073X)	/* measured on SB073x only */
+		return;
+	v = hw_read_20kx(hw, GPIO);
+	if (v == 0xffffffff)
+		return;
+	if (low) {
+		hw_write_20kx_raw(hw, GPIO, v & ~2u);
+		usleep_range(10000, 11000);
+		return;
+	}
+	hw_write_20kx_raw(hw, GPIO, v | 2);
+	usleep_range(100, 150);
+	ct20k1_codec_write(hw, DAC_DEV, DAC_MODE1, 0x80);	/* + power-down while muted */
+	ct20k1_codec_write(hw, DAC_DEV, 0x02, 0x10);		/* the sound format */
+	for (unsigned int i = 0; i < ARRAY_SIZE(mix); i++)
+		ct20k1_codec_write(hw, DAC_DEV, mix[i], 0x24);	/* the firmware sets its rate at the end of the start */
+	if (dac_how)
+		ct20k1_dac_mute(hw, dac_how);
+	/* Windows' setup of the ADC after this reset; the mic is selected at the end (ct20k1_mic_select) */
+	ct20k1_codec_write(hw, 0x001a0080, 0x16, 0x26);
+	ct20k1_codec_write(hw, 0x001a0080, 0x18, 0x0a);
+	ct20k1_codec_write(hw, 0x001a0080, 0x2b, 0x01);
+	ct20k1_codec_write(hw, 0x001a0080, 0x1c, 0xcf);
 }
 
 void ct20k1_auto_mute(struct hw *hw, bool enabled)

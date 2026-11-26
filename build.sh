@@ -1,8 +1,8 @@
 #!/bin/bash
 # build.sh - build the X-Fi DSP driver and firmware on THIS computer (no root needed).
 #   ./build.sh               driver (src/snd-ctxfi.ko) + every mode's firmware (firmware/xfi20k1-dsp-<mode>.bin):
-#                            gamehp, ent and ent51 - the tray app switches between them
-#   ./build.sh ent51         driver + only the firmwares named (gamehp, ent, ent51)
+#                            hp, ent and ent51 - the tray app switches between them
+#   ./build.sh ent51         driver + only the firmwares named (hp, ent, ent51)
 # Needs: Creative's installer or the two Creative driver files in creative/ (see INSTALL.md), python3, make, gcc, kernel headers.
 set -eu
 [ "$(id -u)" != 0 ] || { echo "run ./build.sh WITHOUT sudo (as root it leaves root-owned files in this folder)"; exit 1; }
@@ -10,13 +10,14 @@ cd "$(dirname "$(readlink -f "$0")")"
 MODES=()
 for a in "$@"; do
 	case "$a" in
-	gamehp|ent|ent51) MODES+=("$a") ;;
-	hp71) MODES+=(gamehp) ;;	# its old name
-	all) MODES=(gamehp ent ent51) ;;	# the default anyway
+	hp|ent|ent51) MODES+=("$a") ;;
+	enthp) MODES+=(hp) ;;	# its name until 2026-11-25
+	gamehp|hp71) echo "the Game mode $a was dropped (2026-11-25): building hp"; MODES+=(hp) ;;
+	all) MODES=(hp ent ent51) ;;	# the default anyway
 	*) sed -n '2,6p' "$0"; exit 1 ;;
 	esac
 done
-[ ${#MODES[@]} -gt 0 ] || MODES=(gamehp ent ent51)
+[ ${#MODES[@]} -gt 0 ] || MODES=(hp ent ent51)
 need() { command -v "$1" >/dev/null || { echo "missing: $1 ($2)"; exit 1; }; }
 need python3 "install python3"
 need make "install make (package: make / build-essential)"
@@ -41,7 +42,7 @@ while read -r name size sum; do
 	if [ -z "$f" ]; then echo "  MISSING: creative/$name"; ok=0; continue; fi
 	got=$(sha256sum "$f" | cut -d' ' -f1)
 	if [ "$got" = "$sum" ]; then echo "  ok: $f"; else echo "  WRONG VERSION: $f (sha256 $got, need $sum, size $size)"; ok=0; fi
-done < <(grep '^#FILE' recipes/gamehp/winmode_seq.txt | cut -d' ' -f2-)
+done < <(grep '^#FILE' recipes/hp/winmode_seq.txt | cut -d' ' -f2-)
 [ $ok = 1 ] || { echo "Put the right files into creative/ (INSTALL.md, step 1) and run ./build.sh again."; exit 1; }
 
 echo "== building the driver for kernel $(uname -r)"

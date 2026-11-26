@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 import cmath
 import math
@@ -19,11 +20,16 @@ import math
 from PyQt6.QtCore import QPointF, QProcess, QRectF, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDial, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout,
-                             QMenu, QPushButton, QRadioButton, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
+                             QMenu, QPushButton, QRadioButton, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QInputDialog, QMessageBox)
 
 CARD = 'XFi'
 CONF = os.path.expanduser('~/.config/xfi-dsp/settings.json')
 SOURCE_CTL = 'DSP Recording Source'
+CMSS_CTL = 'DSP CMSS-3D Playback Switch'
+CMSS_LEVEL = 'DSP CMSS-3D Level Playback Volume'	# ent, hp: Creative's Stereo Envelopment slider, 0 = Front, 100 = Surround
+CMSS_MODE = 'DSP CMSS-3D Mode'		# XP-based 5.1 (2026-11-25): Xpand / Surround on the card; CMSS_LEVEL is then Xpand's level and
+CMSS_SURR = 'DSP CMSS-3D Surround Level Playback Volume'	# this one Surround's: the tray shows one slider for the mode that is on (cmss_*)
+WUH_LEVEL = 'DSP What U Hear Level Capture Volume'	# hp: before the recorder, 0..60 = -30..0 dB
 LEVEL_CTL = 'DSP Mic Capture Volume'	# the mic's level, also PipeWire's input volume
 BOOST_CTL = 'DSP Mic Boost Capture Volume'	# the input chip's gain, in dB
 MASTER_CTL = 'DSP Master Playback Volume'	# the taskbar volume
@@ -36,8 +42,31 @@ BANK_CTL = 'DSP EQ Custom Bank'			# hidden (iface CARD): the EQ bank computed he
 TONE_ENTRIES = ('Bass -', 'Bass +', 'Treble -', 'Treble +', 'Bass + Treble +')	# old fixed entries (in firmwares of
 # 2026-11-09 only), replaced by the Bass/Treble sliders: a saved one is converted
 EQ_SETTINGS = 'EQ'				# settings.json: the EQ page (custom bands, Bass, Treble, level)
-NOT_SAVED = (LEVEL_CTL, MASTER_CTL, UPMIX_AMOUNT, UPMIX_MODE)	# PipeWire / xfi_upmix.sh (per mode) remember these
+NOT_SAVED = (LEVEL_CTL, MASTER_CTL, UPMIX_AMOUNT, UPMIX_MODE,	# PipeWire / xfi_upmix.sh (per mode) remember these
+             'DSP Voice Effect')				# always Off after a start: no surprise voice in a call
 PORTS = {'Mic': 'xfi-dsp-mic', 'What U Hear': 'xfi-dsp-wuh'}
+EAX_CTL = 'DSP EAX Preset'		# hp: console presets and EAX 2.0 rooms on music
+EAX_SWITCH = 'DSP EAX Playback Switch'
+EAX_LEVEL = 'DSP EAX Level Playback Volume'
+EAX_AUDIO, EAX_MIC = 'DSP EAX Audio Playback Switch', 'DSP EAX Mic Playback Switch'
+EAX_REC, EAX_REC_LEVEL = 'DSP EAX Recording Playback Switch', 'DSP EAX Recording Level Playback Volume'
+VOICE_CTL, VOICE_LEVEL = 'DSP Voice Effect', 'DSP Voice Level Playback Volume'	# hp: effects on the mic
+VOICE_FREQ = 'DSP Voice Frequency Playback Volume'
+VOICE_MON, VOICE_REC = 'DSP Voice Monitor Playback Switch', 'DSP Voice Recording Playback Switch'
+VOICE_NAMES = {'Pitch': 'Pitch shifter', 'Frequency': 'Frequency shifter', 'Ring': 'Ring modulator', 'Morpher': 'Vocal morpher',
+               'AutoWah': 'Auto wah', 'EQ': 'Parametric EQ'}
+VOICE_SET = 'voice'		# settings.json: {effect: {setting: slider position}} of the effects whose words are computed here (VOICE_SLIDERS)
+VOICE_PRESETS = 'voice_presets'	# settings.json: {name: {'effect', 'ctl': {control: position}, 'set': {setting: position}, 'level'}} - the user's own
+VOICE_ZERO = 100		# the frequency slider's 0 Hz
+VOICE_TIP = {VOICE_MON: 'With Mic Monitor on you hear yourself with the effect, instead of your plain voice',
+             VOICE_REC: 'Recordings, calls and Discord get your voice with the effect only, not your plain voice'}
+EAX_TIP = {EAX_REC: 'Your voice is recorded with the room: calls and Discord hear it too.\n'
+                    'The card has one reverb: with \'Apply to PC audio\' on, the echo of what the PC plays is recorded too,\n'
+                    'and you hear the echo of your voice. Untick \'Apply to PC audio\' to avoid both.',
+           EAX_REC_LEVEL: 'How strong the room is in the recording (your voice itself does not change)'}
+EAX_RAW = 'DSP EAX Custom Room'	# hidden (iface CARD): the words of an edited room, computed here
+EAX_CUSTOM = 'eax_room'		# settings.json: {'custom': bool, 'base': preset, 'room': {...}}
+EAX_USER = 'eax_presets'	# settings.json (per mode): {name: {'base': preset, 'room': {...}}} - the user's own rooms (Save... in the EAX tab)
 BR_CTL = 'DSP Bass Redirection Playback Switch'		# speaker modes (ent51): the sub's crossover, gain and level
 XOVER_CTL = 'DSP Crossover Frequency'	# 10..200 Hz, one state per Hz
 SUBGAIN_CTL = 'DSP Subwoofer Gain Playback Switch'
@@ -45,7 +74,9 @@ SUBLEVEL_CTL = 'DSP Subwoofer Level Playback Volume'
 
 
 SWITCH = '/usr/local/sbin/xfi-dsp-mode'	# root helper (pkexec; polkit rule from the installer: no password)
-MODES = [('gamehp', 'Game, headphones (7.1 in)'), ('ent', 'Entertainment, stereo speakers'),
+# the modes the tray switches between. gamehp (Game, headphones) was dropped 2026-11-25 (hp replaces it); a gamehp firmware that
+# is still loaded (an old install, a test) is still recognised (loaded_mode, OUT_MAP) and keeps its saved settings
+MODES = [('hp', 'Headphones/stereo (7.1 downmix)'), ('ent', 'Entertainment, stereo speakers'),
          ('ent51', 'Entertainment, 5.1 speakers')]
 
 
@@ -59,7 +90,8 @@ def installed_modes():
 SHARE = '/usr/local/share/xfi-dsp'	# the installer's copy of xfi_dsp_install.sh / xfi_profile.sh (src/)
 PSET = os.path.expanduser('~/.local/share/xfi-dsp/xfi-dsp.conf')	# PipeWire profile set, its channel layout per mode
 OUT_MAP = {'gamehp': 'front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right',
-           'ent': 'left,right', 'ent51': 'front-left,front-right,front-center,lfe,rear-left,rear-right'}
+           'ent': 'left,right', 'hp': 'front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right',
+           'ent51': 'front-left,front-right,front-center,lfe,rear-left,rear-right'}
 UPMIX_OFF = os.path.expanduser('~/.config/pipewire/client.conf.d/xfi-dsp-upmix.conf')	# ent51 only
 
 
@@ -78,6 +110,8 @@ def loaded_mode(ctls):
     """the mode of the firmware that is running, from its controls (the installed one may differ: xfi_test.sh)"""
     if BR_CTL in ctls:
         return 'ent51'
+    if EAX_CTL in ctls:
+        return 'hp'
     if 'DSP EAX Playback Volume' in ctls:
         return 'gamehp'
     return 'ent'
@@ -88,7 +122,8 @@ def loaded_mode(ctls):
 LAYOUT = [
     ('Master', MASTER_CTL, 'Master Volume', None),
     ('Output', 'DSP Auto Mute Speakers Playback Switch', 'Mute speakers when headphones are plugged in', None),
-    ('Effects', 'DSP CMSS-3D Playback Switch', 'CMSS-3D', 'DSP CMSS-3D Level Playback Volume'),
+    ('Effects', CMSS_CTL, 'CMSS-3D', CMSS_LEVEL),
+    ('Effects', CMSS_MODE, 'CMSS-3D mode', None),
     ('Effects', UPMIX_CTL, 'Stereo Envelopment', UPMIX_AMOUNT),
     ('Effects', 'DSP Crystalizer Playback Switch', 'Crystalizer', 'DSP Crystalizer Level Playback Volume'),
     ('Effects', 'DSP SVM Playback Switch', 'SVM', None),
@@ -97,16 +132,33 @@ LAYOUT = [
     ('Effects', BR_CTL, 'Bass Redirection', XOVER_CTL),
     ('Effects', 'DSP Subwoofer Gain Playback Switch', 'Subwoofer +15 dB', None),
     ('Effects', 'DSP Subwoofer Level Playback Volume', 'Subwoofer Level', None),
+    ('EAX', EAX_SWITCH, 'EAX', None),
+    ('EAX', EAX_CTL, 'Preset', EAX_LEVEL),
+    ('EAX', 'DSP EAX Audio Playback Switch', 'Apply to PC audio', None),
+    ('EAX', 'DSP EAX Mic Playback Switch', 'Apply to Mic Monitor', None),
+    ('EAX', EAX_REC, 'Apply to recording', EAX_REC_LEVEL),
+    ('Voice', VOICE_CTL, 'Effect', VOICE_LEVEL),
+    ('Voice', 'DSP Voice Pitch Playback Volume', 'Pitch', None),
+    ('Voice', VOICE_FREQ, 'Shift', None),
+    ('Voice', 'DSP Voice Ring Playback Volume', 'Frequency', None),
+    ('Voice', 'DSP Voice Ring Waveform', 'Waveform', None),
+    ('Voice', 'DSP Voice Morpher A', 'From', None),
+    ('Voice', 'DSP Voice Morpher B', 'To', None),
+    ('Voice', 'DSP Voice Morpher Rate Playback Volume', 'Speed', None),
+    ('Voice', VOICE_MON, 'Apply to Mic Monitor', None),
+    ('Voice', VOICE_REC, 'Apply to recording', None),
     ('EQ', EQ_CTL, 'Preset', 'DSP EQ Level Playback Volume'),
     ('Microphone', LEVEL_CTL, 'Mic Level', None),
     ('Microphone', BOOST_CTL, 'Mic Boost', None),
+    ('Microphone', WUH_LEVEL, 'What U Hear level', None),
     ('Microphone', 'DSP Mic Monitor Playback Switch', 'Mic Monitor', None),
     ('Microphone', 'DSP EAX Playback Volume', 'EAX', None),
     ('Microphone', 'DSP Mic Environment Playback Volume', 'Mic FX', None),
 ]
-TABS = ['Effects', 'EQ', 'Microphone']
-BESIDE = {UPMIX_CTL: 'DSP CMSS-3D Playback Switch'}	# switches shown on the same row as another, to its right
-SUB_LABEL = {'DSP Bass Boost Cutoff Playback Volume': 'Cutoff', UPMIX_AMOUNT: 'Envelopment', XOVER_CTL: 'Crossover Frequency'}	# a control's sliders: 'Level' unless named here
+TABS = ['Effects', 'EAX', 'EQ', 'Microphone', 'Voice']
+BESIDE = {UPMIX_CTL: 'DSP CMSS-3D Playback Switch', 'DSP EAX Mic Playback Switch': 'DSP EAX Audio Playback Switch', VOICE_REC: VOICE_MON}	# switches shown on the same row as another, to its right
+SUB_LABEL = {CMSS_LEVEL: 'Front', EAX_LEVEL: 'EAX level', EAX_REC_LEVEL: 'Recording level',
+             'DSP Bass Boost Cutoff Playback Volume': 'Cutoff', UPMIX_AMOUNT: 'Envelopment', XOVER_CTL: 'Crossover Frequency'}	# a control's sliders: 'Level' unless named here
 
 
 def subs(level):
@@ -118,6 +170,10 @@ STYLE = '''
 QWidget#Panel { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #050b1c, stop:1 #0a1630);
     border: 1px solid #1c8fe8; }
 QLabel#Title { color: #6fe3ff; font-weight: bold; letter-spacing: 1px; }
+QPushButton { border: 1px solid #3fa9f5; border-radius: 6px; padding: 4px 10px; background: #0a2350; color: #d8f1ff; }
+QPushButton:hover { border-color: #6fe3ff; }
+QPushButton:checked { background: #1d8fe0; }
+QPushButton:disabled { color: #4d6a85; border-color: #1c5f9e; }
 QPushButton#Close { border: none; border-radius: 4px; color: #8fb8d8; font-size: 13pt; padding: 0px 8px; background: transparent; }
 QPushButton#Close:hover { color: #ffffff; background: #c4161c; }
 QWidget { color: #bfe6ff; font-size: 10pt; }
@@ -387,6 +443,20 @@ def value_text(name, v, c):
         return f'{v}%'
     if name == BOOST_CTL:
         return f'+{v} dB'
+    if name == EAX_LEVEL:		# fw states: 0 off, 1..81 = -40..0 dB, 82..100 = +0.3..+5.7 dB
+        return 'Off' if v == 0 else f'{-40 + 0.5 * (v - 1):g} dB' if v <= 81 else f'+{0.3 * (v - 81):.1f} dB'
+    if name == 'DSP Voice Pitch Playback Volume':
+        return f'{(v - 24) / 2:+g}' if v != 24 else '0'
+    if name == VOICE_FREQ:
+        return f'{10 * (v - VOICE_ZERO):+d} Hz' if v != VOICE_ZERO else '0 Hz'
+    if name == 'DSP Voice Ring Playback Volume':
+        return f'{5 * (v + 1)} Hz'
+    if name == 'DSP Voice Morpher Rate Playback Volume':
+        return f'{(v + 1) / 10:.1f} Hz'
+    if name == WUH_LEVEL:
+        return f'{(v - 60) / 2:g} dB'
+    if name in (EAX_REC_LEVEL, VOICE_LEVEL):		# fw states: 0 off, 1..100 = -37.5..+12 dB
+        return 'Off' if v == 0 else f'{(v - 76) / 2:+g} dB' if v != 76 else '0 dB'
     span = c['max'] - c['min']
     return f'{round(100 * (v - c["min"]) / span) if span else 0}%'
 
@@ -401,7 +471,7 @@ def read_controls():
     # Stereo Upmix: when the X-Fi takes 8 channels in (gamehp: the card's CMSS-3D places them around your head) or 6
     # (ent51: straight to the 5.1 speakers)
     up = upmix_script() if SHOW_UPMIX else None
-    if up and sink and ch in (6, 8):
+    if up and sink and ch in (6, 8) and EAX_CTL not in ctls:		# not hp: the card spreads stereo itself (DSP Route Input)
         r = run(up, 'status')
         ctls[UPMIX_CTL] = {'type': 'BOOLEAN', 'value': bool(r and r.stdout.strip() == 'on'), 'min': 0, 'max': 0, 'items': []}
         r = run(up, 'amount')
@@ -557,9 +627,13 @@ def set_source(item, ctl):
 def load_settings():
     try:
         with open(CONF) as f:
-            return json.load(f)
+            s = json.load(f)
     except (OSError, ValueError):
         return {}
+    m = s.get('modes') if isinstance(s, dict) else None
+    if isinstance(m, dict) and 'enthp' in m and 'hp' not in m:	# hp was called enthp until 2026-11-25: its settings move along
+        m['hp'] = m.pop('enthp')
+    return s
 
 
 def save_settings(s):
@@ -603,6 +677,104 @@ def make_icon(active):
         p.end()
         icon.addPixmap(pm)
     return icon
+
+
+HELI = 'xfi_heli.flac'	# the CMSS-3D test: a helicopter flying round you three times, 45 s, 7.1 (made for this project)
+HELI_MAP = 'front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right'
+HELI_LATE = 0.3		# s from the player's start until it is heard (the picture only)
+
+
+def heli_angle(t):
+    """where the helicopter is t seconds into the sound, degrees clockwise from the front (as the sound was made: a
+    circle of 26 m whose centre is 7 m in front)"""
+    a = 2 * math.pi * 3 * t / 45 - math.pi / 6
+    return math.degrees(math.atan2(26 * math.sin(a), 26 * math.cos(a) + 7))
+
+
+class CmssTest(QWidget):
+    """the headphone modes' test, as in Creative's console: a head with the eight directions of CMSS-3D (off: only the
+    headphones), lit where the helicopter is, and a Test button. The same sound either way: the card makes the difference"""
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.proc = None
+        self.t0 = None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 0, 0, 0)
+        v.addSpacing(136)		# the picture's place
+        self.btn = QPushButton('Test')
+        self.btn.setToolTip('A helicopter flies round you (7.1 sound, 45 s). Switch CMSS-3D while it plays to hear the difference')
+        self.btn.clicked.connect(lambda: self.stop() if self.proc else self.start())
+        v.addWidget(self.btn)
+        self.setFixedWidth(152)
+        self.tick = QTimer(self, interval=40)
+        self.tick.timeout.connect(self.update)
+
+    def start(self):
+        sink, ch = xfi_sink(channels=True)
+        here = os.path.dirname(os.path.realpath(__file__))
+        f = next((p for p in (os.path.join(here, HELI), os.path.join(SHARE, HELI)) if os.path.exists(p)), None)
+        if not f or ch != 8:
+            self.btn.setText('Sound file missing' if not f else 'No 7.1 output')
+            QTimer.singleShot(3000, lambda: self.btn.setText('Stop' if self.proc else 'Test'))
+            return
+        self.proc = QProcess(self)
+        self.proc.finished.connect(self.stop)
+        self.proc.errorOccurred.connect(self.stop)
+        self.proc.started.connect(self.begun)
+        self.btn.setText('Stop')
+        self.proc.start('paplay', ['--device=' + sink, '--channel-map=' + HELI_MAP, '--latency-msec=100', f])
+
+    def begun(self):
+        self.t0 = time.monotonic() + HELI_LATE
+        self.tick.start()
+
+    def stop(self, *_):
+        p, self.proc, self.t0 = self.proc, None, None
+        self.tick.stop()
+        if p is not None:
+            p.blockSignals(True)
+            p.kill()
+            p.waitForFinished(500)
+            p.deleteLater()
+        self.btn.setText('Test')
+        self.update()
+
+    def paintEvent(self, _):
+        sw = self.panel.ctls.get(CMSS_CTL)
+        on = bool(sw and sw['value'])
+        t = None if self.t0 is None else time.monotonic() - self.t0
+        where = heli_angle(t) if t is not None and 0 <= t <= 45 else None
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        line, lit = (pal.mid().color(), pal.highlight().color()) if self.panel.system else (QColor('#1c5f9e'), QColor('#6fe3ff'))
+
+        def shade(w):
+            """between the dim colour and the lit one"""
+            return QColor(*(round(a + (b - a) * w) for a, b in ((line.red(), lit.red()), (line.green(), lit.green()), (line.blue(), lit.blue()))))
+        p.translate((self.width() + 16) / 2, 66)
+        # the head from above, its nose to the front, and the headphones
+        p.setPen(QPen(line, 2))
+        p.drawPolyline(QPolygonF([QPointF(-4, -19), QPointF(0, -25), QPointF(4, -19)]))
+        p.drawEllipse(QPointF(0, 0), 19, 19)
+        p.drawArc(QRectF(-21, -8, 42, 16), 0, 180 * 16)
+        side = 0 if where is None or on else math.sin(math.radians(where))	# CMSS-3D off: only left and right
+        for s in (-1, 1):
+            w = 0.5 if on or where is None else 0.5 + 0.5 * s * side
+            p.setPen(QPen(shade(w), 1.5))
+            p.setBrush(shade(w * 0.8))
+            p.drawRoundedRect(QRectF(s * 23 - 4, -10, 8, 20), 4, 4)
+        if on:
+            for k in range(8):
+                w = 0 if where is None else max(0.0, 1 - abs((where - 45 * k + 180) % 360 - 180) / 45)
+                p.save()
+                p.rotate(45 * k)
+                p.setPen(QPen(shade(0.35 + 0.65 * w), 1.5))
+                p.setBrush(shade(w) if w > 0 else Qt.BrushStyle.NoBrush)
+                p.drawPolygon(QPolygonF([QPointF(-8, -48), QPointF(0, -59), QPointF(8, -48)]))
+                p.restore()
+        p.end()
 
 
 class EqBands(QWidget):
@@ -686,6 +858,432 @@ class EqBands(QWidget):
         p.drawPath(path)
         p.end()
         self.peak = max(db)
+
+
+
+# ---- voice effects with linked settings ---------------------------------------------------------------------------------
+# Creative's math (docs/FINDINGS.md; every word checked against a Windows trace). The driver's 'DSP Voice <effect> Values' control (hidden)
+# takes the words of VOICE_WORDS in this order; the recipe (analysis/eaxrec/voice_recipe.py) uses the same list.
+VOICE_FS, VOICE_W = 48000.0, 184575	# the delay line the effects borrow: its writer's address
+VOICE_WORDS = {
+    'Chorus': ('xfade', 'fbcoef', 'waveform', 'lfocoef', 'phase', 'depthcoefA', 'depthcoefB', 'fixedptrA', 'fixedptrB', 'WetLevel', 'tapA', 'tapB'),
+    'Flanger': ('xfade', 'fbcoef', 'waveform', 'lfocoef', 'phase', 'depthcoefA', 'depthcoefB', 'fixedptrLA', 'fixedptrLB', 'fixedptrRA', 'fixedptrRB',
+                'WetLevel', 'tapA', 'tapB'),
+    'AutoWah': ('attackcoef', 'releasecoef', 'bpScale', 'bpGain', 'sensitivity', 'wetDry'),
+    'Distortion': ('k1', 'k2', 'exp', 'inScale', 'lpff', 'lpfb', 'wetDry'),
+    'EQ': ('LoSh_A', 'LoSh_B', 'LoSh_G', 'HiSh_A', 'HiSh_B', 'HiSh_G', 'Eq1_A', 'Eq1_B', 'Eq1_g1', 'Eq1_g2', 'Eq2_A', 'Eq2_B', 'Eq2_g1', 'Eq2_g2', 'wetdry')}
+VOICE_EDGE = (1.0, 1.0, 1.5, 1.0, 1.75, 1.4, 1.17, 1.0, 1.88, 1.76, 1.5, 1.36, 1.25, 1.15, 1.07, 1.0,
+              1.94, 1.82, 1.72, 1.63, 1.55, 1.48, 1.41, 1.35, 1.29, 1.24, 1.19, 1.15, 1.11, 1.07, 1.03, 1.0)	# distortion's level for each edge
+
+
+def voice_frac(x):
+    v = max(-1.0, min(1.0, x))
+    return min(round(v * 2 ** 31), 0x7fffffff)
+
+
+def voice_words(fx, v):
+    """settings of a voice effect -> {word name: signed 32-bit value} (VOICE_WORDS order)"""
+    f = VOICE_FS
+    if fx in ('Chorus', 'Flanger'):
+        margin, back = (25, 1) if fx == 'Chorus' else (9.6, -10)	# samples kept free; where the moving reader sits
+        d = max(int(margin + 1), min(768 if fx == 'Chorus' else 192, int(f * v['delay'] / 1000 + 0.5)))
+        depth, ptr, tap = round(min(v['depth'] / 100 * d, d - margin) * 128), (VOICE_W + back - d) << 7, (VOICE_W - (d - 2)) << 7
+        r = {'xfade': 0, 'fbcoef': voice_frac(max(-95, min(95, v['feedback'])) / 100), 'waveform': 0x7fffffff, 'lfocoef': voice_frac(2 * v['rate'] / f),
+             'phase': 3 if fx == 'Chorus' else 2, 'WetLevel': 0x40000000}
+        for k in VOICE_WORDS[fx]:
+            if k.startswith('depth'):
+                r[k] = depth
+            elif k.startswith('fixedptr'):
+                r[k] = ptr
+            elif k.startswith('tap'):
+                r[k] = tap
+    elif fx == 'AutoWah':
+        g = 10 ** (v['resonance'] / 20) * 0.5 / 500
+        r = {'attackcoef': voice_frac(10 ** (-1 / (f * v['attack'] / 1000))), 'releasecoef': voice_frac(10 ** (-1 / (f * v['release'] / 1000))),
+             'bpGain': voice_frac(g), 'bpScale': voice_frac(4 / g / 500), 'sensitivity': voice_frac(-(v['peak'] - 12) / 6 / 64), 'wetDry': 0x7fffffff}
+    elif fx == 'Distortion':
+        n = int(v['edge'] * 29 / 100 + 2)
+        k1 = -math.cos(2 * math.pi * min(v['center'], f / 2) / f)
+        t = math.tan(math.pi * min(v['width'], f / 2 - 1) / f)
+        k2, b = (1 - t) / (1 + t), math.sqrt((2 * math.cos(2 * math.pi * min(v['lowpass'], f / 2) / f) + 3) / 5)
+        r = {'k1': voice_frac(k1), 'k2': voice_frac(k2), 'exp': n, 'lpfb': voice_frac(b), 'lpff': voice_frac(math.sqrt(1 - b * b)), 'wetDry': 0x7fffffff,
+             'inScale': voice_frac(10 ** (v['gain'] / 20) * math.sqrt(max(0, 1 - k2 * k2)) * math.sqrt(max(0, 1 - k1 * k1)) * VOICE_EDGE[n])}
+    else:
+        def band(freq, db, width, high=None):		# RBJ shelf (high = True/False) or peak
+            G, w = 10 ** (db / 20), 2 * math.pi * freq / f
+            al = math.sinh(math.log(2) / 2 * (math.sqrt(2) if high is not None else width) * w / math.sin(w)) * math.sin(w) * (G if high else 1)
+            B = (G + 1) / 2
+            A = B - 1 if high is False else 1 - B
+            return voice_frac(A / 8), voice_frac(B / 8), voice_frac(-math.cos(w)), voice_frac((1 - al / math.sqrt(G)) / (1 + al / math.sqrt(G)))
+        lo, hi = band(v['low'], v['lowdb'], 0, False), band(v['high'], v['highdb'], 0, True)
+        m1, m2 = band(v['mid1'], v['mid1db'], v['width1']), band(v['mid2'], v['mid2db'], v['width2'])
+        r = {'LoSh_A': lo[0], 'LoSh_B': lo[1], 'LoSh_G': lo[3], 'HiSh_A': hi[0], 'HiSh_B': hi[1], 'HiSh_G': hi[3], 'wetdry': 0x7fffffff,
+             **{f'Eq{i}_{k}': x for i, m in ((1, m1), (2, m2)) for k, x in zip(('A', 'B', 'g1', 'g2'), m)}}
+    return {k: r[k] for k in VOICE_WORDS[fx]}
+
+
+def _lin(lo, step):
+    return lambda p: lo + step * p
+
+
+def _log(lo, hi, n):
+    return lambda p: lo * (hi / lo) ** (p / n)
+
+
+def _hz(v):
+    return f'{v:.0f} Hz' if v < 10000 else f'{v / 1000:.1f} kHz'
+
+
+def _db(v):
+    return f'{v:+g} dB' if v else '0 dB'
+
+
+_ms, _pc = lambda v: f'{v:.2g} ms' if v < 10 else f'{v:.0f} ms', lambda v: f'{v:g} %'
+# per effect: (setting, label, highest slider position, value of a position, how it reads, Creative's default)
+VOICE_SLIDERS = {
+    'Chorus': (('rate', 'Rate', 200, _lin(0, 0.05), lambda v: f'{v:.2f} Hz', 1.1), ('depth', 'Depth', 100, _lin(0, 1), _pc, 10),
+               ('feedback', 'Feedback', 190, _lin(-95, 1), _pc, 25), ('delay', 'Delay', 154, _lin(0.6, 0.1), lambda v: f'{v:.1f} ms', 16)),
+    'Flanger': (('rate', 'Rate', 1000, _lin(0, 0.01), lambda v: f'{v:.2f} Hz', 0.27), ('depth', 'Depth', 100, _lin(0, 1), _pc, 100),
+                ('feedback', 'Feedback', 190, _lin(-95, 1), _pc, -50), ('delay', 'Delay', 76, _lin(0.2, 0.05), lambda v: f'{v:.2f} ms', 2)),
+    'AutoWah': (('attack', 'Attack', 200, _log(0.1, 1000, 200), _ms, 60), ('release', 'Release', 200, _log(0.1, 1000, 200), _ms, 60),
+                ('resonance', 'Resonance', 108, _lin(6, 0.5), _db, 60), ('peak', 'Peak level', 180, _lin(-90, 1), _db, 21)),
+    'Distortion': (('edge', 'Edge', 100, _lin(0, 1), _pc, 20), ('gain', 'Gain', 120, _lin(-60, 0.5), _db, -26), ('lowpass', 'Lowpass', 200, _log(80, 24000, 200), _hz, 8000),
+                   ('center', 'EQ center', 200, _log(80, 24000, 200), _hz, 3600), ('width', 'EQ width', 200, _log(80, 24000, 200), _hz, 3600)),
+    'EQ': (('low', 'Low cutoff', 100, _log(50, 800, 100), _hz, 200), ('lowdb', 'Low', 72, _lin(-18, 0.5), _db, 0), ('mid1', 'Mid 1 center', 100, _log(200, 3000, 100), _hz, 500),
+           ('width1', 'Mid 1 width', 99, _lin(0.01, 0.01), lambda v: f'{v:.2f}', 1), ('mid1db', 'Mid 1', 72, _lin(-18, 0.5), _db, 0),
+           ('mid2', 'Mid 2 center', 100, _log(1000, 8000, 100), _hz, 3000), ('width2', 'Mid 2 width', 99, _lin(0.01, 0.01), lambda v: f'{v:.2f}', 1),
+           ('mid2db', 'Mid 2', 72, _lin(-18, 0.5), _db, 0), ('high', 'High cutoff', 100, _log(4000, 16000, 100), _hz, 6000), ('highdb', 'High', 72, _lin(-18, 0.5), _db, 0))}
+
+
+def voice_control(fx):
+    return f'DSP Voice {fx} Values'
+
+
+def voice_defaults(fx):
+    """Creative's values, exactly (the card starts with them; a slider sits at the nearest step)"""
+    return {s[0]: s[5] for s in VOICE_SLIDERS[fx]}
+
+
+class VoiceSliders(QWidget):
+    """the settings of one voice effect whose words are computed here; a change goes to the card at once"""
+    def __init__(self, panel, fx):
+        super().__init__()
+        self.panel, self.fx = panel, fx
+        g = QGridLayout(self)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(4)
+        g.setColumnStretch(1, 1)
+        self.sl, self.timer = {}, QTimer(self, singleShot=True, interval=80)
+        self.timer.timeout.connect(self.push)
+        saved = (panel.saved.get(VOICE_SET) or {}).get(fx) or {}
+        for i, (key, label, top, val, text, default) in enumerate(VOICE_SLIDERS[fx]):
+            g.addWidget(QLabel(label), i, 0)
+            s = QSlider(Qt.Orientation.Horizontal)
+            s.setRange(0, top)
+            s.setValue(saved.get(key, min(range(top + 1), key=lambda p: abs(val(p) - default))))
+            lab = QLabel(text(val(s.value()) if key in saved else default))
+            lab.setMinimumWidth(lab.fontMetrics().horizontalAdvance('-100.0 dB') + 4)
+            lab.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            s.valueChanged.connect(lambda p, k=key, v=val, t=text, l=lab: (l.setText(t(v(p))), self.moved(k, p)))
+            g.addWidget(s, i, 1)
+            g.addWidget(lab, i, 2)
+            self.sl[key] = (s, lab, val, text, default)
+        b = QPushButton('Reset')
+        b.setToolTip("Back to Creative's values")
+        b.clicked.connect(self.reset)
+        g.addWidget(b, len(self.sl), 2)
+
+    def load(self):
+        """show the saved positions (a preset was chosen); nothing is sent"""
+        saved = (self.panel.saved.get(VOICE_SET) or {}).get(self.fx) or {}
+        for key, (s, lab, val, text, default) in self.sl.items():
+            s.blockSignals(True)
+            s.setValue(saved.get(key, min(range(s.maximum() + 1), key=lambda p: abs(val(p) - default))))
+            s.blockSignals(False)
+            lab.setText(text(val(saved[key]) if key in saved else default))
+
+    def moved(self, key, p):
+        self.panel.saved.setdefault(VOICE_SET, {}).setdefault(self.fx, {})[key] = p
+        self.timer.start()
+
+    def push(self):
+        save_settings(self.panel.conf)
+        self.panel.voice_send(self.fx)
+        self.panel.voice_refresh()
+
+    def reset(self):
+        (self.panel.saved.get(VOICE_SET) or {}).pop(self.fx, None)
+        for key, (s, lab, val, text, default) in self.sl.items():
+            s.blockSignals(True)
+            s.setValue(min(range(s.maximum() + 1), key=lambda p: abs(val(p) - default)))
+            s.blockSignals(False)
+            lab.setText(text(default))
+        self.push()
+
+
+# ---- EAX room editor -------------------------------------------------------------------------------------------------
+# EAX room editor: Creative's reverb math (docs/FINDINGS.md "EAX room formula"; checked on all 34 entries)
+EAX_FS = 48000.0
+EAX_LA = (0.00244, 0.00609, 0.00921, 0.02193)	# short allpass lines, s
+EAX_MAXL = (0.235, 0.241, 0.245, 0.3411458)
+
+
+def eax_lengths(density, echo_t, echo_d):
+    """the four line lengths (s): density = size^3/16; echo (depth 0..1) has its own rule"""
+    d2 = max(min(density, 0.8), 0.0625)
+    L = [d2 / 0.8 * 0.0793663805, 0.0, 0.0, 0.0]
+    total = d2
+    if echo_d:
+        x = (1.284 - echo_t * 1.216) * echo_d + (0.165 - echo_t * 1.32)
+        x = max(min(x, 1.0), 0.0) ** (math.log(0.2) / math.log(0.5))
+        L[0] = (1 - x) * echo_t * 0.6 + echo_t * 0.891 * x
+        if abs(L[0] - echo_t) < 0.006:
+            L[0] = echo_t - 0.006
+        total = echo_t * 4
+        d2 = d2 * (1 - echo_d) - echo_t * 0.5
+    t = ((1 - total / L[0]) * 27 - 7) / 54
+    c = math.sqrt(t * t + 0.0109739369) + t
+    c = -math.copysign(abs(c) ** (1 / 3), c)
+    k = (-2 / 9) / c + c - 1 / 3
+    for i in range(3):
+        L[i + 1] = L[i] * k
+    if echo_d and total < d2:		# Creative spreads more lines here; no EAX room does it
+        total += echo_t
+        L[3] += echo_t
+        while total < d2:
+            total += 2 * echo_t
+            L[2] += echo_t
+            L[3] += echo_t
+    L.sort()
+    for i, den in ((3, 2), (2, 1)):
+        if L[i] > EAX_MAXL[i]:
+            ex = L[i] - EAX_MAXL[i]
+            L[i] = EAX_MAXL[i]
+            for j in range(1, i):
+                L[j] += ex / den
+    L.sort()
+    L = [min(a, b) for a, b in zip(L, EAX_MAXL)]
+    L[1] -= 288 / EAX_FS
+    return [a - b for a, b in zip(L, EAX_LA)] if echo_d else L
+
+
+def eax_shelf(db, f, boost):
+    g2 = 10 ** (db / 10)
+    w = f * 2 * math.pi / EAX_FS
+    sb = (g2 + 1) / 2
+    al = math.sinh(math.sqrt(2) * math.log(2) / 2 * w / math.sin(w)) * math.sin(w) * (g2 if boost else 1)
+    r = math.sqrt(g2)
+    return (1 - sb if boost else sb - 1), sb, (1 - al / r) / (1 + al / r)
+
+
+def eax_onepole(g, w):
+    b = (g - 1) / (1 - math.cos(w))
+    if b == 0:
+        return 0.0
+    m = -2 * b - 2
+    s = math.sqrt(max(m * m - 4 * b * b, 0))
+    r1, r2 = (s - m) / (2 * b), (-m - s) / (2 * b)
+    return r1 if abs(r1) <= 1 else r2
+
+
+def eax_words(r):
+    """room settings (dict: see EAX_ROOMS) -> {index or name: value} of the reverb's parameters (1.31 floats) and delays (samples)"""
+    T, dif, ed, et = r['decay'], min(max(r['diffusion'], 0), 1), r['echod'], r['echot']
+    th = (dif ** 8 + dif) / 2 * math.pi / 4
+    f, A = math.tan(th), math.cos(th) ** 2
+    L = eax_lengths(r['density'], et, ed)
+    thf = max(r['hfr'], 0.1) * T
+    if r['hflimit']:
+        thf = min(thf, -60 / (20 * math.log10(0.9943) * 340))
+    ratio = max(thf / T, 0.1)
+    wh = 2 * math.pi / EAX_FS * 5000 if ratio <= 1 else math.pi
+    lfr = min(r['lfr'], 200 / (T + 100))
+    P, eg = {}, []
+    la = [10 ** (-60 * q / T / 20) for q in EAX_LA]
+    for i in range(4):
+        dd = L[i] + (288 / EAX_FS if i == 1 else 0)
+        a14, a13 = -60 * dd / T, -60 * (dd + EAX_LA[i]) / (lfr * T)
+        boost = a13 > a14
+        g = 10 ** ((2 * a13 - a14 if boost else a14) / 20)
+        e = 10 ** (a14 / 20)
+        eg.append(e)
+        P['fb', i], P['la', i] = g * A, la[i] * A
+        P['lp', i] = min(eax_onepole(e ** (2 - 2 / ratio), wh), 0.985)
+        P['sa', i], P['sb', i], P['sg', i] = eax_shelf(a14 - a13 if boost else a13 - a14, 250, boost)
+    g5, g7 = sum(x * x for x in eg) / 4, sum(x * x for x in la) / 4
+    for i in range(4):
+        P['late', i] = math.sqrt((1 - g5 * g7) / g7) * 0.05 * r['late'] * A
+    P['refl'], P['ap'], P['f'] = r['refl'] * 0.1, dif * 0.6180339887498949, f
+    g, cw = r['gainhf'], math.cos(2 * math.pi * 5000 / EAX_FS)
+    P['hfa'] = 0.0 if g >= 1 else min(max((1 - g * cw - math.sqrt(2 * g * (1 - cw) - g * g * (1 - cw * cw))) / (1 - g), 0), 1)
+    ms = r['latedelay'] * 1000
+    x = min(ms / 50, 1)
+    P['tan'] = (0.6 + 0.4 * x if x < 1 else 1.0) * 0.414213562
+    ld = max(ms if ms <= 20 else (ms - 20) * 0.85 + 20, 2.5)
+    rd = max(int(EAX_FS * r['refldelay'] + 0.5), 53)
+    ldt = max(int(EAX_FS * ld / 1000 + 0.5), 53) + rd
+    q, x2 = 1 - ed * 0.99, min(max(ms / 50, 0.6), 1)
+    P['tc'] = [ldt + int((q * k * EAX_FS + 500) / 1000) - 1 for k in (0, 23.17, 51.1, 75.7)]
+    P['tr'] = rd - 1
+    P['tl'] = [int(EAX_FS * v) - 1 for v in L]
+    P['ta'] = [max(int(((x2 * c + 1000) * EAX_FS + 500000) / 1e6), 53 if c == 27826 else 0) - 1 for c in (6910, 10040, 12630, 27826)]
+    P['mod'] = int(min(1, r['modd'] * 4 / max(r['modt'], 0.25)) * 284 * 128)
+    P['rate'] = round(0x112844 * 0.25 / r['modt'])
+    return P
+
+
+# the words of the 'DSP EAX Custom Room' control, in the firmware's order (recipes/hp): parameter targets, delay words, the modulation rate.
+# delay word = (base - tap) * 128, the bases from XP's Generic room (samples)
+EAX_PARAMS = [(('late', i), p) for i, p in enumerate((0x368, 0x369, 0x36c, 0x36d))] + [('refl', 0x37c)] + \
+    [(('fb', i), p) for i, p in enumerate((0x37d, 0x381, 0x384, 0x385))] + [(('la', i), p) for i, p in enumerate((0x388, 0x38c, 0x38d, 0x390))] + \
+    [(('lp', i), p) for i, p in enumerate((0xe5, 0xed, 0xf5, 0xfd))] + [(('sa', i), p) for i, p in enumerate((0xe8, 0xf0, 0xf8, 0x100))] + \
+    [(('sb', i), p) for i, p in enumerate((0xe9, 0xf1, 0xf9, 0x101))] + [(('sg', i), p) for i, p in enumerate((0xec, 0xf4, 0xfc, 0x104))] + \
+    [('ap', 0x105), ('f', 0x380), ('f', 0x389), ('tan', 0x108), ('hfa', 0xe4), ('mod', 0x109)]
+EAX_TAPS = [(('tc', 0), 0x19bfec), (('tc', 1), 0x19bffc), (('tc', 2), 0x19800c), (('tc', 3), 0x19801c), ('tr', 0x19bfdc),
+    (('tl', 0), 0x19803c), (('tl', 1), 0x19805c), (('tl', 2), 0x19807c), (('tl', 3), 0x19809c),
+    (('ta', 0), 0x19beec), (('ta', 1), 0x19bedc), (('ta', 2), 0x19becc), (('ta', 3), 0x1980dc)]
+
+
+EAX_KEYS = ('decay', 'density', 'diffusion', 'hfr', 'lfr', 'gainhf', 'refl', 'refldelay', 'late', 'latedelay', 'echot', 'echod', 'modt', 'modd', 'hflimit')
+EAX_ROOMS = {		# settings of the presets and rooms: linear gains, delays and times in s, depths 0..1
+    'Amphitheater': (3, 1, 1, 0.5, 1, 0.177828, 0.562341, 0.02, 1.58489, 0.05, 0.25, 0, 0.25, 0, 0),
+    'Jazz Club': (0.85, 1, 1, 0.5, 1, 0.316228, 0.501187, 0.012, 1.58489, 0.022, 0.25, 0, 0.25, 0, 0),
+    'Opera Hall': (1.5, 1, 1, 0.6, 1, 0.316228, 0.562341, 0.015, 1.99526, 0.045, 0.25, 0, 0.25, 0, 0),
+    'Orchestra Pit': (1.5, 1, 1, 0.5, 1.132, 0.177828, 0.562341, 0.007, 1.77828, 0.015, 0.25, 0, 4, 0, 0),
+    'Recital Hall': (1.6, 1, 1, 0.5, 1, 0.316228, 0.630957, 0.013, 1.58489, 0.025, 0.25, 0, 0.25, 0, 0),
+    'Royal Hall': (2, 1, 1, 0.6, 1, 0.562341, 0.630957, 0.02, 1.58489, 0.03, 0.25, 0, 4, 0, 0),
+    'Stone Hall': (3.5, 1, 1, 0.8, 1, 0.251189, 0.446684, 0.03, 1.41254, 0.04, 0.25, 0, 0.25, 0, 0),
+    'Theater': (1, 1, 1, 0.6, 1, 0.562341, 0.562341, 0.015, 1.41254, 0.03, 0.25, 0, 0.25, 0, 0),
+    'Generic': (1.49, 1, 1, 0.83, 1, 0.8913, 0.05, 0.007, 1.2589, 0.011, 0.25, 0, 0.25, 0, 1),
+    'Padded Cell': (0.17, 0.1715, 1, 0.1, 1, 0.001, 0.25, 0.001, 1.2691, 0.002, 0.25, 0, 0.25, 0, 1),
+    'Room': (0.4, 0.428687, 1, 0.83, 1, 0.5929, 0.1503, 0.002, 1.0629, 0.003, 0.25, 0, 0.25, 0, 1),
+    'Bathroom': (1.49, 0.1715, 1, 0.54, 1, 0.2512, 0.6531, 0.007, 3.2734, 0.011, 0.25, 0, 0.25, 0, 1),
+    'Living Room': (0.5, 0.976562, 1, 0.1, 1, 0.001, 0.2051, 0.003, 0.2805, 0.004, 0.25, 0, 0.25, 0, 1),
+    'Stone Room': (2.31, 1, 1, 0.64, 1, 0.7079, 0.4411, 0.012, 1.1003, 0.017, 0.25, 0, 0.25, 0, 1),
+    'Auditorium': (4.32, 1, 1, 0.59, 1, 0.5781, 0.4032, 0.02, 0.717, 0.03, 0.25, 0, 0.25, 0, 1),
+    'Concert Hall': (3.92, 1, 1, 0.7, 1, 0.5623, 0.2427, 0.02, 0.9977, 0.029, 0.25, 0, 0.25, 0, 1),
+    'Cave': (2.91, 1, 1, 1.3, 1, 1, 0.5, 0.015, 0.7063, 0.022, 0.25, 0, 0.25, 0, 0),
+    'Arena': (7.24, 1, 1, 0.33, 1, 0.4477, 0.2612, 0.02, 1.0186, 0.03, 0.25, 0, 0.25, 0, 1),
+    'Hangar': (10.05, 1, 1, 0.23, 1, 0.3162, 0.5, 0.02, 1.256, 0.03, 0.25, 0, 0.25, 0, 1),
+    'Carpet Hallway': (0.3, 0.428687, 1, 0.1, 1, 0.01, 0.1215, 0.002, 0.1531, 0.03, 0.25, 0, 0.25, 0, 1),
+    'Hallway': (1.49, 0.3645, 1, 0.59, 1, 0.7079, 0.2458, 0.007, 1.6615, 0.011, 0.25, 0, 0.25, 0, 1),
+    'Stone Corridor': (2.7, 1, 1, 0.79, 1, 0.7612, 0.2472, 0.013, 1.5758, 0.02, 0.25, 0, 0.25, 0, 1),
+    'Alley': (1.49, 1, 0.3, 0.86, 1, 0.7328, 0.25, 0.007, 0.9954, 0.011, 0.125, 0.95, 0.25, 0, 1),
+    'Forest': (1.49, 1, 0.3, 0.54, 1, 0.0224, 0.0525, 0.162, 0.7682, 0.088, 0.125, 1, 0.25, 0, 1),
+    'City': (1.49, 1, 0.5, 0.67, 1, 0.3981, 0.073, 0.007, 0.1427, 0.011, 0.25, 0, 0.25, 0, 1),
+    'Mountains': (1.49, 1, 0.27, 0.21, 1, 0.0562, 0.0407, 0.3, 0.1919, 0.1, 0.25, 1, 0.25, 0, 0),
+    'Quarry': (1.49, 1, 1, 0.83, 1, 0.3162, 0, 0.061, 1.7783, 0.025, 0.125, 0.7, 0.25, 0, 1),
+    'Plain': (1.49, 1, 0.21, 0.5, 1, 0.1, 0.0585, 0.179, 0.1089, 0.1, 0.25, 1, 0.25, 0, 1),
+    'Parking Lot': (1.65, 1, 1, 1.5, 1, 1, 0.2082, 0.008, 0.2652, 0.012, 0.25, 0, 0.25, 0, 0),
+    'Sewer Pipe': (2.81, 0.307062, 0.8, 0.14, 1, 0.3162, 1.6387, 0.014, 3.2471, 0.021, 0.25, 0, 0.25, 0, 1),
+    'Underwater': (1.49, 0.3645, 1, 0.1, 1, 0.01, 0.5963, 0.007, 7.0795, 0.011, 0.25, 0, 1.18, 0.348, 1),
+    'Drugged': (8.39, 0.428687, 0.5, 1.39, 1, 1, 0.876, 0.002, 3.1081, 0.03, 0.25, 0, 0.25, 1, 0),
+    'Dizzy': (17.23, 0.3645, 0.6, 0.56, 1, 0.631, 0.1392, 0.02, 0.4937, 0.03, 0.25, 1, 0.81, 0.31, 0),
+    'Psychotic': (7.56, 0.0625, 0.5, 0.91, 1, 0.8404, 0.4864, 0.02, 2.4378, 0.03, 0.25, 0, 4, 1, 0),
+}
+
+
+# delay word = (base - tap) * 128; the bases = XP's Generic room (samples), see analysis
+EAX_BASE = {0x19bfec: 261121, 0x19bffc: 261121, 0x19800c: 261121, 0x19801c: 261121, 0x19bfdc: 261121, 0x19803c: 238065, 0x19805c: 226769,
+            0x19807c: 215185, 0x19809c: 203409, 0x19beec: 13089, 0x19bedc: 12705, 0x19becc: 12161, 0x1980dc: 185969}
+
+
+def eax_room(label):
+    return dict(zip(EAX_KEYS, EAX_ROOMS.get(label, EAX_ROOMS['Generic'])))
+
+
+def eax_raw(room):
+    """the values of the 'DSP EAX Custom Room' control (signed 32-bit, the firmware's order)"""
+    P = eax_words(room)
+    get = lambda k: P[k[0]][k[1]] if isinstance(k, tuple) and k[0] in ('tc', 'tl', 'ta') else P[k]
+    out = []
+    for k, _ in EAX_PARAMS:
+        v = get(k)
+        out.append(int(v) if k == 'mod' else max(min(round(v * 2 ** 31), 2 ** 31 - 1), -2 ** 31))
+    for k, a in EAX_TAPS:
+        out.append((EAX_BASE[a] - get(k)) * 128)
+    return out + [P['rate']]
+
+
+# (key, label, lo, hi, value from slider position, position from value, text): the editor's sliders. Levels in dB (-60: off), times in s
+def eax_db(x):
+    return 20 * math.log10(x) if x > 1e-3 else -60.0
+
+
+EAX_SLIDERS = [
+    ('decay', 'Decay time', 0, 200, lambda p: 0.1 * 200 ** (p / 200), lambda v: 200 * math.log(v / 0.1) / math.log(200), lambda v: f'{v:.2f} s'),
+    ('hfr', 'HF ratio', 10, 200, lambda p: p / 100, lambda v: v * 100, lambda v: f'{v:.2f}'),
+    ('lfr', 'LF ratio', 10, 200, lambda p: p / 100, lambda v: v * 100, lambda v: f'{v:.2f}'),
+    ('density', 'Density', 0, 100, lambda p: p / 100, lambda v: v * 100, lambda v: f'{v * 100:.0f}%'),
+    ('diffusion', 'Diffusion', 0, 100, lambda p: p / 100, lambda v: v * 100, lambda v: f'{v * 100:.0f}%'),
+    ('gainhf', 'HF damping', -200, 0, lambda p: 10 ** (p / 2 / 20), lambda v: 2 * max(20 * math.log10(v), -100) if v > 0 else -200, lambda v: f'{max(20 * math.log10(v), -100):.1f} dB' if v > 0 else '-100 dB'),
+    ('refl', 'Reflections level', -120, 20, lambda p: 10 ** (p / 2 / 20) if p > -120 else 0.0, lambda v: 2 * eax_db(v), lambda v: f'{eax_db(v):.1f} dB' if v > 1e-3 else 'Off'),
+    ('refldelay', 'Reflections delay', 0, 300, lambda p: p / 1000, lambda v: v * 1000, lambda v: f'{v * 1000:.0f} ms'),
+    ('late', 'Reverb level', -120, 40, lambda p: 10 ** (p / 2 / 20) if p > -120 else 0.0, lambda v: 2 * eax_db(v), lambda v: f'{eax_db(v):.1f} dB' if v > 1e-3 else 'Off'),
+    ('latedelay', 'Reverb delay', 0, 100, lambda p: p / 1000, lambda v: v * 1000, lambda v: f'{v * 1000:.0f} ms'),
+    ('echod', 'Echo depth', 0, 100, lambda p: p / 100, lambda v: v * 100, lambda v: f'{v * 100:.0f}%'),
+    ('echot', 'Echo time', 75, 250, lambda p: p / 1000, lambda v: v * 1000, lambda v: f'{v * 1000:.0f} ms'),
+    ('modd', 'Modulation depth', 0, 100, lambda p: p / 100, lambda v: v * 100, lambda v: f'{v * 100:.0f}%'),
+    ('modt', 'Modulation time', 0, 200, lambda p: 0.04 * 100 ** (p / 200), lambda v: 200 * math.log(v / 0.04) / math.log(100), lambda v: f'{v:.2f} s'),
+]
+
+
+class EaxEditor(QWidget):
+    """the 14 settings of a room and HF limit; a change makes it the Custom room and goes to the card at once"""
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.room = eax_room('Generic')
+        g = QGridLayout(self)
+        g.setContentsMargins(0, 4, 0, 0)
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(4)
+        self.sl = {}
+        for i, (key, label, lo, hi, _, _, text) in enumerate(EAX_SLIDERS):
+            g.addWidget(QLabel(label), i, 0)
+            s = QSlider(Qt.Orientation.Horizontal)
+            s.setRange(lo, hi)
+            lab = QLabel()
+            lab.setMinimumWidth(lab.fontMetrics().horizontalAdvance('-100.0 dB') + 4)
+            lab.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            s.valueChanged.connect(lambda p, k=key: self.moved(k, p))
+            g.addWidget(s, i, 1)
+            g.addWidget(lab, i, 2)
+            self.sl[key] = (s, lab)
+        g.setColumnStretch(1, 1)
+        g.setVerticalSpacing(2)
+        n = len(EAX_SLIDERS)
+        self.hf = QCheckBox('HF limit')
+        self.hf.setToolTip('High notes fade no slower than the air would let them')
+        self.hf.toggled.connect(lambda on: self.moved('hflimit', int(on)))
+        g.addWidget(self.hf, n, 0, 1, 2)
+        self.reset = QPushButton('Reset')
+        self.reset.setToolTip('Back to the preset this room started from')
+        self.reset.clicked.connect(self.panel.eax_reset)
+        g.addWidget(self.reset, n, 2)
+        self.timer = QTimer(self, singleShot=True, interval=120)
+        self.timer.timeout.connect(self.panel.eax_push)
+
+    def load(self, room):
+        self.room = dict(room)
+        for key, _, lo, hi, _, pos, text in EAX_SLIDERS:
+            s, lab = self.sl[key]
+            s.blockSignals(True)
+            s.setValue(max(lo, min(hi, round(pos(room[key])))))
+            s.blockSignals(False)
+            lab.setText(text(room[key]))
+        self.hf.blockSignals(True)
+        self.hf.setChecked(bool(room['hflimit']))
+        self.hf.blockSignals(False)
+
+    def moved(self, key, p):
+        v = p if key == 'hflimit' else next(v for k, _, _, _, v, _, _ in EAX_SLIDERS if k == key)(p)
+        self.room[key] = v
+        if key in self.sl:
+            self.sl[key][1].setText(next(t for k, *_, t in EAX_SLIDERS if k == key)(v))
+        self.panel.eax_edited(self.room)
+        self.timer.start()
 
 
 class EqPage(QWidget):
@@ -891,6 +1489,8 @@ class Panel(QWidget):
         self.switching = None		# the mode the tray is switching to (Tray.switch_mode)
         self.on_switch = None		# Tray.switch_mode, for the Mode box
         self.dimmed = False
+        self.eax_open = False
+        self.test = None		# the CMSS-3D test (headphone modes)
         self.pending = {}
         self.outer = QVBoxLayout(self)
         self.outer.setContentsMargins(12, 6, 12, 12)
@@ -998,6 +1598,12 @@ class Panel(QWidget):
             restore(self.ctls, self.saved)
             if BANK_CTL in self.ctls:
                 apply_eq(eq_state(self.saved))	# the driver starts with the recorded preset: the page's EQ on top
+            st = self.saved.get(EAX_CUSTOM) or {}
+            if EAX_RAW in self.ctls and st.get('custom') and 'room' in st:	# restore() chose its base preset
+                self.eax_send(st['room'])
+            for fx in self.saved.get(VOICE_SET) or {}:		# the driver keeps them until the effect is chosen
+                if fx in VOICE_SLIDERS and voice_control(fx) in self.ctls:
+                    self.voice_send(fx)
             self.restored = True
             self.ctls = read_controls()
             if not self.pw_checked:		# once, at the tray's start (login): a mode switch sets PipeWire up itself
@@ -1039,12 +1645,21 @@ class Panel(QWidget):
             return
         self.dimmed = on
         if on:
+            self.stop_test()
             fx = QGraphicsOpacityEffect(self.body)
             fx.setOpacity(0.35)
             self.body.setGraphicsEffect(fx)
         else:
             self.body.setGraphicsEffect(None)
         self.body.setEnabled(not on)
+
+    def stop_test(self):
+        if self.test is not None:
+            self.test.stop()
+
+    def hideEvent(self, e):
+        self.stop_test()
+        super().hideEvent(e)
 
     def pick_mode(self, m):
         if m and m != self.mode and self.on_switch:
@@ -1056,6 +1671,13 @@ class Panel(QWidget):
             self.body.deleteLater()
         self.widgets = {}
         self.eqpage = None
+        self.editor = None		# EAX room editor (hp)
+        self.stop_test()
+        self.test = None
+        self.voice_pages = {}		# voice effects with computed settings (VOICE_SLIDERS)
+        self.voice_last = None		# the preset last chosen or saved (the name offered for saving again)
+        self.eax_edit = self.eax_save = self.eax_del = None
+        self.eax_last = None		# the user's room chosen or saved last (two names may hold the same room)
         self.values = {}		# slider name -> its value label
         self.rows = {}			# slider name -> the widget to dim while its effect is off
         self.labels = {}		# slider name -> its name label, for rows that can be hidden
@@ -1104,6 +1726,20 @@ class Panel(QWidget):
                 for name, label, level in items:
                     if BESIDE.get(name) not in [n for n, _, _ in items]:	# else its partner's row shows it
                         row = self.add_control(g, row, name, label, level)
+                if tab == 'Effects' and CMSS_CTL in self.ctls and OUT_MAP.get(self.mode) == HELI_MAP:
+                    self.test = CmssTest(self)
+                    g.addWidget(self.test, 1, 2, max(1, row - 1), 1, Qt.AlignmentFlag.AlignTop)
+                if tab == 'Voice':
+                    self.voice_pages = {fx: VoiceSliders(self, fx) for fx in VOICE_SLIDERS if voice_control(fx) in self.ctls}
+                    for w in self.voice_pages.values():
+                        g.addWidget(w, row, 0, 1, 2)
+                        w.hide()
+                        row += 1
+                if tab == 'EAX' and EAX_RAW in self.ctls:
+                    self.editor = EaxEditor(self)
+                    g.addWidget(self.editor, row, 0, 1, 2)
+                    row += 1
+                    self.editor.setVisible(self.eax_open)
                 g.setRowStretch(row, 1)
             idx = self.stack.addWidget(page)
             b = QPushButton(tab)
@@ -1180,6 +1816,11 @@ class Panel(QWidget):
         v.addLayout(bottom)
         self.adjustSize()
 
+    def fit(self):
+        """the window to its contents, also smaller (a block was hidden: the room editor, a voice effect's settings). Called 50 ms after the change:
+        right after it Qt still reports the old minimum size, so the window only grew and the lower part took the rest (2026-11-25, user)"""
+        self.adjustSize()
+
     def pick(self, idx, name):
         self.stack.setCurrentIndex(idx)
         self.tab = name
@@ -1202,7 +1843,18 @@ class Panel(QWidget):
         c = self.ctls[name]
         if c['type'] == 'BOOLEAN':
             pair = [n for n, b in BESIDE.items() if b == name and n in self.ctls]
-            g.addWidget(self.switch(name, label), row, 0, 1, 1 if pair else 2)
+            if CMSS_LEVEL in subs(level) and CMSS_LEVEL in self.ctls:	# as in Creative's console: the name above its slider, Front and Surround at the ends
+                box = QWidget()
+                h = QHBoxLayout(box)
+                h.setContentsMargins(0, 0, 0, 0)
+                h.addWidget(self.switch(name, label))
+                h.addStretch()
+                self.envelop = QLabel()
+                h.addWidget(self.envelop)
+                h.addStretch()
+                g.addWidget(box, row, 0, 1, 2)
+            else:
+                g.addWidget(self.switch(name, label), row, 0, 1, 1 if pair else 2)
             for n in pair:
                 g.addWidget(self.switch(n, next(l for _, m, l, _ in LAYOUT if m == n)), row, 1)
             row += 1
@@ -1229,21 +1881,65 @@ class Panel(QWidget):
                     row += 1
             return row
         if c['type'] == 'ENUMERATED':
-            g.addWidget(QLabel(label), row, 0)
+            self.labels[name] = QLabel(label)
+            g.addWidget(self.labels[name], row, 0)
             w = QComboBox()
             items = c['items']
+            if name == EAX_CTL and EAX_RAW in self.ctls:
+                items = items + ['Custom']	# an edited room: the tray's own entry, not the card's
             if name == EQ_CTL and BANK_CTL in self.ctls:
                 items = [i for i in items if i not in TONE_ENTRIES]	# the Bass/Treble sliders do these (they come last)
-            w.addItems(items)
-            w.currentIndexChanged.connect(lambda val, n=name: self.change(n, val))
-            g.addWidget(w, row, 1, Qt.AlignmentFlag.AlignLeft)
+            if name == VOICE_CTL:
+                self.widgets[name] = w
+                self.voice_fill()
+            else:
+                w.addItems(items)
+            if name == EAX_CTL and EAX_RAW in self.ctls:
+                self.widgets[name] = w
+                self.eax_fill()
+                w.currentIndexChanged.connect(self.eax_pick)
+                box = QHBoxLayout()
+                box.addWidget(w)
+                self.eax_edit = QPushButton('Edit')
+                self.eax_edit.setCheckable(True)
+                self.eax_edit.setToolTip('Change this room: your version becomes Custom')
+                self.eax_edit.clicked.connect(self.eax_toggle)
+                box.addWidget(self.eax_edit)
+                self.eax_save = QPushButton('Save…')
+                self.eax_save.setToolTip('Keep this room as one of your own, under a name')
+                self.eax_save.clicked.connect(self.eax_store)
+                self.eax_del = QPushButton('Delete')
+                self.eax_del.setToolTip('Remove your room that is chosen')
+                self.eax_del.clicked.connect(self.eax_remove)
+                box.addWidget(self.eax_save)
+                box.addWidget(self.eax_del)
+                box.addStretch()
+                g.addLayout(box, row, 1)
+            elif name == VOICE_CTL:
+                w.currentIndexChanged.connect(self.voice_pick)
+                box = QHBoxLayout()
+                box.addWidget(w)
+                self.voice_save = QPushButton('Save…')
+                self.voice_save.setToolTip('Keep this effect with its settings as a preset of your own')
+                self.voice_save.clicked.connect(self.voice_store)
+                self.voice_del = QPushButton('Delete')
+                self.voice_del.setToolTip('Remove the preset that is chosen')
+                self.voice_del.clicked.connect(self.voice_remove)
+                box.addWidget(self.voice_save)
+                box.addWidget(self.voice_del)
+                box.addStretch()
+                g.addLayout(box, row, 1)
+            else:
+                w.currentIndexChanged.connect(lambda val, n=name: self.change(n, val))
+                g.addWidget(w, row, 1, Qt.AlignmentFlag.AlignLeft)
             self.widgets[name] = w
             row += 1
-            if level in self.ctls:
-                self.labels[level] = QLabel('Level')
-                g.addWidget(self.labels[level], row, 0)
-                g.addWidget(self.slider(level, self.ctls[level]), row, 1)
-                row += 1
+            for lv in subs(level):
+                if lv in self.ctls:
+                    self.labels[lv] = QLabel(SUB_LABEL.get(lv, 'Level'))
+                    g.addWidget(self.labels[lv], row, 0)
+                    g.addWidget(self.slider(lv, self.ctls[lv]), row, 1)
+                    row += 1
             return row
         self.labels[name] = QLabel(label)
         g.addWidget(self.labels[name], row, 0)
@@ -1283,13 +1979,17 @@ class Panel(QWidget):
         s = QSlider(Qt.Orientation.Horizontal)
         s.setRange(c['min'], c['max'])
         lab = QLabel()
-        lab.setMinimumWidth(lab.fontMetrics().horizontalAdvance('12.5 dB') + 4)
+        lab.setMinimumWidth(lab.fontMetrics().horizontalAdvance('Surround') + 4)		# the longest value: all sliders the same length
         lab.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        s.valueChanged.connect(lambda v, n=name, cc=c, l=lab: (l.setText(value_text(n, v, cc)), self.change(n, v)))
+        s.valueChanged.connect(lambda v, n=name, cc=c, l=lab: (n != CMSS_LEVEL and l.setText(value_text(n, v, cc)), self.change(n, v)))
         h.addWidget(s, 1)
         h.addWidget(lab)
+        if name == CMSS_LEVEL:
+            lab.setText('Surround')
+            s.valueChanged.connect(lambda v, sl=s: self.envelop.setText(f'{self.cmss_name()}  {round(100 * v / max(1, sl.maximum()))}%'))
         self.widgets[name] = s
-        self.values[name] = lab
+        if name != CMSS_LEVEL:
+            self.values[name] = lab
         self.rows[name] = box
         return box
 
@@ -1306,9 +2006,9 @@ class Panel(QWidget):
             if isinstance(w, QCheckBox):
                 w.setChecked(c['value'])
             elif isinstance(w, QComboBox):
-                w.setCurrentIndex(c['value'])
+                w.setCurrentIndex(self.eax_index() if name == EAX_CTL and EAX_RAW in self.ctls else self.voice_index() if name == VOICE_CTL else c['value'])
             elif not w.isSliderDown():
-                w.setValue(c['value'])
+                w.setValue(self.cmss_shown() if name == CMSS_LEVEL and self.cmss_surround() else c['value'])
             w.blockSignals(False)
             if name in self.values:
                 self.values[name].setText(value_text(name, w.value(), c))
@@ -1323,8 +2023,9 @@ class Panel(QWidget):
                 if w is not None and w.isVisibleTo(self) != show:
                     w.setVisible(show)
                     changed = True
+        changed |= self.voice_show()
         if changed:
-            QTimer.singleShot(0, self.adjustSize)
+            QTimer.singleShot(50, self.fit)
         # a level whose effect is off still works (it applies when the effect comes on), but shows dimmed
         for _, sw, _, level in LAYOUT:
             c = self.ctls.get(sw)
@@ -1337,6 +2038,17 @@ class Panel(QWidget):
                     fx = QGraphicsOpacityEffect(row)
                     row.setGraphicsEffect(fx)
                 fx.setOpacity(1.0 if on else 0.4)
+        if self.test is not None:
+            self.test.update()
+        # CMSS-3D off: its Level does nothing, so it is locked
+        sw, w = self.ctls.get('DSP CMSS-3D Playback Switch'), self.widgets.get(CMSS_LEVEL)
+        if sw and w is not None and sw['value'] is not None:
+            w.setEnabled(bool(sw['value']))
+            w.setToolTip('' if sw['value'] else 'Works with CMSS-3D on')
+            self.envelop.setText(f'{self.cmss_name()}  {round(100 * w.value() / max(1, w.maximum()))}%')
+            for x in (self.envelop, self.labels[CMSS_LEVEL], self.widgets.get(CMSS_MODE), self.labels.get(CMSS_MODE)):
+                if x is not None:
+                    x.setEnabled(bool(sw['value']))
         # Bass Redirection off: the crossover and +15 dB do nothing (the driver applies them when it goes on) - greyed
         # and locked; Subwoofer Level greyed only: it is still the volume of a 5.1 source's own LFE channel
         br = self.ctls.get(BR_CTL)
@@ -1359,25 +2071,374 @@ class Panel(QWidget):
                     w.setToolTip('' if on else 'Works with Bass Redirection on')
                 else:
                     w.setToolTip('' if on else 'Bass Redirection off: only the LFE channel of 5.1 movies and games reaches the subwoofer')
+        eax = self.ctls.get(EAX_SWITCH)		# EAX off: everything that belongs to it is greyed and locked, as on Windows
+        if eax and eax['value'] is not None:
+            on = bool(eax['value'])
+            for name in (EAX_CTL, EAX_LEVEL, EAX_AUDIO, EAX_MIC, EAX_REC, EAX_REC_LEVEL):
+                w = self.widgets.get(name)
+                if w is None:
+                    continue
+                w.setEnabled(on)
+                w.setToolTip(EAX_TIP.get(name, '') if on else 'EAX is off')
+                if name in self.labels:
+                    self.labels[name].setEnabled(on)
+                if name in self.values:
+                    self.values[name].setEnabled(on)
+            for w in (self.editor, self.eax_edit, self.eax_save):
+                if w is not None:
+                    w.setEnabled(on)
+            if self.eax_del is not None:
+                self.eax_del.setEnabled(on and self.eax_user() is not None)
         src, lvl = self.ctls.get(SOURCE_CTL), self.widgets.get(LEVEL_CTL)
         if src and lvl:		# What U Hear has its own level: the taskbar slider, in software
             mic = src['items'][src['value']] == 'Mic'
             lvl.setEnabled(mic)
             lvl.setToolTip('' if mic else 'What U Hear: use the taskbar input volume')
+        wl = self.widgets.get(WUH_LEVEL)
+        if src and wl:
+            wuh = src['items'][src['value']] != 'Mic'
+            wl.setEnabled(wuh)
+            wl.setToolTip('What U Hear, before it is recorded: effects can make the mix louder than full scale, which the recording\ncuts off (clipping). Turn it down if it distorts.' if wuh else 'Only for What U Hear')
 
     def change(self, name, value):
-        self.pending[name] = value
+        if name == CMSS_LEVEL and self.cmss_surround():	# one slider, the mode's own control (the other stays at 0 = what 'on' writes)
+            x, sr = self.ctls[CMSS_LEVEL], self.ctls[CMSS_SURR]
+            self.pending[CMSS_SURR] = round(value * sr['max'] / max(1, x['max']))
+            self.pending[CMSS_LEVEL] = 0
+        elif name == CMSS_MODE and CMSS_SURR in self.ctls and CMSS_LEVEL in self.ctls:
+            pct = self.cmss_pct()			# the level moves over to the other mode's control
+            x, sr = self.ctls[CMSS_LEVEL], self.ctls[CMSS_SURR]
+            self.pending[name] = value
+            surround = self.ctls[name]['items'][value] == 'Surround'
+            self.pending[CMSS_SURR] = round(pct * sr['max']) if surround else 0
+            self.pending[CMSS_LEVEL] = 0 if surround else round(pct * x['max'])
+        else:
+            self.pending[name] = value
         self.debounce.start()
+
+    # the XP-based 5.1 mode's CMSS-3D: Xpand and Surround have a level control each, shown as one slider
+    def cmss_val(self, name):
+        return self.pending.get(name, (self.ctls.get(name) or {}).get('value')) or 0
+
+    def cmss_surround(self):
+        m = self.ctls.get(CMSS_MODE)
+        return bool(m and CMSS_SURR in self.ctls and m['items'][self.cmss_val(CMSS_MODE)] == 'Surround')
+
+    def cmss_pct(self):
+        n = CMSS_SURR if self.cmss_surround() else CMSS_LEVEL
+        return self.cmss_val(n) / max(1, self.ctls[n]['max'])
+
+    def cmss_shown(self):
+        return round(self.cmss_pct() * self.ctls[CMSS_LEVEL]['max'])
+
+    def cmss_name(self):
+        if CMSS_MODE not in self.ctls:
+            return 'Stereo Envelopment'
+        return 'Surround' if self.cmss_surround() else 'Xpand'
 
     def flush(self):
         order = [n for _, c, _, l in LAYOUT for n in (c, *subs(l))]
-        for name in sorted(self.pending, key=lambda n: order.index(n) if n in order else 99):
+        # the voice effect last: its settings are the new ones when it starts
+        for name in sorted(self.pending, key=lambda n: 999 if n == VOICE_CTL else order.index(n) if n in order else 99):
             write_control(name, self.pending[name])
             if name not in NOT_SAVED:
                 self.saved[name] = self.pending[name]
         self.pending = {}
         save_settings(self.conf)
         self.refresh()
+
+    # voice effects: only the chosen effect's settings show; the user's presets come after the effects in the same list
+    def voice_names(self):
+        return [VOICE_NAMES.get(i, i) for i in self.ctls[VOICE_CTL]['items']]
+
+    def voice_fill(self):
+        """the list: the card's effects, then the user's presets"""
+        w = self.widgets[VOICE_CTL]
+        w.blockSignals(True)
+        w.clear()
+        for i, n in enumerate(self.voice_names()):
+            w.addItem(n, f'fx:{i}')
+        mine = self.saved.get(VOICE_PRESETS) or {}
+        if mine:
+            w.insertSeparator(w.count())
+        for n in mine:
+            w.addItem(n, f'preset:{n}')
+        w.setCurrentIndex(self.voice_index())
+        w.blockSignals(False)
+
+    def voice_state(self):
+        """the effect that is on and everything that belongs to it (None: no effect)"""
+        c = self.ctls[VOICE_CTL]
+        val = lambda n: self.pending.get(n, self.ctls[n]['value'])
+        fx = c['items'][val(VOICE_CTL)]
+        if fx == 'Off':
+            return None
+        ctl = {n: val(n) for n in self.ctls if n.startswith('DSP Voice ') and n.split()[2] == fx and n != voice_control(fx) and self.ctls[n]['value'] is not None}
+        return {'effect': fx, 'ctl': ctl, 'set': dict((self.saved.get(VOICE_SET) or {}).get(fx) or {}), 'level': val(VOICE_LEVEL)}
+
+    def voice_preset(self):
+        """the name of the saved preset these settings are, or None"""
+        now = self.voice_state()
+        return next((n for n, p in (self.saved.get(VOICE_PRESETS) or {}).items() if p == now), None) if now else None
+
+    def voice_index(self):
+        w, name = self.widgets[VOICE_CTL], self.voice_preset()
+        i = w.findData(f'preset:{name}') if name else -1
+        return i if i >= 0 else w.findData(f'fx:{self.ctls[VOICE_CTL]["value"]}')
+
+    def voice_store(self):
+        now = self.voice_state()
+        if now is None:
+            return
+        mine = self.saved.setdefault(VOICE_PRESETS, {})
+        name, ok = QInputDialog.getText(self, 'Save voice preset', 'Name:', text=self.voice_preset() or self.voice_last or '')
+        name = name.strip()[:30]
+        if not ok or not name:
+            return
+        if name in self.voice_names():
+            QMessageBox.information(self, 'Save voice preset', f'"{name}" is the name of an effect. Choose another one.')
+            return
+        if name in mine and QMessageBox.question(self, 'Save voice preset', f'Replace the preset "{name}"?') != QMessageBox.StandardButton.Yes:
+            return
+        mine[name] = now
+        self.voice_last = name
+        save_settings(self.conf)
+        self.voice_fill()
+        self.voice_show()
+
+    def voice_remove(self):
+        name = self.voice_preset()
+        if name is None or QMessageBox.question(self, 'Delete voice preset', f'Delete the preset "{name}"?') != QMessageBox.StandardButton.Yes:
+            return
+        self.saved[VOICE_PRESETS].pop(name)
+        save_settings(self.conf)
+        self.voice_last = None
+        self.voice_fill()
+        self.voice_show()
+
+    def voice_apply(self, name):
+        p = (self.saved.get(VOICE_PRESETS) or {}).get(name)
+        if p is None or p['effect'] not in self.ctls[VOICE_CTL]['items']:
+            return
+        fx = p['effect']
+        if fx in self.voice_pages:		# computed settings: kept by the driver until the effect is chosen
+            self.saved.setdefault(VOICE_SET, {})[fx] = dict(p['set'])
+            if not p['set']:
+                self.saved[VOICE_SET].pop(fx)
+            self.voice_pages[fx].load()
+            self.voice_send(fx)
+        for n, v in p['ctl'].items():
+            if n in self.ctls:
+                self.change(n, v)
+        self.change(VOICE_LEVEL, p['level'])
+        self.voice_last = name
+        self.change(VOICE_CTL, self.ctls[VOICE_CTL]['items'].index(fx))
+
+    def voice_values(self, fx):
+        saved = (self.saved.get(VOICE_SET) or {}).get(fx) or {}
+        return {**voice_defaults(fx), **{k: val(saved[k]) for k, _, _, val, _, _ in VOICE_SLIDERS[fx] if k in saved}}
+
+    def voice_send(self, fx):
+        words = voice_words(fx, self.voice_values(fx))
+        run('amixer', '-q', '-c', CARD, 'cset', f'iface=CARD,name={voice_control(fx)}', ','.join(str(v) for v in words.values()))
+
+    def voice_refresh(self):
+        """after a change of a computed setting (no control of the card shows it): is it still the preset?"""
+        w = self.widgets.get(VOICE_CTL)
+        if w is not None:
+            w.blockSignals(True)
+            w.setCurrentIndex(self.voice_index())
+            w.blockSignals(False)
+            self.voice_show()
+
+    def voice_pick(self, i):
+        what, _, x = (self.widgets[VOICE_CTL].itemData(i) or '').partition(':')
+        if what == 'preset':
+            self.voice_apply(x)
+        elif what == 'fx':
+            self.change(VOICE_CTL, int(x))
+
+    def voice_show(self):
+        c = self.ctls.get(VOICE_CTL)
+        if c is None or c['value'] is None or VOICE_CTL not in self.widgets:
+            return False
+        now, changed = c['items'][c['value']], False
+        for fx, w in self.voice_pages.items():
+            if w.isHidden() == (fx == now):
+                w.setVisible(fx == now)
+                changed = True
+        for name, w in self.widgets.items():
+            if not name.startswith('DSP Voice ') or name in (VOICE_CTL, VOICE_LEVEL, VOICE_MON, VOICE_REC):
+                continue
+            show = name[len('DSP Voice '):].split()[0] == now
+            for x in (self.labels.get(name), self.rows.get(name, w)):
+                if x is not None and x.isHidden() == show:
+                    x.setVisible(show)
+                    changed = True
+        self.voice_save.setEnabled(now != 'Off')
+        self.voice_del.setEnabled(self.voice_preset() is not None)
+        for name, tip in VOICE_TIP.items():
+            if name in self.widgets:
+                self.widgets[name].setToolTip(tip)
+        return changed
+
+    # EAX rooms: the card knows its 34 presets; an edited room is the tray's 'Custom' (base preset + the computed words on top of it)
+    def eax_state(self):
+        return self.saved.setdefault(EAX_CUSTOM, {})
+
+    def eax_label(self):
+        c = self.ctls[EAX_CTL]
+        return c['items'][c['value']]
+
+    def eax_custom(self):
+        st, c = self.saved.get(EAX_CUSTOM) or {}, self.ctls.get(EAX_CTL)
+        if st.get('custom') and c and c['value'] is not None and c['items'][c['value']] != st.get('base'):
+            st['custom'] = False		# a preset chosen elsewhere (alsamixer)
+        return bool(st.get('custom'))
+
+    def eax_send(self, room):
+        run('amixer', '-q', '-c', CARD, 'cset', f'iface=CARD,name={EAX_RAW}', ','.join(str(v) for v in eax_raw(room)))
+
+    # the user's own rooms: after the card's list and Custom, behind a separator; a room = its base preset + the 14 settings
+    def eax_mine(self):
+        return self.saved.get(EAX_USER) or {}
+
+    def eax_fill(self):
+        w, n = self.widgets[EAX_CTL], len(self.ctls[EAX_CTL]['items'])
+        w.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        w.setMinimumContentsLength(15)		# the card's longest names (Carpet Hallway, Stone Corridor) stay readable beside the buttons
+        w.blockSignals(True)
+        while w.count() > n + 1:
+            w.removeItem(w.count() - 1)
+        if self.eax_mine():
+            w.insertSeparator(w.count())
+            w.addItems(list(self.eax_mine()))
+        w.setCurrentIndex(self.eax_index())
+        w.blockSignals(False)
+
+    def eax_user(self):
+        """the name of the user's room that is on now, or None"""
+        if not self.eax_custom():
+            return None
+        st = self.eax_state()
+        same = [k for k, v in self.eax_mine().items() if v.get('base') == st.get('base') and v.get('room') == st.get('room')]
+        return self.eax_last if self.eax_last in same else (same[0] if same else None)
+
+    def eax_index(self):
+        c, w = self.ctls[EAX_CTL], self.widgets.get(EAX_CTL)
+        if not self.eax_custom():
+            return c['value']
+        u = self.eax_user()
+        i = w.findText(u) if u and w is not None else -1
+        return i if i > len(c['items']) else len(c['items'])
+
+    def eax_store(self):
+        st, items = self.eax_state(), self.ctls[EAX_CTL]['items']
+        base = st['base'] if self.eax_custom() else self.eax_label()
+        room = dict(st['room']) if self.eax_custom() else eax_room(self.eax_label())
+        name, ok = QInputDialog.getText(self, 'Save EAX room', 'Name:', text=self.eax_user() or '')
+        name = name.strip()[:30]
+        if not ok or not name:
+            return
+        if name in items or name == 'Custom':
+            QMessageBox.information(self, 'Save EAX room', f'"{name}" is the name of a preset. Choose another one.')
+            return
+        mine = self.saved.setdefault(EAX_USER, {})
+        if name in mine and QMessageBox.question(self, 'Save EAX room', f'Replace your room "{name}"?') != QMessageBox.StandardButton.Yes:
+            return
+        mine[name] = {'base': base, 'room': room}
+        self.eax_apply_user(name)
+
+    def eax_remove(self):
+        name = self.eax_user()
+        if name is None or QMessageBox.question(self, 'Delete EAX room', f'Delete your room "{name}"?') != QMessageBox.StandardButton.Yes:
+            return
+        self.saved[EAX_USER].pop(name)
+        self.eax_last = None
+        save_settings(self.conf)
+        self.eax_fill()
+        self.refresh()
+
+    def eax_apply_user(self, name):
+        p, st = self.eax_mine()[name], self.eax_state()
+        st['base'], st['room'], st['custom'] = p['base'], dict(p['room']), True
+        self.eax_last = name
+        items = self.ctls[EAX_CTL]['items']
+        idx = items.index(st['base']) if st['base'] in items else 0
+        self.ctls[EAX_CTL]['value'] = idx
+        self.saved[EAX_CTL] = idx
+        write_control(EAX_CTL, idx)	# the base's own pan and low cut first, then the room's words on top
+        self.eax_send(st['room'])
+        save_settings(self.conf)
+        if self.editor:
+            self.editor.load(st['room'])
+        self.eax_fill()
+        self.refresh()
+
+    def eax_pick(self, i):
+        st, n = self.eax_state(), len(self.ctls[EAX_CTL]['items'])
+        if i > n:			# one of the user's rooms (n = Custom, n + 1 = the separator)
+            name = self.widgets[EAX_CTL].itemText(i)
+            if name in self.eax_mine():
+                self.eax_apply_user(name)
+            return
+        if i < n:			# a preset or room
+            st['custom'] = False
+            self.ctls[EAX_CTL]['value'] = i
+            self.change(EAX_CTL, i)
+            if self.editor:
+                self.editor.load(eax_room(self.ctls[EAX_CTL]['items'][i]))
+            return
+        if 'room' not in st:
+            st['base'], st['room'] = self.eax_label(), eax_room(self.eax_label())
+        st['custom'] = True
+        idx = self.ctls[EAX_CTL]['items'].index(st['base']) if st['base'] in self.ctls[EAX_CTL]['items'] else 0
+        self.ctls[EAX_CTL]['value'] = idx
+        self.saved[EAX_CTL] = idx
+        write_control(EAX_CTL, idx)	# the base's own pan and low cut first, then the room's words on top
+        self.eax_send(st['room'])
+        save_settings(self.conf)
+        if self.editor:
+            self.editor.load(st['room'])
+
+    def eax_edited(self, room):
+        """a slider moved: this is now the Custom room, starting from the preset that is on"""
+        st = self.eax_state()
+        if not st.get('custom'):
+            st['base'] = self.eax_label()
+            self.saved[EAX_CTL] = self.ctls[EAX_CTL]['value']
+        st['custom'], st['room'] = True, dict(room)
+        w = self.widgets.get(EAX_CTL)
+        if w is not None:
+            w.blockSignals(True)
+            w.setCurrentIndex(len(self.ctls[EAX_CTL]['items']))
+            w.blockSignals(False)
+
+    def eax_push(self):
+        st = self.eax_state()
+        if st.get('custom'):
+            self.eax_send(st['room'])
+            save_settings(self.conf)
+
+    def eax_reset(self):
+        st = self.eax_state()
+        w = self.widgets.get(EAX_CTL)
+        base = st.get('base') if st.get('custom') else self.eax_label()
+        items = self.ctls[EAX_CTL]['items']
+        if w is not None and base in items:
+            self.eax_pick(items.index(base))
+            st.pop('room', None)
+            w.blockSignals(True)
+            w.setCurrentIndex(items.index(base))
+            w.blockSignals(False)
+
+    def eax_toggle(self, on):
+        self.eax_open = on
+        if self.editor:
+            st = self.eax_state()
+            self.editor.load(st['room'] if st.get('custom') else eax_room(self.eax_label()))
+            self.editor.setVisible(on)
+            QTimer.singleShot(50, self.fit)
 
     def source(self, item):
         set_source(item, self.ctls[SOURCE_CTL])

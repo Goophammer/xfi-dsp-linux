@@ -23,9 +23,11 @@ void ct20k1_reg_write(struct hw *hw, u32 reg, u32 data);
 void ct20k1_set_freeze(bool on);
 int ct20k1_codec_write(struct hw *hw, u32 device, u32 reg, u32 data);
 void ct20k1_mic_select(struct hw *hw);
+void ct20k1_srcs_off(struct hw *hw);
 void ct20k1_mic_boost(struct hw *hw, unsigned int db);
 void ct20k1_auto_mute(struct hw *hw, bool enabled);
 void ct20k1_rear_mute(struct hw *hw, bool mute);
+void ct20k1_codec_reset(struct hw *hw, bool low, unsigned int dac_how);
 void ct20k1_dac_mute(struct hw *hw, unsigned int how);
 bool ct20k1_dac_muted(void);
 

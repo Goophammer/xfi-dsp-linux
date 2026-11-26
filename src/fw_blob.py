@@ -11,7 +11,8 @@ Creative's DSP code, so it is generated locally and never distributed (the b43-f
 Format v2 (little endian):
   "XFIW" u32 version=2, u32 n_ops, u32 n_controls
   stream: u32 src (playback converter), u32 map_entry (its transport map entry: dev/hi/lo at +0/+4/+8),
-          u32 loop_sa (device address of the playback buffer), u32 capture converter (0 = none; its setup ops are
+          u32 loop_sa (device address of the playback buffer), u32 capture converter (bits 0-15, 0 = none; bits 16+ =
+          S32 channels in its loop, 0 = 2; its setup ops are
           appended to the sequence, its loop is the driver's recording buffer, ct_dsp_fx.c WIN_REC_VA)
   n_ops ops, then n_controls controls
   op = u32 w0 (opcode << 28 | arg), u32 w1:
@@ -21,6 +22,7 @@ Format v2 (little endian):
     7 DEVLO  reg devaddr - low 32 bits of the bus address of OUR page backing that device page (page tables)
     8 DEVHI  reg devaddr - high 32 bits
     9 CODEC  device (data << 8 | reg) - codec register over the card's I2C (DAC 0x180080, ADC 0x1a0080)
+   10 TASK   pc - controls only ('DSP Voice Effect'): the DSP task this state runs (ct_winmode.c wm_voice_apply)
   buffer ids (BUFLO/HI): 4..19 page-table pages pt0..pt15, 20 BAR3, 21 BAR3 + 1 MB
   control = char name[44], u32 n_states, then per state: char label[16], u32 n_ops, n_ops ops
             (2 states named "off"/"on" -> an ALSA switch, otherwise an enumeration; n_states bits 16-30 = the trace's
@@ -34,6 +36,11 @@ Format v2 (little endian):
 Translation of Windows' guest addresses (any boot): page-table registers 0x13B000-0x13B07C -> pt pages; 0x80000000 /
 0x80100000 (guest BAR3) -> BAR3; any other guest page written to a transport map entry (0x130020 + 32n + 8, or map A
 0x130008) -> DEV of the device address written to that entry; the register just below always gets the HI part.
+mode.json "bar3": "0x...": the trace's BAR3 base when it is not 0x80000000 (XP with HOSTBAR=1, win11pc: the host's).
+mode.json "trace": "xp" (a Windows XP VM trace, 32-bit driver): XP writes guest PHYSICAL pages (e.g. 0x095c1000), not
+Win11's 0x7a-0x7c pages - every page-table pointer pair 0x13B004 + 8k -> pt k, every page-aligned value at a map entry ->
+DEV of its device address; map entries of device addresses outside Linux's 32 MB window (XP's own playback buffer
+0x3ba5000, its stream entry) -> the stream's own buffer page (loop_sa), never XP's stale host address.
 Delays: every trace pause >= --min-gap-us (default 200), capped at 1 s.
 
 Usage: python3 fw_blob.py SEQ.txt MODE.json DRIVERDIR OUT.bin [--min-gap-us N]
@@ -52,6 +59,28 @@ BAR3 = {0x80000000: 20, 0x80100000: 21}
 
 def is_guest(v):
     return v in BAR3 or ((v >> 24) in (0x7A, 0x7B, 0x7C) and not v & 0xFFF)
+
+
+def translate_xp(rows, spare):
+    """translate() for an XP trace (mode.json "trace": "xp"); spare = device page for entries outside the window"""
+    lo, hi = {}, {}
+    last = {}
+    for i, (t, a, v, blk) in enumerate(rows):
+        if blk == 'TRANSPORT':
+            map_ptr = (0x130020 <= a < 0x13A300 and (a - 0x130020) % 32 == 8) or a in (0x130008, 0x130018)
+            if 0x13B004 <= a <= 0x13B07C and (a - 0x13B004) % 8 == 0:
+                lo[i] = ('buf', 4 + (a - 0x13B004) // 8)
+            elif v in BAR3:
+                lo[i] = ('buf', BAR3[v])
+            elif map_ptr and v and not v & 0xFFF:
+                dev = last.get(a - 8, 0)
+                lo[i] = ('dev', dev if dev < 0x2000000 else spare)	# ct_dsp_fx_devpage(): 16 x 512 pages
+            elif is_guest(v):
+                sys.exit(f"fw_blob: guest address {v:#x} written to unexpected register {a:#x} (row {i})")
+            if i in lo:
+                hi[a - 4] = lo[i]
+            last[a] = v
+    return lo, hi
 
 
 def translate(rows):
@@ -75,10 +104,11 @@ def translate(rows):
     return lo, hi
 
 
-def ops_for(rows, min_gap_us=200, keep=()):
+def ops_for(rows, min_gap_us=200, keep=(), xp_spare=None):
     """keep: [t0, t1] windows (seq time) whose pauses the driver always replays (OP_DELAY arg bit 0), also with its fast
-    start - the Entertainment mic's converters only start if Windows' pauses around their setup are kept (2026-11-17)"""
-    lo, hi = translate(rows)
+    start - the Entertainment mic's converters only start if Windows' pauses around their setup are kept (2026-11-17).
+    xp_spare: an XP trace (translate_xp), the device page for map entries outside the window"""
+    lo, hi = translate(rows) if xp_spare is None else translate_xp(rows, xp_spare)
     ops = []
     prev = rows[0][0] if rows else 0
     cur_hi = {}
@@ -139,7 +169,15 @@ def main():
     gap = int(sys.argv[sys.argv.index('--min-gap-us') + 1]) if '--min-gap-us' in sys.argv else 200
     mode = json.load(open(modef))
     rows = fw_seq.resolve(seq, root)
-    ops = ops_for(rows, gap, mode.get('keep_pauses', []))
+    xp = mode.get('trace') == 'xp'
+    # "bar3": the trace's card-memory window (BAR3) if not Win11-q35's 0x80000000: XP traces made with HOSTBAR=1 (and
+    # win11pc traces) have the guest BAR3 = the host's, e.g. 0xe8000000. Its two pages are the tank (the DSP's delay
+    # lines): they must go to the card's memory like 0x80000000 - as plain device pages they landed in host RAM, where
+    # the tank starves at 4x (Entertainment; 2026-11-21: EAX reverb silent)
+    if 'bar3' in mode:
+        b3 = int(mode['bar3'], 16)
+        BAR3.update({b3: 20, b3 + 0x100000: 21})
+    ops = ops_for(rows, gap, mode.get('keep_pauses', []), int(mode['stream']['loop_sa'], 16) & ~0xFFF if xp else None)
     # post_writes: fixed register values after the sequence, e.g. the master-volume parameters at 1.0 (0 dB) - the
     # trace carries the VM's Windows volume slider (Game3 capture: 30% -> parameter targets 0.2985)
     ops += [((OP_WRITE << 28) | int(a, 16), int(v, 16)) for a, v in mode.get('post_writes', [])]
@@ -151,6 +189,13 @@ def main():
             ops.append(((kind << 28) | int(o[1], 16), int(o[2], 16)) if kind else
                        ((OP_WRITE << 28) | int(o[0], 16), int(o[1], 16)))
     ctl_blobs = []
+    cat = []
+
+    def entries():				# the catalog, only when a control refers to it
+        if not cat and any(str(v).startswith('@')
+                           for c in mode.get('controls', []) for st in c.get('states', []) for _, v in st.get('writes', [])):
+            cat.append(fw_seq.open_seq(seq, root)[0])
+        return cat[0] if cat else {}
     for c in mode.get('controls', []):
         if len(c['name'].encode()) > 43:	# ALSA's limit; cut, the tray and the driver would not find it
             sys.exit(f"control name too long (max 43): {c['name']}")
@@ -161,8 +206,9 @@ def main():
         b = c['name'].encode()[:43].ljust(44, b'\0') + struct.pack('<I', cnt)
         for st in c['states']:
             # ["delay", us]: a pause inside the state (Bass Redirection's fade, ct_winmode.c wm_br_params)
-            sops = [(OP_DELAY << 28, int(v)) if a == 'delay' else ((OP_WRITE << 28) | int(a, 16), int(v, 16))
-                    for a, v in st.get('writes', [])]
+            # ["task", pc]: the DSP task this state runs. A value "@S:k:f" = a word of the user's driver files (fw_seq.py)
+            sops = [(OP_DELAY << 28, int(v)) if a == 'delay' else (10 << 28 | int(v, 16), 0) if a == 'task' else
+                    ((OP_WRITE << 28) | int(a, 16), fw_seq.value(entries(), v)) for a, v in st.get('writes', [])]
             flag = 0x80000000 if st.get('restore') else 0
             b += st['label'].encode()[:15].ljust(16, b'\0') + struct.pack('<I', flag | len(sops)) + pack_ops(sops)
         ctl_blobs.append(b)
@@ -175,7 +221,7 @@ def main():
         # src word: bits 16+ = channels of the stream if not stereo (8: converters src..src+7)
         src_word = st['src'] | (st['channels'] << 16 if st.get('channels', 2) != 2 else 0)
         f.write(struct.pack('<IIII', src_word, int(st['map_entry'], 16), int(st['loop_sa'], 16),
-                            cap['src'] if cap else 0))
+                            (cap['src'] | (cap['channels'] << 16 if cap.get('channels', 2) != 2 else 0)) if cap else 0))
         f.write(pack_ops(ops))
         for b in ctl_blobs:
             f.write(b)

@@ -8,7 +8,7 @@
 #                                  in the background after boot, with a crash guard - if a start never finished (freeze),
 #                                  the next boot skips it (see the script; disable: sudo touch /etc/xfi-dsp-noautostart)
 #   - tray app                  -> /usr/local/bin/xfi-tray, started at login (~/.config/autostart/xfi-tray.desktop): the DSP's
-#                                  controls, and your settings restored after every boot; its Stereo Envelopment (gamehp) =
+#                                  controls, and your settings restored after every boot; its Stereo Envelopment (ent51) =
 #                                  /usr/local/bin/xfi-upmix + /usr/local/share/xfi-dsp/xfi_upmix{,51}.conf
 #   - PipeWire output           -> card profile "X-Fi DSP" (ALSA device 6 through the DSP; the taskbar
 #                                  volume moves the DSP's master volume after the effects, as in Windows):
@@ -16,8 +16,8 @@
 #                                  ~/.local/share/xfi-dsp/xfi-dsp-output.conf (its mixer path: DSP Master)
 #                                  ~/.local/share/xfi-dsp/xfi-dsp-input.conf (mic "X-Fi DSP Mic" = device 7)
 #                                  ~/.config/wireplumber/wireplumber.conf.d/xfi-dsp.conf (selects it for the X-Fi)
-# Tests afterwards: src/rearm.sh loads the build in src/ (insmod - ignores this install) and, if it exists, the TEST
-# firmware /lib/firmware/ctxfi/xfi20k1-dsp-test.bin; the installed firmware only changes when this runs again.
+# Tests afterwards: ./src/xfi_test.sh loads the build in src/ (insmod - ignores this install) with the TEST firmware
+# /lib/firmware/ctxfi/xfi20k1-dsp-test.bin; the installed firmware only changes when this runs again.
 # The module is built for ONE kernel: after a kernel update rebuild it (make -C /lib/modules/$(uname -r)/build
 # M=$PWD/src modules) and run this again. The firmware file contains Creative's DSP code: it is generated locally
 # and must not be shared.
@@ -25,11 +25,12 @@
 #   sudo ./src/xfi_dsp_install.sh install-dkms    driver through DKMS, rebuilt for every new kernel (needs dkms)
 #   sudo ./src/xfi_dsp_install.sh install-nodkms  driver for the running kernel only, survives reboots until a kernel update
 #   sudo ./src/xfi_dsp_install.sh install         DKMS if it is installed, otherwise like install-nodkms
-#                                                 (then reboot, or: sudo ./src/rearm.sh after the first install)
-#   Mode: sudo env XFI_MODE=gamehp|ent|ent51 ./src/xfi_dsp_install.sh install...   default gamehp = Game mode, 7.1 input
-#   through CMSS-3D Headphone, PipeWire output 7.1; ent = Entertainment mode 2/2.1 speakers; ent51 = Entertainment mode
-#   5.1 speakers (PipeWire output 5.1, PipeWire's own stereo upmix off: ~/.config/pipewire/*/xfi-dsp-upmix.conf). (hp71 = gamehp's old name; the old
-#   stereo Game mode 'game' was dropped 2026-11-11: gamehp does everything it did)
+#                                                 (then reboot, or start it now: sudo /usr/local/sbin/xfi-dsp-mode <mode>)
+#   Mode: sudo env XFI_MODE=hp|ent|ent51 ./src/xfi_dsp_install.sh install...   default hp = Entertainment mode,
+#   headphones, 7.1 input through CMSS-3D Headphone, PipeWire output 7.1; ent = Entertainment mode 2/2.1 speakers; ent51 =
+#   Entertainment mode 5.1 speakers (PipeWire output 5.1, PipeWire's own stereo upmix off: ~/.config/pipewire/*/xfi-dsp-upmix.conf).
+#   The Game modes are gone: 'game' (stereo) since 2026-11-11, 'gamehp' (7.1 + headphones, called hp71 before) since 2026-11-25 -
+#   hp does everything gamehp did and more; XFI_MODE=gamehp or hp71 installs hp. hp was called enthp until 2026-11-25 (still accepted).
 #   Every mode that can be built is installed too: the tray app's menu switches between them (/usr/local/sbin/
 #   xfi-dsp-mode via pkexec; /etc/polkit-1/rules.d/49-xfi-dsp.rules allows that for you without a password).
 #   To try something without installing: ./src/xfi_test.sh
@@ -40,12 +41,13 @@
 #   ./src/xfi_dsp_install.sh pipewire-off       remove only the PipeWire part
 set -eu
 cd "$(dirname "$0")/.."
-MODE=${XFI_MODE:-gamehp}
+MODE=${XFI_MODE:-hp}
 case $MODE in
-gamehp|ent|ent51) ;;
-hp71) MODE=gamehp ;;		# its old name
-game) echo "the stereo Game mode 'game' was dropped: use gamehp (Game mode, everything 'game' had and more) or ent"; exit 1 ;;
-*) echo "unknown XFI_MODE '$MODE' - use gamehp, ent or ent51"; exit 1 ;;
+hp|ent|ent51) ;;
+enthp) MODE=hp ;;		# its name until 2026-11-25
+gamehp|hp71) echo "the Game mode '$MODE' was dropped (2026-11-25): installing hp, the headphone mode that replaces it"; MODE=hp ;;
+game) echo "the stereo Game mode 'game' was dropped: use hp (headphones) or ent (stereo speakers)"; exit 1 ;;
+*) echo "unknown XFI_MODE '$MODE' - use hp, ent or ent51"; exit 1 ;;
 esac
 if [ "$(id -u)" = 0 ]; then
 	U=${SUDO_USER:-}
@@ -60,17 +62,18 @@ FW=/lib/firmware/ctxfi/xfi20k1-dsp.bin
 CONF=/etc/modprobe.d/xfi-dsp.conf		# old autostart (winmode_autostart=1, before 2026-11-01) - removed
 SVC=/etc/systemd/system/xfi-dsp.service
 DEPMODC=/etc/depmod.d/xfi-dsp.conf
-DKMS_VER=2026.11.18.1
+DKMS_VER=2026.11.26.1
 AUTO=/usr/local/sbin/xfi-dsp-autostart
 TRAY=/usr/local/bin/xfi-tray
-UPMIX=/usr/local/bin/xfi-upmix		# tray's "Stereo Envelopment" (gamehp 7.1, ent51 5.1), filters in /usr/local/share/xfi-dsp
+UPMIX=/usr/local/bin/xfi-upmix		# tray's "Stereo Envelopment" (ent51 5.1), filters in /usr/local/share/xfi-dsp
 PWC=$UHOME/.config/pipewire/pipewire.conf.d/xfi-dsp.conf	# old: a separate sink node (before 2026-10-30)
 PSET=$UHOME/.local/share/xfi-dsp/xfi-dsp.conf
 WPC=$UHOME/.config/wireplumber/wireplumber.conf.d/xfi-dsp.conf
 UPMIXC="$UHOME/.config/pipewire/client.conf.d/xfi-dsp-upmix.conf $UHOME/.config/pipewire/pipewire-pulse.conf.d/xfi-dsp-upmix.conf"	# ent51: PipeWire upmix off
 TRAYDT=$UHOME/.config/autostart/xfi-tray.desktop
 FWSRC=firmware/xfi20k1-dsp-$MODE.bin
-MODES="gamehp ent ent51"		# all installed (/lib/firmware/ctxfi/xfi20k1-dsp-<mode>.bin): the tray switches between them
+MODES="hp ent ent51"		# all installed (/lib/firmware/ctxfi/xfi20k1-dsp-<mode>.bin): the tray switches between them
+OLD_MODES="gamehp enthp"	# dropped or renamed modes: their installed firmware is removed (else the tray would still offer them)
 SWITCH=/usr/local/sbin/xfi-dsp-mode	# root helper for that, with its scripts in /usr/local/share/xfi-dsp
 POLKIT=/etc/polkit-1/rules.d/49-xfi-dsp.rules	# lets $U run it through pkexec without a password
 
@@ -114,19 +117,27 @@ DKMSEOF
 	printf 'override snd_ctxfi * updates/dkms\noverride snd_ctxfi * extra\n' > "$DEPMODC"
 }
 as_user() { if [ "$(id -u)" = 0 ]; then sudo -u "$U" "$@"; else "$@"; fi; }
+# pw_restart [units]: by default only WirePlumber, which reads the profile set when it sets up the card; apps stay
+# connected to PipeWire and are moved back to the card. Restarting pipewire or pipewire-pulse cuts every app off the
+# sound server, and some crash or quit (Elisa, Steam, 2026-11-24): pw_install adds pipewire-pulse only when the ent51
+# upmix setting changes (it reads it at start), pipewire only to drop the old pre-2026-10-30 node file.
 pw_restart() {
-	as_user env XDG_RUNTIME_DIR=/run/user/$(id -u "$U") systemctl --user restart wireplumber pipewire pipewire-pulse 2>/dev/null ||
-		echo "(restart PipeWire yourself: systemctl --user restart wireplumber pipewire pipewire-pulse)"
+	local units=${1:-wireplumber}
+	# shellcheck disable=SC2086
+	as_user env XDG_RUNTIME_DIR=/run/user/$(id -u "$U") systemctl --user restart $units 2>/dev/null ||
+		echo "(restart it yourself: systemctl --user restart $units)"
 }
 pw_install() {
+	local units=wireplumber
+	[ -e "$PWC" ] && units="$units pipewire pipewire-pulse"
 	as_user rm -f "$PWC"
 	as_user mkdir -p "$(dirname "$PSET")" "$(dirname "$WPC")"
 	as_user cp src/xfi-dsp-output.conf src/xfi-dsp-input.conf src/xfi-dsp-mic.conf src/xfi-dsp-wuh.conf "$(dirname "$PSET")/"
 	P=$(dirname "$PSET")
 	case $MODE in
-	gamehp) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right
-	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh" ;;
 	ent) OUT_MAP=left,right; IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh" ;;	# ent has What U Hear too (2026-11-09)
+	hp) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right	# Entertainment + Headphones
+	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh" ;;
 	ent51) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right
 	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh" ;;
 	*) OUT_MAP=left,right; IN_PATHS="$P/xfi-dsp-input" ;;
@@ -136,23 +147,28 @@ pw_install() {
 		sed -n '/^\[Mapping analog-stereo\]/,/^#/p' /usr/share/alsa-card-profile/mixer/profile-sets/default.conf >> '$PSET'"
 	as_user sh -c "sed 's|@PROFILE_SET@|$PSET|' src/wireplumber-xfi-dsp.conf > '$WPC'"
 	# 5.1 speakers: PipeWire would upmix stereo itself and put the full-range mix on the sub (its lfe-cutoff is 0); as on
-	# Windows, stereo stays stereo there (the card's Bass Redirection feeds the sub). It applies to all streams. A later
-	# PipeWire Xpand/Surround (CMSS-3D's job on Windows) would replace this file.
+	# Windows, stereo stays stereo there (the card's Bass Redirection feeds the sub, and since 2026-11-26 the card's own Xpand/Surround spreads
+	# stereo, which needs it as stereo). It applies to all streams.
+	# (only apps started after a change get it; pipewire-pulse is restarted for it, see pw_restart)
 	for d in $UPMIXC; do
 		if [ "$MODE" = ent51 ]; then
+			[ -e "$d" ] || units="$units pipewire-pulse"
 			as_user mkdir -p "$(dirname "$d")"
 			as_user sh -c "printf '%s\n' '# xfi-dsp ($MODE): no PipeWire upmix of stereo to 5.1 (xfi_dsp_install.sh)' 'stream.properties = { channelmix.upmix = false }' > '$d'"
 		else
+			[ -e "$d" ] && units="$units pipewire-pulse"
 			as_user rm -f "$d"
 		fi
 	done
-	pw_restart
+	pw_restart "$(echo "$units" | tr ' ' '\n' | awk '!s[$0]++' | xargs)"
 	echo "PipeWire: $PSET, $WPC - pick the card profile 'X-Fi DSP' if it is not selected"
 }
 pw_remove() {
+	local units=wireplumber d
+	for d in $UPMIXC $PWC; do [ -e "$d" ] && units="wireplumber pipewire pipewire-pulse"; done
 	as_user rm -f $UPMIXC
 	as_user rm -f "$PWC" "$PSET" "$WPC" "$(dirname "$PSET")/xfi-dsp-output.conf" "$(dirname "$PSET")/xfi-dsp-input.conf" "$(dirname "$PSET")/xfi-dsp-mic.conf" "$(dirname "$PSET")/xfi-dsp-wuh.conf"
-	pw_restart
+	pw_restart "$units"
 }
 
 case "${1:-}" in
@@ -197,6 +213,7 @@ install)
 	for m in $MODES; do
 		[ -f "firmware/xfi20k1-dsp-$m.bin" ] && install -D -m 644 "firmware/xfi20k1-dsp-$m.bin" "/lib/firmware/ctxfi/xfi20k1-dsp-$m.bin"
 	done
+	for m in $OLD_MODES; do rm -f "/lib/firmware/ctxfi/xfi20k1-dsp-$m.bin"; done
 	echo "$MODE" > /etc/xfi-dsp-mode
 	echo "$U" > /etc/xfi-dsp-user
 	rm -f "$CONF"
@@ -205,6 +222,7 @@ install)
 	install -D -m 755 src/xfi_tray.py "$TRAY"
 	install -D -m 755 src/xfi_upmix.sh "$UPMIX"
 	install -D -m 644 src/xfi_upmix.conf /usr/local/share/xfi-dsp/xfi_upmix.conf
+	install -D -m 644 src/xfi_heli.flac /usr/local/share/xfi-dsp/xfi_heli.flac	# the tray's CMSS-3D test
 	install -D -m 644 src/xfi_upmix51.conf /usr/local/share/xfi-dsp/xfi_upmix51.conf
 	# the tray's mode switch: the helper, what it runs (driver reload, PipeWire setup), and the polkit rule
 	install -D -m 755 src/xfi-dsp-mode.sh "$SWITCH"
@@ -235,7 +253,7 @@ install)
 		echo "WARNING: Secure Boot is on but DKMS did not sign the module (DKMS older than 3.0?) - it won't load."
 	fi
 	./src/xfi_secureboot.sh enroll || echo "WARNING: the signing key could not be queued for enrollment - with Secure Boot on the driver won't load"
-	echo "Reboot to start it."
+	echo "Reboot to start it, or start it now (not while a new Secure Boot key waits for the reboot): sudo /usr/local/sbin/xfi-dsp-mode $MODE"
 	echo "Effects: alsamixer -c XFi (DSP Crystalizer, DSP SVM, DSP EQ, ...)"
 	;;
 uninstall)
@@ -243,7 +261,7 @@ uninstall)
 	command -v dkms >/dev/null && dkms_remove
 	rm -f "$KDIR/snd-ctxfi.ko" "$FW" "$CONF" "$SVC" "$AUTO" "$DEPMODC" /etc/xfi-dsp-mode /etc/xfi-dsp-user "$TRAY" "$TRAYDT" "$UPMIX" \
 		"$SWITCH" "$POLKIT"
-	for m in $MODES; do rm -f "/lib/firmware/ctxfi/xfi20k1-dsp-$m.bin"; done
+	for m in $MODES $OLD_MODES; do rm -f "/lib/firmware/ctxfi/xfi20k1-dsp-$m.bin"; done
 	rm -rf /usr/local/share/xfi-dsp
 	rm -rf /var/lib/xfi-dsp
 	systemctl daemon-reload

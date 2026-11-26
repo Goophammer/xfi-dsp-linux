@@ -88,6 +88,9 @@ struct winplay {
 	ktime_t t0;
 	u64 free_frames;		/* free-running (no Windows mode yet): frames discarded since t0 */
 	unsigned int vol;		/* index into winplay_gain_q16 */
+	bool route;			/* 7.1 firmware with a stereo route: lanes looked at, LFE stays on its lane */
+	bool surround;
+	u32 quiet;			/* frames since the other six lanes carried something */
 };
 
 /*
@@ -96,6 +99,17 @@ struct winplay {
  * CMSS and reaches the ears 8.5 dB lower. 1.884 in 16.16.
  */
 #define WINPLAY_LFE_GAIN	123444
+
+/*
+ * 5.1 / 7.1 input with a stereo route (ct_winmode_route_input; hp 7.1, the XP-based 5.1 test 2026-11-25): the sound is surround when any of the
+ * other lanes (all but front left/right) carries something (above -84 dB), and stereo again after WINPLAY_STEREO_AFTER frames without.
+ * 0 auto, 1 always stereo, 2 always surround.
+ */
+static unsigned int winplay_input;
+module_param(winplay_input, uint, 0644);
+MODULE_PARM_DESC(winplay_input, "5.1/7.1 input: route of front left/right, 0 = by the sound (default), 1 = stereo, 2 = surround");
+#define WINPLAY_MULTI_MIN	(1u << 17)
+#define WINPLAY_STEREO_AFTER	72000
 
 static u32 rd(struct winplay *p, u32 reg)
 {
@@ -153,6 +167,7 @@ static enum hrtimer_restart winplay_tick(struct hrtimer *t)
 	unsigned long flags;
 	u32 n, i, g = 65536, *src = NULL;
 	int c;
+	bool multi = false;
 
 	spin_lock_irqsave(&p->lock, flags);
 	if (!p->running || !p->ss) {
@@ -209,7 +224,10 @@ advance:
 
 			for (u32 k = 0; k < p->ch; k++)
 				d[k] = g == 65536 ? f[k] : (u32)(s32)(((s64)(s32)f[k] * g) >> 16);
-			if (p->ch == 8) {	/* FL FR FC LFE ...: see WINPLAY_LFE_GAIN */
+			if (p->route) {
+				for (u32 k = 2; k < p->ch && !multi; k++)
+					multi = (u32)((s32)f[k] ^ ((s32)f[k] >> 31)) > WINPLAY_MULTI_MIN;
+			} else if (p->ch == 8) {	/* FL FR FC LFE ...: see WINPLAY_LFE_GAIN */
 				s64 lfe = ((s64)(s32)d[3] * WINPLAY_LFE_GAIN) >> 16;
 
 				d[0] = (u32)(s32)clamp_t(s64, (s64)(s32)d[0] + lfe, S32_MIN, S32_MAX);
@@ -227,6 +245,16 @@ advance:
 		}
 	}
 	p->frames += n;
+	if (p->route && p->loop) {
+		unsigned int in = READ_ONCE(winplay_input);
+
+		if (multi)
+			p->quiet = 0;
+		else if (p->quiet < WINPLAY_STEREO_AFTER)
+			p->quiet += n;
+		p->surround = in ? in == 2 : multi || (p->surround && p->quiet < WINPLAY_STEREO_AFTER);
+		ct_winmode_surround(p->surround);
+	}
 out:
 	spin_unlock_irqrestore(&p->lock, flags);
 	if (elapsed)
@@ -269,6 +297,10 @@ static int winplay_setup_loop_quiet(struct winplay *p, bool warn)
 	u32 va;
 	size_t size;
 	void *buf = ct_dsp_fx_audio_buf(&va, &size);
+
+	p->route = ct_winmode_channels() >= 6 && ct_winmode_route_input();
+	p->quiet = WINPLAY_STEREO_AFTER;
+	p->surround = false;
 
 	if (p->ch != ct_winmode_channels()) {	/* opened before the firmware came up, with another channel count */
 		p->loop = NULL;

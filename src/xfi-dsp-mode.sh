@@ -3,15 +3,16 @@
 # Installed to /usr/local/sbin/xfi-dsp-mode by xfi_dsp_install.sh, with every mode's firmware and its helpers in
 # /usr/local/share/xfi-dsp. Runs as root: the tray app calls it through pkexec, and a polkit rule
 # (/etc/polkit-1/rules.d/49-xfi-dsp.rules) lets the user who installed it do that without a password.
-#   xfi-dsp-mode gamehp|ent|ent51
-# Takes about 10 s: PipeWire stops, the card is reset, the installed driver loaded again, the DSP started in the new
+#   xfi-dsp-mode hp|ent|ent51
+# Takes about 10 s: WirePlumber stops (apps keep running, PipeWire moves their sound back after), the card is reset, the installed driver loaded again, the DSP started in the new
 # mode, then the PipeWire output set up for it (7.1, stereo or 5.1).
 set -u
 S=/usr/local/share/xfi-dsp
 M=${1:-}
 case "$M" in
-gamehp|ent|ent51) ;;
-*) echo "usage: xfi-dsp-mode gamehp|ent|ent51"; exit 1 ;;
+hp|ent|ent51) ;;
+enthp) M=hp ;;		# its name until 2026-11-25
+*) echo "usage: xfi-dsp-mode hp|ent|ent51"; exit 1 ;;
 esac
 [ "$(id -u)" = 0 ] || { echo "run as root: pkexec xfi-dsp-mode $M"; exit 1; }
 F=/lib/firmware/ctxfi/xfi20k1-dsp-$M.bin
@@ -22,7 +23,8 @@ as_user() { runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$U")" "$@
 
 # on failure: the previous mode back (firmware, /etc/xfi-dsp-mode), started again, so the next boot is not left on
 # a mode that failed
-OLD=$(cat /etc/xfi-dsp-mode 2>/dev/null || echo gamehp)
+OLD=$(cat /etc/xfi-dsp-mode 2>/dev/null || echo hp)
+case "$OLD" in enthp|gamehp|hp71) OLD=hp ;; esac	# old names (a firmware no longer installed under them)
 ERR=
 start() {	# $1 = mode
 	install -m 644 "/lib/firmware/ctxfi/xfi20k1-dsp-$1.bin" /lib/firmware/ctxfi/xfi20k1-dsp.bin || { ERR="installing the firmware failed"; return 1; }

@@ -20,6 +20,7 @@ u32 ct_winmode_src(void);
 u32 ct_winmode_channels(void);
 /* recording converter of the loaded firmware (0 = none) - ct_winrec.c */
 u32 ct_winmode_cap_src(void);
+u32 ct_winmode_cap_channels(void);
 /* recording the mic (not What U Hear): ct_winrec.c sends its full-level channel to both sides */
 bool ct_winmode_rec_mono(void);
 /* the firmware's master volume (Windows' volume slider, after the effects) - driven by ct_winplay's control */
@@ -27,6 +28,9 @@ bool ct_winmode_rec_mono(void);
 int ct_winmode_set_master(unsigned int v);	/* -ENOENT: the firmware has none */
 bool ct_winmode_has_master(void);
 bool ct_winmode_running(void);
+/* a firmware with 7.1 input and a stereo route of its own (hp): ct_winplay tells which kind of sound plays; any context */
+bool ct_winmode_route_input(void);
+void ct_winmode_surround(bool on);
 /* the card stopped answering (reads all ones, e.g. the card moved in its slot): stop touching it; any context */
 void ct_winmode_card_gone(void);
 

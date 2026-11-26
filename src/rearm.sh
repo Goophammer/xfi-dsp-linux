@@ -1,7 +1,7 @@
 #!/bin/bash
-# rearm.sh - (re)load our snd-ctxfi on a freshly reset card, without rebooting: stops the audio server, unloads the
+# rearm.sh - (re)load our snd-ctxfi on a freshly reset card, without rebooting: stops WirePlumber (frees the card, apps stay connected), unloads the
 # X-Fi driver in use, does a PCI Power-Management reset (D0->D3hot->D0) of the card - a plain rmmod/insmod does not
-# clear the card's clock state - loads src/snd-ctxfi.ko (or KO=...), and starts the audio server again.
+# clear the card's clock state - loads src/snd-ctxfi.ko (or KO=...), and starts WirePlumber again.
 # Then start Windows mode with src/winmode_start.sh.
 #
 # Usage: sudo ./src/rearm.sh
@@ -24,16 +24,34 @@ R=/sys/kernel/xfi_dsp/reg_access
 # exactly what broke FULL=1. Target $SUDO_USER's session with its XDG_RUNTIME_DIR.
 AUDIO_USER=${SUDO_USER:-}
 AUDIO_UID=$([ -n "$AUDIO_USER" ] && id -u "$AUDIO_USER" 2>/dev/null)
-user_audio() { # user_audio stop|start
+# (2026-11-25) Only WirePlumber is stopped: it owns the card's devices, and when it goes PipeWire closes the X-Fi's PCMs
+# too, while apps stay connected to PipeWire and are moved back when WirePlumber returns. Stopping pipewire and
+# pipewire-pulse cut every app off the sound server, and some crashed or quit (Elisa, Steam: coredumps at each mode
+# switch, 2026-11-22..24). The whole server is stopped only if the card is still held after that (AUDIO_ALL=1).
+AUDIO_ALL=0
+user_audio() { # user_audio stop|start|stop-all
 	[ -n "$AUDIO_USER" ] || return 0
-	sudo -u "$AUDIO_USER" XDG_RUNTIME_DIR="/run/user/$AUDIO_UID" \
-		systemctl --user "$1" pipewire.socket pipewire-pulse.socket pipewire pipewire-pulse wireplumber 2>/dev/null || true
+	local units=wireplumber
+	[ "$1" = stop-all ] && { AUDIO_ALL=1; set -- stop; }
+	[ "$AUDIO_ALL" = 1 ] && units="pipewire.socket pipewire-pulse.socket pipewire pipewire-pulse wireplumber"
+	# shellcheck disable=SC2086
+	sudo -u "$AUDIO_USER" XDG_RUNTIME_DIR="/run/user/$AUDIO_UID" systemctl --user "$1" $units 2>/dev/null || true
 }
-# (2026-10-24) the .socket units must be stopped too: with only the services stopped, socket activation respawned
-# pipewire/wireplumber within a second, they reopened /dev/snd, rmmod failed and the PCI reset ran UNDER the bound driver.
-# free_snd: get the module out even when the desktop pipewire is holding the card.
-free_snd() { user_audio stop; sleep 0.3; fuser -k /dev/snd/* 2>/dev/null; sleep 0.2
-	for _ in 1 2 3 4 5; do lsmod | grep -q '^snd_ctxfi' || return 0; rmmod snd_ctxfi 2>/dev/null && return 0; sleep 0.4; done; }
+# (2026-10-24) for the whole server the .socket units must be stopped too: with only the services stopped, socket activation
+# respawned pipewire/wireplumber within a second, they reopened /dev/snd, rmmod failed and the PCI reset ran UNDER the bound
+# driver. (WirePlumber alone has no socket.)
+# xfi_nodes: the X-Fi's own /dev/snd files (not the other cards', not the sequencer PipeWire keeps open)
+xfi_nodes() { local c n; for c in "$D"/sound/card*; do n=${c##*card}; [ -e "$c" ] && ls /dev/snd/*C"$n" /dev/snd/*C"$n"D* 2>/dev/null; done; }
+try_rmmod() { local _; for _ in 1 2 3 4 5; do lsmod | grep -q '^snd_ctxfi' || return 0; rmmod snd_ctxfi 2>/dev/null && return 0; sleep 0.4; done; return 1; }
+# free_snd: get the module out even when the desktop's sound server is holding the card.
+free_snd() {
+	user_audio stop; sleep 0.3; try_rmmod && return 0
+	echo "  the card is still in use - stopping the whole audio server (apps playing sound may lose it)"
+	user_audio stop-all; sleep 0.3
+	# shellcheck disable=SC2046
+	fuser -k $(xfi_nodes) 2>/dev/null; sleep 0.2
+	try_rmmod
+}
 
 echo "== freeing the card and unloading the driver =="
 free_snd
@@ -52,9 +70,21 @@ if [ "${FULL:-0}" = 1 ]; then
 	# can bind our build.
 	free_snd
 else
+	# RESET=bus: the PCI bus the card sits on is reset (RST#), as a restart of the PC does - the PM reset leaves some of the card's state
+	# (2026-11-22: stuck playback survived every reload, not a warm restart). Only if the X-Fi is alone on its bus.
+	OLD_METHOD=$(cat "$D/reset_method")
+	if [ "${RESET:-}" = bus ]; then
+		BUS=$(dirname "$(readlink -f "$D")")
+		[ "$(cat "$D/vendor")" = 0x1102 ] && [ "$(cat "$D/device")" = 0x0005 ] || { echo "  $PCI is not the X-Fi - refusing"; user_audio start; exit 1; }
+		[ "$(cat "$BUS/class" 2>/dev/null)" = 0x060400 ] || { echo "  the X-Fi is not behind a PCI bridge - refusing the bus reset"; user_audio start; exit 1; }
+		[ "$(ls -d "$BUS"/0000:* 2>/dev/null | wc -l)" = 1 ] || { echo "  other devices share the X-Fi's bus - refusing the bus reset"; user_audio start; exit 1; }
+		[[ " $OLD_METHOD " = *" bus "* ]] || { echo "  the kernel offers no bus reset here (methods: $OLD_METHOD)"; user_audio start; exit 1; }
+		echo bus > "$D/reset_method" || { echo "  setting the bus reset failed"; user_audio start; exit 1; }
+	fi
 	echo "== PCI power-management reset (method: $(cat "$D/reset_method")) =="
 	echo "  power_state before: $(cat "$D/power_state" 2>/dev/null)"
 	echo 1 > "$D/reset" && echo "  reset OK" || echo "  reset FAILED"
+	[ "${RESET:-}" = bus ] && { echo "$OLD_METHOD" > "$D/reset_method"; echo "  reset method back to: $(cat "$D/reset_method")"; }
 	sleep 0.5
 	echo "  power_state after:  $(cat "$D/power_state" 2>/dev/null)"
 fi

@@ -11,7 +11,7 @@
  *
  * This device is ct_winplay's mirror image: a soft hrtimer reads the converter's current write address (CA) and
  * copies every frame written since the previous tick from the loop into the ALSA buffer. The loop's frame layout is
- * winrec_loop_ch S32 channels: 2 (measured 2026-10-30: 96000 samples/s; the mic arrives as identical left/right);
+ * winrec_loop_ch S32 channels, from the firmware: 2 (measured 2026-10-30: 96000 samples/s; the mic arrives as identical left/right);
  * winrec_left / winrec_right pick the two that become the stereo stream.
  *
  * In gamehp the mic is NOT identical left/right (2026-11-08, speech): the left channel is an exact copy 12 dB lower (coherence 1.00
@@ -34,9 +34,9 @@
 static unsigned int winrec_period_us = 2000;
 module_param(winrec_period_us, uint, 0644);
 MODULE_PARM_DESC(winrec_period_us, "Windows-path capture: copy interval in microseconds");
-static unsigned int winrec_loop_ch = 2;
+static unsigned int winrec_loop_ch;
 module_param(winrec_loop_ch, uint, 0644);
-MODULE_PARM_DESC(winrec_loop_ch, "Windows-path capture: S32 channels per frame in the converter's loop");
+MODULE_PARM_DESC(winrec_loop_ch, "Windows-path capture: S32 channels per frame in the converter's loop (0 = the firmware's, default)");
 static unsigned int winrec_left;
 module_param(winrec_left, uint, 0644);
 MODULE_PARM_DESC(winrec_left, "Windows-path capture: loop channel used as left");
@@ -223,9 +223,9 @@ static int winrec_close(struct snd_pcm_substream *ss)
 static int winrec_prepare(struct snd_pcm_substream *ss)
 {
 	struct winrec *r = snd_pcm_substream_chip(ss);
-	size_t size;
+	size_t size = 0;	/* stays 0 without a recording converter or buffer */
 
-	r->nch = clamp(winrec_loop_ch, 1u, 8u);
+	r->nch = clamp(winrec_loop_ch ? : ct_winmode_cap_channels(), 1u, 8u);
 	r->loop = ct_winmode_cap_src() ? ct_dsp_fx_rec_buf(&r->va, &size) : NULL;
 	r->bytes = size;
 	r->nloop = r->loop ? r->bytes / (4 * r->nch) : 0;

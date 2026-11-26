@@ -24,6 +24,7 @@
 #include <linux/unaligned.h>
 #include <linux/mutex.h>
 #include <linux/dma-mapping.h>
+#include <linux/delay.h>
 #include <sound/core.h>
 #include <sound/control.h>
 #include "ctatc.h"
@@ -1228,6 +1229,15 @@ void ct_dsp_fx_sysfs_free(void)
                 if (sysfs_bar[i] && sysfs_atc)
                         pci_iounmap(sysfs_atc->pci, sysfs_bar[i]);
                 sysfs_bar[i] = NULL;
+        }
+        /* stop the card's bus mastering (transport off, PLL off - as suspend) before its buffers go: after the DSP halt
+         * the converters kept fetching (address lists, loops) from freed memory = IOMMU faults on every reload, and they
+         * resumed at the old addresses when the next driver enabled the device (hundreds of IOMMU faults per reload since
+         * 2026-10-28; with this + hw_card_start's transport off: 0-1). Suspected (not proven) to be what twice left the
+         * playback converter running past its loop, silent until a power-off (2026-11-11, 2026-11-20). */
+        if (sysfs_atc && sysfs_atc->hw && sysfs_atc->hw->card_stop) {
+                sysfs_atc->hw->card_stop(sysfs_atc->hw);
+                usleep_range(2000, 3000);
         }
         xfer_bufs_free();
         sysfs_atc = NULL;

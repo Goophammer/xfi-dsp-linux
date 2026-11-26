@@ -72,6 +72,18 @@ module_param(winmode_retries, uint, 0644);
 MODULE_PARM_DESC(winmode_retries, "Windows mode: how often a load that did not settle is started over (2)");
 
 /*
+ * The Entertainment starts route the mic through converters 18-25 and leave them in INIT; they start when their input,
+ * the I2S receivers, delivers samples. Until 2026-11-24 it did on only about half the loads (silent mic): the start left
+ * out Windows' codec reset at the clock switch (ct20k1_codec_reset). The check of converter 18 after the start, and
+ * starting over while it stays in INIT, remain as a safety net.
+ */
+static unsigned int winmode_mic_retries = 4;
+module_param(winmode_mic_retries, uint, 0644);
+MODULE_PARM_DESC(winmode_mic_retries, "Windows mode: how often a load whose mic input did not start is started over (4; 0 = never)");
+#define WM_MIC_SRC_CTL	0x1B1200	/* converter 18's control word: bits 0-2 state, 4 INIT, 5 RUN */
+#define WM_MIC_WAIT_MS	500		/* Windows reads RUN ~60 ms after its last INIT */
+
+/*
  * Creative's driver patches module code into the RUNNING DSP and times each patch by polling the DSP's task words
  * X 0x4FA9-0x4FAC until all read 0 ("DSP idle"); the firmware carries those polls as OP_WAITZ (winmode_handshake).
  * History (2026-10-29): blind at 5 us/write the Crystalizer module ended up subtly broken (distorted only when on);
@@ -114,12 +126,16 @@ MODULE_PARM_DESC(winmode_full_pauses, "Windows mode: replay every pause of the W
 #define OP_WAITEQ	6	/* wait until arg reads w1: the DSP kernel's command mailbox status (2 = accepted) */
 #define OP_DEVLO	7	/* low/high 32 bits of the bus address of OUR page backing device address w1 */
 #define OP_DEVHI	8
+#define OP_TASK		10	/* controls only: a DSP task's entry address (wm_voice_apply) */
 #define OP_CODEC	9	/* codec register over I2C: arg = device (DAC 0x180080), w1 = data << 8 | reg */
 
 #define GIE		0x1C6014
+#define WM_PLLCTL	0x1C6060
+#define WM_PLL_SWITCH	0x14809001	/* the start's clock switch ... */
+#define WM_PLL_4X	0x1480B001	/* ... and the 4x clock it ends with (gamehp: 2x, 0x1480a001) */
 #define SRC_BASE(n)	(0x1B0000 + (n) * 0x100)
 #define SRC_ALIST_N	8		/* address-list entries per converter */
-#define WM_MAX_CTL	24
+#define WM_MAX_CTL	64
 
 enum wm_state { WM_IDLE, WM_LOADING, WM_RUNNING, WM_FAILED };
 
@@ -132,7 +148,8 @@ static struct {
 	u32 done, total;
 	u32 src, map_entry, loop_sa;	/* playback stream (firmware v2 header) */
 	u32 channels;			/* of the playback stream: 2, 4, 6 or 8 (src word bits 16+; converters src..src+n-1) */
-	u32 cap_src;			/* recording converter (header word 7, 0 = none; its loop: ct_dsp_fx_rec_buf) */
+	u32 cap_src;			/* recording converter (header word 7 bits 0-15, 0 = none; its loop: ct_dsp_fx_rec_buf) */
+	u32 cap_channels;		/* S32 channels in that loop (bits 16+; 0 = 2) */
 } wm = { .src = 202, .map_entry = 0x131940, .loop_sa = 0x1B7D000, .channels = 2 };
 
 /*
@@ -147,7 +164,7 @@ static struct {
  */
 #define WM_SLIDER	0x80000000
 #define WM_MAX_STATES	512
-#define WM_MAX_ENUM	16
+#define WM_MAX_ENUM	64		/* e.g. the EAX presets and rooms: 34 */
 #define WM_RESTORE	0x80000000	/* state op count flag: first write back the snapshot taken before the other state */
 #define WM_PARAM_LO	0x148000	/* parameter engine: not snapshotted (does not read back what was written) */
 #define WM_PARAM_HI	0x15C000
@@ -195,6 +212,29 @@ static int wm_master = -1;	/* firmware control WM_MASTER_NAME: not registered, c
  * it is switched on.
  */
 #define WM_BR_SWITCH	"DSP Bass Redirection Playback Switch"
+/* EAX (Entertainment + Headphones, recipes/hp): the switch mutes the reverb's returns; the level is written only while it is
+ * on, and again when it goes on. The level keeps its position while EAX is off. */
+#define WM_EAX_SWITCH	"DSP EAX Playback Switch"
+#define WM_EAX_LEVEL	"DSP EAX Level Playback Volume"
+/*
+ * EAX in the recording (2026-11-23, wm_eax_route): the firmware adds the reverb's output to the recording through one level
+ * parameter of its own, and takes the reverb's voice before the Mic Monitor switch. One reverb serves the speakers and the
+ * recording, so the driver decides what feeds it and what is heard. Only with a firmware that has WM_EAX_REC.
+ */
+#define WM_EAX_AUDIO	"DSP EAX Audio Playback Switch"
+#define WM_EAX_MIC	"DSP EAX Mic Playback Switch"
+#define WM_EAX_REC	"DSP EAX Recording Playback Switch"
+#define WM_EAX_REC_LEVEL "DSP EAX Recording Level Playback Volume"
+#define WM_MONITOR	"DSP Mic Monitor Playback Switch"
+/* voice effects (recipes/hp), see wm_voice_apply */
+#define WM_VOICE	"DSP Voice Effect"
+#define WM_VOICE_PRE	"DSP Voice "
+#define WM_VOICE_MON	"DSP Voice Monitor Playback Switch"
+#define WM_VOICE_REC	"DSP Voice Recording Playback Switch"
+#define WM_VOICE_LEVEL	"DSP Voice Level Playback Volume"
+#define WM_ROUTE_IN	"DSP Route Input"	/* not an ALSA control: 0 = stereo sound on the card's stereo input, 1 = surround on the speakers' places */
+#define WM_VOICE_ROUTE	"DSP Voice Route "	/* not ALSA controls: off/on (or level) writes the driver uses */
+#define WM_MIC_VOLUME	"DSP Mic Capture Volume"
 static bool wm_br_dependent(const struct wm_ctl *c)
 {
 	return !strcmp(c->name, "DSP Crossover Frequency") ||
@@ -367,7 +407,10 @@ static struct wm_ctl *wm_find_ctl(const char *name)
  */
 static DEFINE_MUTEX(wm_bass_lock);
 
-/* the level state 'at' at cutoff wm_bass_fc_at: the recorded writes, with the section words computed */
+/* the level state 'at' at cutoff wm_bass_fc_at: the recorded section words (computed if wm_bass_calc). Not the zero
+ * words Windows writes with each coefficient (0x148000 + core * 0x2000 + 2 * offset, +4): they are the filters' memory,
+ * which the DSP keeps; cleared while music plays, every filter restarts from zero - a pop (2026-11-21, as the
+ * crossover's in ent51) */
 static void wm_bass_write(struct wm_ctl *c)
 {
 	struct wm_state_ops *st = &c->st[c->at];
@@ -380,7 +423,7 @@ static void wm_bass_write(struct wm_ctl *c)
 		u32 a = st->ops[2 * k] & 0x0FFFFFFF, v = st->ops[2 * k + 1];
 		int i = calc ? wm_bass_word(a) : -1;
 
-		if ((st->ops[2 * k] >> 28) != OP_WRITE)
+		if ((st->ops[2 * k] >> 28) != OP_WRITE || a < WM_BASS_LO || a >= WM_BASS_HI)
 			continue;
 		wr(a, i < 0 ? v : (u32)w[i]);
 	}
@@ -473,11 +516,35 @@ static void wm_bass_step(struct wm_ctl *c)
 		;
 }
 
+/*
+ * A raw control's words: parameter targets (0x154000..), and for the EAX room editor also delay words (0x198000..0x19BFFF: the two memory words of
+ * the section are cleared as Creative's code does after each) and words of the cores' general memory (0x100000..0x107FFF, the modulation rate).
+ */
+static bool wm_raw_addr_ok(u32 a)
+{
+	return !(a & 3) && ((a >= WM_PT_LO && a < WM_PT_HI) || (a >= WM_BASS_LO && a < WM_BASS_HI) || (a >= 0x100000 && a < 0x108000 && (a & 0x1FFF) >= 0x1000));	/* XGP/YGP, never a core's control registers */
+}
+
+static bool wm_voice_setting(const struct wm_ctl *c);
 static void wm_raw_apply(struct wm_ctl *c)
 {
+	if (!strncmp(c->name, WM_VOICE_PRE, strlen(WM_VOICE_PRE)) && !wm_voice_setting(c))
+		return;				/* a voice effect's settings: kept, written when it is loaded */
 	for (u32 j = 0; j < c->st[0].n; j++) {
 		u32 a = c->st[0].ops[2 * j] & 0x0FFFFFFF;
 
+		if (a >= WM_BASS_LO && a < WM_BASS_HI) {	/* a delay word: the section's memory is zeroed with it */
+			u32 mem = 0x148000 + ((a >> 12) & 3) * 0x2000 + 2 * (a & 0xFFF);
+
+			wr(a, c->raw_val[j]);
+			wr(mem, 0);
+			wr(mem + 4, 0);
+			continue;
+		}
+		if (a < WM_PT_LO || a >= WM_PT_HI) {
+			wr(a, c->raw_val[j]);
+			continue;
+		}
 		wr(a, c->raw_val[j]);			/* target */
 		wr(a + 0x4000, 0);			/* slope: none, jump */
 		wr(a - 0x4000, c->raw_val[j]);		/* current value */
@@ -650,9 +717,316 @@ static void wm_br_switch_apply(struct wm_ctl *sw)
 	wm_xover_step();
 }
 
+/*
+ * The Bass Boost switch (2026-11-21, user: bad pops at on/off in hp). Windows' states fade the channel gains down
+ * (and the boost gain), rewrite the filters - Windows' passes, each coefficient with the filter's two memory words
+ * zeroed - and fade the gains back up at the end; Windows spreads that over ~4.5 s. Written back to back the fades
+ * never happened: the filters jumped and their memory was cleared at full level. Here: every parameter write before
+ * the state's last parameter group (the fades down), a pause for the fade, the filters' coefficients only (their
+ * memory stays: cleared, it popped right after the mute - user, first try) - and on 'on' the chosen level and cutoff
+ * right away, so nothing walks audibly afterwards - a hold while what is left of the change dies away, then the last
+ * group (the fade up).
+ */
+#define WM_BASS_FADE_MS	100		/* Windows' fade down: slope 0x1892 (15 bits, bit 15 = down) from 1.0 =
+					 * ~2700 ticks, 14-55 ms; 20 ms was too short: half the pop (user) */
+#define WM_BASS_HOLD_MS	60		/* silent after the filter change, before the fade up */
+#define WM_PSLOPE_LO	0x158000	/* the parameters' slope words */
+#define WM_NPARAMS	4096		/* parameter indices: (address - 0x150000) & 0x3FFF, / 4 */
+static DECLARE_BITMAP(wm_bass_fades, WM_NPARAMS);	/* under wm_bass_lock */
+static void wm_bass_switch_write(struct wm_ctl *sw, struct wm_ctl *l)
+{
+	const struct wm_state_ops *st = &sw->st[sw->want];
+	u32 last = st->n;			/* first write of the last run of parameter writes */
+
+	for (u32 k = st->n; k-- > 0;) {
+		u32 a = st->ops[2 * k] & 0x0FFFFFFF;
+
+		if ((st->ops[2 * k] >> 28) != OP_WRITE)
+			continue;
+		if (wm_is_param(a))
+			last = k;
+		else if (last != st->n)
+			break;
+	}
+	/* before the pause only the fades (a parameter whose last slope is not 0); the jumps (slope 0: e.g. the boost's
+	 * own gains 0x2e6/0x2ea/0x2ee) after it, while silent */
+	bitmap_zero(wm_bass_fades, WM_NPARAMS);
+	for (u32 k = 0; k < last; k++) {
+		u32 a = st->ops[2 * k] & 0x0FFFFFFF;
+
+		if ((st->ops[2 * k] >> 28) == OP_WRITE && a >= WM_PSLOPE_LO && a < WM_PARAM_HI)
+			assign_bit(((a - 0x150000) & 0x3FFF) >> 2, wm_bass_fades, st->ops[2 * k + 1] != 0);
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		for (u32 k = 0; k < last; k++) {
+			u32 a = st->ops[2 * k] & 0x0FFFFFFF;
+
+			if ((st->ops[2 * k] >> 28) == OP_WRITE && wm_is_param(a) &&
+			    test_bit(((a - 0x150000) & 0x3FFF) >> 2, wm_bass_fades) == !pass)
+				wr(a, st->ops[2 * k + 1]);
+		}
+		if (!pass)
+			msleep(WM_BASS_FADE_MS);
+	}
+	wm_write_coefs(st);			/* 0x198000..0x19BFFF: the coefficients, not the memory */
+	if (sw->want && l) {
+		l->at = l->want;
+		wm_bass_fc_at = READ_ONCE(wm_bass_fc_want);
+		wm_bass_write(l);
+	}
+	msleep(WM_BASS_HOLD_MS);
+	for (u32 k = last; k < st->n; k++)
+		if ((st->ops[2 * k] >> 28) == OP_WRITE && wm_is_param(st->ops[2 * k] & 0x0FFFFFFF))
+			wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
+}
+
+static bool wm_ctl_on(const char *name)
+{
+	const struct wm_ctl *c = wm_find_ctl(name);
+
+	return c && c->want;
+}
+
+static void wm_state_write(const struct wm_ctl *c, u32 state)
+{
+	const struct wm_state_ops *st = &c->st[state];
+
+	for (u32 k = 0; k < st->n; k++)
+		if ((st->ops[2 * k] >> 28) == OP_WRITE)
+			wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
+}
+
+#define WM_EAX_OFF	0xa8		/* 1e-5, what Windows' EAX off fades to */
+static bool wm_voice_fed;			/* the reverb gets the voice effect's output, not the plain voice */
+static int wm_eax_feed_at, wm_eax_hear_at;	/* what the card has: voice into the reverb, reverb on the speakers */
+
+/* the reverb's level in the recording: it follows the mic's recording level, which the voice goes through but the reverb does not */
+static void wm_eax_rec_write(void)
+{
+	const struct wm_ctl *l = wm_find_ctl(WM_EAX_REC_LEVEL), *mv = wm_find_ctl(WM_MIC_VOLUME);
+	u32 a, v = WM_EAX_OFF, now, d;
+
+	if (!l || !l->st[l->want].n)
+		return;
+	a = l->st[l->want].ops[0] & 0x0FFFFFFF;
+	if (a < WM_PT_LO || a >= WM_PT_HI)
+		return;
+	if (wm_ctl_on(WM_EAX_SWITCH) && wm_ctl_on(WM_EAX_REC)) {
+		v = l->st[l->want].ops[1];
+		/* a voice effect's input is taken after the recording level already */
+		if (mv && !wm_voice_fed && mv->st[mv->want].n && mv->st[mv->n_states - 1].n && mv->st[mv->n_states - 1].ops[1])
+			v = (u32)div_u64((u64)v * mv->st[mv->want].ops[1], mv->st[mv->n_states - 1].ops[1]);
+		v = max_t(u32, v, WM_EAX_OFF);
+	}
+	now = rd(a - 0x4000);				/* the current value: glide from there */
+	d = v > now ? v - now : now - v;
+	if (!d)
+		return;
+	wr(a, v);
+	wr(a + 0x4000, clamp_t(u32, (u32)(((u64)d * 0x1892) >> 24), 1, 0x7fff) | (v < now ? 0x8000 : 0));
+}
+
+/* who feeds the reverb with the voice, and whether it is heard: the recording alone is not a reason to hear it */
+static void wm_eax_route(void)
+{
+	const struct wm_ctl *sw = wm_find_ctl(WM_EAX_SWITCH), *lvl = wm_find_ctl(WM_EAX_LEVEL), *mic = wm_find_ctl(WM_EAX_MIC);
+	bool mon = wm_ctl_on(WM_EAX_MIC) && wm_ctl_on(WM_MONITOR);
+	int feed = mon || wm_ctl_on(WM_EAX_REC);
+	int hear = wm_ctl_on(WM_EAX_SWITCH) && (mon || wm_ctl_on(WM_EAX_AUDIO));
+
+	if (mic && feed != wm_eax_feed_at) {
+		wm_state_write(mic, feed);
+		wm_eax_feed_at = feed;
+	}
+	if (sw && lvl && hear != wm_eax_hear_at) {
+		if (hear)
+			wm_state_write(lvl, lvl->want);
+		else
+			wm_state_write(sw, 0);
+		wm_eax_hear_at = hear;
+	}
+	wm_eax_rec_write();
+}
+
+/*
+ * Voice effects (2026-11-23, recipes/hp): Creative's Pitch Shifter, Frequency Shifter, Ring Modulator and Vocal Morpher, one at a
+ * time. The load has Creative's Chorus running with nothing connected to its input; an effect takes its place in the DSP's task list and
+ * its inputs, outputs and delay line. State 0 of WM_VOICE is the Chorus task; the others hold the effect's code (a free copy area of the
+ * program memory), its data and its task. The task list is the DSP kernel's: it changes it on our command, as Windows has it do.
+ * "DSP Voice <label> ..." controls are that effect's settings: written while it runs and when it is loaded.
+ */
+static u32 wm_mbox;				/* the command box of the DSP kernel that comes next (it has 4, used in turn) */
+static u32 wm_voice_at, wm_voice_task;		/* the effect loaded, and the task that runs in its place (0 = none) */
+static int wm_voice_rt[5];
+enum { WM_VR_INPUT, WM_VR_DRY, WM_VR_FEED, WM_VR_REC, WM_VR_MON };
+
+#define WM_TASK_ADD	3
+#define WM_TASK_REMOVE	5
+static int wm_task(u32 pc, u32 cmd)
+{
+	u32 b = 0x144C + 0x10 * wm_mbox, s = 0;
+
+	wm_mbox = (wm_mbox + 1) & 3;
+	wr(b, pc);
+	wr(b + 4, cmd);
+	wr(b + 8, 0);
+	wr(b + 12, 1);
+	for (int i = 0; i < 400; i++) {
+		usleep_range(400, 800);
+		s = rd(b + 12);
+		if (s == 2 || s == 0xFFFFFFFF)
+			break;
+	}
+	wr(b + 12, 0);
+	if (s == 2)
+		return 0;
+	dev_warn(wm.atc->card->dev, "X-Fi Windows mode: the DSP did not answer task command %u for %#x (%#x)\n", cmd, pc, s);
+	return -ETIMEDOUT;
+}
+
+static u32 wm_voice_pc(const struct wm_ctl *c, u32 state)
+{
+	for (u32 k = 0; k < c->st[state].n; k++)
+		if ((c->st[state].ops[2 * k] >> 28) == OP_TASK)
+			return c->st[state].ops[2 * k] & 0x0FFFFFFF;
+	return 0;
+}
+
+/* a setting of the effect that is loaded now */
+static bool wm_voice_setting(const struct wm_ctl *c)
+{
+	const struct wm_ctl *v = wm_find_ctl(WM_VOICE);
+	size_t n = strlen(WM_VOICE_PRE), l;
+
+	if (!v || !wm_voice_at || strncmp(c->name, WM_VOICE_PRE, n))
+		return false;
+	l = strlen(v->st[wm_voice_at].label);
+	return !strncmp(c->name + n, v->st[wm_voice_at].label, l) && (c->name[n + l] == ' ' || !c->name[n + l]);
+}
+
+static void wm_voice_level(void)
+{
+	const struct wm_ctl *l = wm_find_ctl(WM_VOICE_LEVEL), *r = wm_find_ctl(WM_VOICE_ROUTE "Level");
+
+	if (l && wm_voice_rt[WM_VR_REC] == 1)	/* else the recording's share stays down */
+		wm_state_write(l, l->want);
+	if (l && r && l->want < r->n_states && wm_voice_rt[WM_VR_MON] == 1)
+		wm_state_write(r, l->want);
+}
+
+/* the mic into the effect, its output to the headphones instead of the plain monitor, to the reverb and to the recording */
+static void wm_voice_route(void)
+{
+	static const char * const name[] = { WM_VOICE_ROUTE "Input", WM_VOICE_ROUTE "Dry", WM_VOICE_ROUTE "Feed",
+					     WM_VOICE_ROUTE "Recording", WM_VOICE_ROUTE "Monitor" };
+	bool on = wm_voice_at && wm_voice_task;
+	bool mon = on && wm_ctl_on(WM_VOICE_MON) && wm_ctl_on(WM_MONITOR);
+	bool rec = on && wm_ctl_on(WM_VOICE_REC);
+	int want[5] = { on, !mon, mon || rec, rec, mon };
+	bool level = false;
+
+	for (int i = 0; i < 5; i++) {
+		const struct wm_ctl *c = wm_find_ctl(name[i]);
+
+		if (!c || wm_voice_rt[i] == want[i])
+			continue;
+		wm_state_write(c, want[i]);
+		wm_voice_rt[i] = want[i];
+		level |= i >= WM_VR_REC;
+	}
+	if (level)
+		wm_voice_level();
+	if (wm_voice_fed != (mon || rec)) {
+		wm_voice_fed = mon || rec;
+		wm_eax_rec_write();
+	}
+}
+
+static void wm_voice_apply(struct wm_ctl *c)
+{
+	const struct wm_ctl *off = wm_find_ctl(WM_VOICE_ROUTE "Monitor");
+	u32 pc = wm_voice_pc(c, c->want);
+
+	if (c->want == wm_voice_at && wm_voice_task)
+		return;
+	if (off) {				/* the returns, silent meanwhile */
+		wm_state_write(off, 0);
+		wm_voice_rt[WM_VR_MON] = 0;
+		msleep(50);
+	}
+	if (wm_voice_task) {
+		if (wm_task(wm_voice_task, WM_TASK_REMOVE)) {
+			c->want = wm_voice_at;		/* nothing changed */
+			wm_voice_route();
+			return;
+		}
+		wm_voice_task = 0;
+		msleep(20);
+	}
+	wm_state_write(c, c->want);		/* code and data; nothing runs there now */
+	wm_voice_at = c->want;
+	for (unsigned int i = 0; i < wm_n_ctls; i++)
+		if (wm_voice_setting(&wm_ctls[i])) {
+			if (wm_ctls[i].raw)
+				wm_raw_apply(&wm_ctls[i]);
+			else
+				wm_state_write(&wm_ctls[i], wm_ctls[i].want);
+		}
+	if (pc && !wm_task(pc, WM_TASK_ADD))
+		wm_voice_task = pc;
+	else
+		c->want = wm_voice_at = 0;	/* no task in the place: no effect, the next choice tries again */
+	wm_voice_route();
+}
+
+/*
+ * 7.1 input with a stereo route (recipes/hp): stereo music belongs on the card's stereo input (CMSS-3D's spreading works there), a game's
+ * 7.1 on the speakers' places. The sink is always 8 channels, so ct_winplay looks at the samples and says which it is; both routes are fades.
+ */
+static bool wm_surround_want;
+static int wm_surround_at = -1;
+static void wm_surround_fn(struct work_struct *work)
+{
+	const struct wm_ctl *c = wm_find_ctl(WM_ROUTE_IN);
+	int want = READ_ONCE(wm_surround_want);
+
+	if (!c || READ_ONCE(wm.state) != WM_RUNNING || wm_surround_at == want || (u32)want >= c->n_states)
+		return;
+	wm_state_write(c, want);
+	wm_surround_at = want;
+	xlog("input route: %s", want ? "surround" : "stereo");
+}
+static DECLARE_WORK(wm_surround_work, wm_surround_fn);
+
+bool ct_winmode_route_input(void)
+{
+	return wm_find_ctl(WM_ROUTE_IN);
+}
+
+void ct_winmode_surround(bool on)
+{
+	if (READ_ONCE(wm_surround_want) == on)
+		return;
+	WRITE_ONCE(wm_surround_want, on);
+	schedule_work(&wm_surround_work);
+}
+
 static void wm_ctl_apply(struct wm_ctl *c)
 {
 	struct wm_state_ops *st = &c->st[c->want];
+	bool eax_rec = wm_find_ctl(WM_EAX_REC);
+
+	if (!strncmp(c->name, WM_VOICE_PRE, strlen(WM_VOICE_PRE))) {
+		if (!strcmp(c->name, WM_VOICE))
+			wm_voice_apply(c);
+		else if (!strcmp(c->name, WM_VOICE_LEVEL))
+			wm_voice_level();
+		else if (!strcmp(c->name, WM_VOICE_MON) || !strcmp(c->name, WM_VOICE_REC))
+			wm_voice_route();
+		else if (wm_voice_setting(c))
+			wm_state_write(c, c->want);
+		return;
+	}
 
 	xlog("apply %s want=%u at=%u", c->name, c->want, c->at);
 
@@ -671,6 +1045,21 @@ static void wm_ctl_apply(struct wm_ctl *c)
 	if (!strcmp(c->name, WM_XOVER)) {
 		wm_xover_step();			/* off: it walks when the switch goes on */
 		return;
+	}
+	if (eax_rec) {
+		if (!strcmp(c->name, WM_EAX_SWITCH) || !strcmp(c->name, WM_EAX_MIC) || !strcmp(c->name, WM_EAX_REC) ||
+		    !strcmp(c->name, WM_EAX_REC_LEVEL)) {
+			wm_eax_route();
+			return;
+		}
+		if (!strcmp(c->name, WM_EAX_LEVEL) && !wm_eax_hear_at)
+			return;		/* applied when the reverb is heard */
+	}
+	if (!strcmp(c->name, WM_EAX_LEVEL)) {
+		struct wm_ctl *sw = wm_find_ctl(WM_EAX_SWITCH);
+
+		if (sw && !sw->want)
+			return;		/* applied when EAX goes on */
 	}
 	if (wm_br_dependent(c)) {
 		struct wm_ctl *sw = wm_find_ctl(WM_BR_SWITCH);
@@ -725,22 +1114,37 @@ static void wm_ctl_apply(struct wm_ctl *c)
 		}
 		return;
 	}
-	for (u32 k = 0; k < st->n; k++)
-		if ((st->ops[2 * k] >> 28) == OP_WRITE)
-			wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
-	/* the master wrote the sub's params at the trace's level: put the chosen one back */
-	if ((int)(c - wm_ctls) == wm_master && wm_sub >= 0 && wm_ctls[wm_sub].want != wm_ctls[wm_sub].def)
-		wm_ctl_apply(&wm_ctls[wm_sub]);
 	if (bass_switch) {
 		struct wm_ctl *l = wm_find_ctl(WM_BASS_LEVEL);
 
+		wm_bass_switch_write(c, l);	/* 'on': the level and cutoff are where wanted */
 		if (l) {
-			l->at = l->def;		/* where Windows' 'on' leaves the card */
-			wm_bass_fc_at = WM_BASS_FC_DEF;
-			wm_bass_step(l);
+			if (!c->want) {		/* off: pass-through; the next 'on' sets the level again */
+				l->at = l->def;
+				wm_bass_fc_at = WM_BASS_FC_DEF;
+			}
+			wm_bass_step(l);	/* only if the level moved meanwhile */
 		}
 		mutex_unlock(&wm_bass_lock);
+		return;
 	}
+	for (u32 k = 0; k < st->n; k++)
+		if ((st->ops[2 * k] >> 28) == OP_WRITE)
+			wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
+	/* EAX on: the level is the one chosen while it was off */
+	if (!strcmp(c->name, WM_EAX_SWITCH) && c->want) {
+		struct wm_ctl *l = wm_find_ctl(WM_EAX_LEVEL);
+
+		if (l)
+			wm_ctl_apply(l);
+	}
+	if (eax_rec && (!strcmp(c->name, WM_EAX_AUDIO) || !strcmp(c->name, WM_MONITOR) || !strcmp(c->name, WM_MIC_VOLUME)))
+		wm_eax_route();
+	if (!strcmp(c->name, WM_MONITOR))
+		wm_voice_route();
+	/* the master wrote the sub's params at the trace's level: put the chosen one back */
+	if ((int)(c - wm_ctls) == wm_master && wm_sub >= 0 && wm_ctls[wm_sub].want != wm_ctls[wm_sub].def)
+		wm_ctl_apply(&wm_ctls[wm_sub]);
 }
 
 /* everything silent before the DSP stops: rear jacks (and wait for it to act), the DAC (front panel too) */
@@ -761,9 +1165,40 @@ static void wm_apply_effects(void)
 		x->at = 0;
 		wm_br_bypassed = true;
 	}
+	{
+		const struct wm_ctl *v = wm_find_ctl(WM_VOICE);
+		static const int rt[5] = { 0, 1, 0, 0, 1 };	/* the start's routing: Chorus' returns are open (it is silent) */
+
+		wm_voice_at = 0;
+		wm_voice_task = v ? wm_voice_pc(v, 0) : 0;
+		wm_voice_fed = false;
+		memcpy(wm_voice_rt, rt, sizeof(rt));
+	}
+	wm_eax_feed_at = 1;			/* the start's state: voice into the reverb, the reverb not heard */
+	wm_eax_hear_at = 0;
 	for (unsigned int i = 0; i < wm_n_ctls; i++)
 		if (wm_ctls[i].raw ? wm_ctls[i].raw_set : wm_ctls[i].want != wm_ctls[i].def)
 			wm_ctls[i].raw ? wm_raw_apply(&wm_ctls[i]) : wm_ctl_apply(&wm_ctls[i]);
+	if (wm_find_ctl(WM_EAX_REC))
+		wm_eax_route();
+	if (wm_find_ctl(WM_VOICE))
+		wm_voice_route();
+	wm_surround_at = 0;			/* the start's route: stereo */
+	if (READ_ONCE(wm_surround_want) && wm_find_ctl(WM_ROUTE_IN)) {
+		wm_state_write(wm_find_ctl(WM_ROUTE_IN), 1);
+		wm_surround_at = 1;
+	}
+}
+
+/*
+ * Before a start is played again (mic restart, settle retry): every converter off, as the first start finds them after the probe.
+ * Until 2026-11-22 the restart replayed the sequence over running converters (the recording DMA, the stream's): twice playback was stuck
+ * right after a load with 2-3 mic restarts (CA outside its loop until a power-off); no load with 0-1 restarts STARTED it. Suspected, not proven.
+ */
+static void wm_srcs_off(void)
+{
+	ct20k1_srcs_off(wm.atc->hw);
+	msleep(20);
 }
 
 /* ---- the sequence ------------------------------------------------------------------------------------------- */
@@ -845,7 +1280,23 @@ struct wm_stats {
 	s64 wait_us, wait_max;
 	u64 delay_us;			/* pauses slept */
 	s64 mb_wait_us, mb_wait_max;
+	u32 mic_ctl;			/* the firmware's last write to converter 18's control (0: none) */
 };
+
+/* after a load: did the mic's converters start? Only asked when the firmware itself left converter 18 in INIT */
+static bool wm_mic_dead(u32 fw_ctl)
+{
+	ktime_t end = ktime_add_ms(ktime_get(), WM_MIC_WAIT_MS);
+
+	if ((fw_ctl & 7) != 4)
+		return false;
+	do {
+		if ((rd(WM_MIC_SRC_CTL) & 7) == 5)
+			return false;
+		msleep(10);
+	} while (ktime_before(ktime_get(), end) && !kthread_should_stop());
+	return true;
+}
 
 /*
  * One attempt: halt, freeze, address list, the firmware's operations. Returns 0, -EAGAIN when the DSP did not settle
@@ -856,6 +1307,7 @@ static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, struct wm_stats *st, c
 {
 	struct device *dev = wm.atc->card->dev;
 	bool setup_done = false;	/* past the chip setup: its pauses are the only ones replayed */
+	bool fast = false, reset_done = false;	/* a 4x (Entertainment) start: the codecs are reset at its clock switch */
 
 	memset(st, 0, sizeof(*st));
 	WRITE_ONCE(wm.done, 0);
@@ -875,14 +1327,26 @@ static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, struct wm_stats *st, c
 			return -ENOENT;
 		}
 	}
+	for (u32 i = 0; i < n && !fast; i++)
+		fast = le32_to_cpu(p[2 * i]) == (OP_WRITE << 28 | WM_PLLCTL) && le32_to_cpu(p[2 * i + 1]) == WM_PLL_4X;
 	for (u32 i = 0; i < n; i++, p += 2) {
 		u32 w0 = le32_to_cpu(p[0]), w1 = le32_to_cpu(p[1]), arg = w0 & 0x0FFFFFFF;
+		bool reset;
 		u64 bus;
 		void *cpu;
 
 		switch (w0 >> 28) {
 		case OP_WRITE:
+			reset = fast && !reset_done && arg == WM_PLLCTL && w1 == WM_PLL_SWITCH;
+			if (reset)
+				ct20k1_codec_reset(wm.atc->hw, true, 0);
 			wr(arg, w1);
+			if (reset) {
+				ct20k1_codec_reset(wm.atc->hw, false, min(winmode_dac_mute, 2u));
+				reset_done = true;
+			}
+			if (arg == WM_MIC_SRC_CTL)
+				st->mic_ctl = w1;
 			break;
 		case OP_DELAY:
 			w1 = min(w1, 1000000u);
@@ -923,6 +1387,8 @@ static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, struct wm_stats *st, c
 			wr(arg, (w0 >> 28) == OP_DEVLO ? lower_32_bits(bus) : upper_32_bits(bus));
 			break;
 		case OP_WAITEQ:
+			if (arg >= 0x1458 && arg <= 0x1488 && !((arg - 0x1458) & 0xF))
+				wm_mbox = ((arg - 0x1458) / 0x10 + 1) & 3;	/* the box after this one is next (wm_task) */
 			if (winmode_handshake) {
 				ktime_t ws = ktime_get(), end = ktime_add_ms(ws, winmode_wait_ms);
 				s64 d;
@@ -1033,7 +1499,8 @@ static int wm_thread(void *unused)
 		wm.channels = 2;
 	wm.map_entry = le32_to_cpu(p[5]);
 	wm.loop_sa = le32_to_cpu(p[6]);
-	wm.cap_src = le32_to_cpu(p[7]) < 256 ? le32_to_cpu(p[7]) : 0;
+	wm.cap_src = (le32_to_cpu(p[7]) & 0xFFFF) < 256 ? le32_to_cpu(p[7]) & 0xFFFF : 0;
+	wm.cap_channels = le32_to_cpu(p[7]) >> 16 ? : 2;
 	mutex_unlock(&wm.lock);
 	ct_dsp_fx_loop(&sa, &bytes);
 	bytes = bytes / 2 * wm.channels;		/* the driver's loop length is for stereo */
@@ -1047,9 +1514,7 @@ static int wm_thread(void *unused)
 		goto out_fw;
 	}
 
-	for (unsigned int attempt = 0; attempt <= winmode_retries && err == -EAGAIN; attempt++) {
-		if (attempt)
-			dev_warn(dev, "X-Fi Windows mode: %s - retrying (%u/%u)\n", msg, attempt, winmode_retries);
+	for (unsigned int settle = 0, mic = 0;;) {
 		if (wm.atc->model != CTSB073X)
 			dev_warn_once(dev, "X-Fi Windows mode: recorded on SB073x, this card is %s (%04x:%04x) - untested, the mic may stay silent; please report whether it works\n",
 				      wm.atc->model_name ?: "unknown", wm.atc->pci->subsystem_vendor,
@@ -1063,6 +1528,20 @@ static int wm_thread(void *unused)
 		dev_info(dev, "X-Fi Windows mode: pauses %llu ms (%s), mailbox waits %lld ms, longest %lld ms\n",
 			 st.delay_us / 1000, winmode_full_pauses ? "all" : "chip setup only",
 			 st.mb_wait_us / 1000, st.mb_wait_max / 1000);
+		if (!err && wm_mic_dead(st.mic_ctl) && !kthread_should_stop()) {	/* not while unloading */
+			if (mic < winmode_mic_retries) {
+				dev_warn(dev, "X-Fi Windows mode: mic input did not start (converter 18 = %#x) - starting over (%u/%u)\n",
+					 rd(WM_MIC_SRC_CTL), ++mic, winmode_mic_retries);
+				wm_srcs_off();
+				continue;
+			}
+			dev_warn(dev, "X-Fi Windows mode: mic input did not start after %u restarts - running without the mic "
+				 "(reload the driver to try again)\n", mic);
+		}
+		if (err != -EAGAIN || settle >= winmode_retries || kthread_should_stop())
+			break;
+		dev_warn(dev, "X-Fi Windows mode: %s - retrying (%u/%u)\n", msg, ++settle, winmode_retries);
+		wm_srcs_off();
 	}
 	if (err) {
 		wm_halt_dsp();		/* never leave a half-loaded program running */
@@ -1078,6 +1557,9 @@ static int wm_thread(void *unused)
 	mutex_lock(&wm.lock);
 	wm.state = WM_RUNNING;
 	mutex_unlock(&wm.lock);
+	/* a route change ct_winplay saw after wm_apply_effects but before RUNNING was dropped by wm_surround_fn, and
+	 * ct_winmode_surround does not ask again while the wanted route stays the same: check once more now */
+	schedule_work(&wm_surround_work);
 	wm_register_controls();
 	wm_legacy_controls(false);
 	dev_info(dev, "X-Fi Windows mode: running after %lld ms - play to ALSA device 6 (\"XFi Windows path\")\n",
@@ -1214,6 +1696,7 @@ void ct_winmode_suspend(void)
 	cancel_delayed_work_sync(&wm_bass_work);
 	cancel_delayed_work_sync(&wm_xover_work);
 	cancel_delayed_work_sync(&wm_quiet_work);
+	cancel_work_sync(&wm_surround_work);
 	if (wm.state == WM_RUNNING || wm.state == WM_LOADING) {
 		if (!READ_ONCE(wm_gone)) {
 			wm_mute_outputs();	/* halting the DSP mid-stream crackles */
@@ -1260,6 +1743,7 @@ void ct_winmode_free(struct kobject *kobj)
 	cancel_delayed_work_sync(&wm_bass_work);
 	cancel_delayed_work_sync(&wm_xover_work);
 	cancel_delayed_work_sync(&wm_quiet_work);
+	cancel_work_sync(&wm_surround_work);
 	/* never leave Windows' DSP program running behind us: rearm's PCI reset does not stop the cores (2026-10-29). Muted
 	 * first: halting it mid-stream crackles. The next driver's start (or the card reset) brings the outputs back. */
 	if (wm.atc && wm.state != WM_IDLE) {
@@ -1352,6 +1836,42 @@ static int wm_raw_put(struct wm_ctl *c, struct snd_ctl_elem_value *uv)
 	return changed;
 }
 
+/*
+ * EAX (Entertainment + Headphones): a preset or room sets its own modulation depth and rate, as Creative's do - the two
+ * sliders then show what it set, the nearest step, and a slider write that repeats its old value is not swallowed.
+ */
+#define WM_EAX_PRESET	"DSP EAX Preset"
+#define WM_EAX_MOD	"DSP EAX Mod "
+static void wm_eax_sync(const struct wm_ctl *p)
+{
+	const struct wm_state_ops *ps = &p->st[p->want];
+
+	for (unsigned int i = 0; i < wm_n_ctls; i++) {
+		struct wm_ctl *c = &wm_ctls[i];
+		u32 reg, v = 0, best = 0, bd = U32_MAX;
+		bool found = false;
+
+		if (!c->slider || c->raw || strncmp(c->name, WM_EAX_MOD, strlen(WM_EAX_MOD)) || !c->st[0].n)
+			continue;
+		reg = c->st[0].ops[0] & 0x0FFFFFFF;
+		for (u32 k = 0; k < ps->n; k++)
+			if ((ps->ops[2 * k] >> 28) == OP_WRITE && (ps->ops[2 * k] & 0x0FFFFFFF) == reg) {
+				v = ps->ops[2 * k + 1];
+				found = true;
+			}
+		for (u32 k = 0; found && k < c->n_states; k++) {
+			u32 x = c->st[k].ops[1], d = x > v ? x - v : v - x;
+
+			if (d < bd) {
+				bd = d;
+				best = k;
+			}
+		}
+		if (found)
+			c->want = c->at = best;
+	}
+}
+
 static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct wm_ctl *c = &wm_ctls[kc->private_value];
@@ -1367,24 +1887,35 @@ static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		return -EINVAL;
 	/* an EQ preset or level writes the bank again: a computed bank (RAW) must not come back after a restart. The same
 	 * preset chosen again while a computed bank is on puts the recorded one back (Bass/Treble back to 0) */
+	if (!strcmp(c->name, WM_EAX_PRESET))		/* a preset or room replaces a custom room */
+		for (unsigned int i = 0; i < wm_n_ctls; i++)
+			if (wm_ctls[i].raw && strstr(wm_ctls[i].name, "EAX"))
+				wm_ctls[i].raw_set = false;
 	if (strstr(c->name, "DSP EQ")) {
 		bool raw_on = false;
 
 		for (unsigned int i = 0; i < wm_n_ctls; i++)
-			if (wm_ctls[i].raw) {
+			if (wm_ctls[i].raw && strstr(wm_ctls[i].name, "DSP EQ")) {
 				raw_on |= wm_ctls[i].raw_set;
 				wm_ctls[i].raw_set = false;
 			}
 		if (v == c->want && !raw_on)
 			return 0;
-	} else if (v == c->want) {
+	} else if (v == c->want && strcmp(c->name, WM_EAX_PRESET)) {	/* an EAX preset chosen again puts its modulation back */
 		return 0;
 	}
 	c->want = v;
+	if (!strcmp(c->name, WM_EAX_PRESET))
+		wm_eax_sync(c);
 	if (!c->slider && strstr(c->name, "Recording Source"))
 		WRITE_ONCE(wm_rec_stereo, strcmp(c->st[v].label, "Mic"));
 	if (READ_ONCE(wm.state) == WM_RUNNING) {
 		wm_ctl_apply(c);
+		/* an EAX preset sets the delay line of Creative's Chorus, which the voice effects borrow: theirs again */
+		if (!strcmp(c->name, WM_EAX_PRESET))
+			for (unsigned int i = 0; i < wm_n_ctls; i++)
+				if (wm_ctls[i].raw && wm_voice_setting(&wm_ctls[i]))
+					wm_raw_apply(&wm_ctls[i]);
 		/* a CMSS-3D switch resets the parameters of these controls: put them back */
 		if (!c->slider && strstr(c->name, "CMSS"))
 			for (unsigned int i = 0; i < wm_n_ctls; i++)
@@ -1453,8 +1984,8 @@ static int wm_parse_controls(const u8 *d, size_t size, size_t off, u32 count)
 			for (u32 j = 0; j < st->n; j++) {
 				u32 a = st->ops[2 * j] & 0x0FFFFFFF;
 
-				if ((st->ops[2 * j] >> 28) != OP_WRITE || a < WM_PT_LO || a >= WM_PT_HI || (a & 3))
-					return -EINVAL;		/* parameter targets only */
+				if ((st->ops[2 * j] >> 28) != OP_WRITE || !wm_raw_addr_ok(a))
+					return -EINVAL;		/* parameter targets, delay words, general memory */
 			}
 			c->raw_val = kcalloc(st->n, sizeof(u32), GFP_KERNEL);
 			if (!c->raw_val)
@@ -1616,7 +2147,8 @@ static void wm_register_controls(void)
 		};
 		int err;
 
-		if (c->registered || (int)i == wm_master)
+		if (c->registered || (int)i == wm_master || !strncmp(c->name, WM_VOICE_ROUTE, strlen(WM_VOICE_ROUTE)) ||
+		    !strcmp(c->name, WM_ROUTE_IN))
 			continue;
 		err = snd_ctl_add(wm.atc->card, snd_ctl_new1(&kn, wm.atc));
 		if (err)
@@ -1677,6 +2209,12 @@ u32 ct_winmode_channels(void)
 u32 ct_winmode_cap_src(void)
 {
 	return READ_ONCE(wm.cap_src);
+}
+
+/* S32 channels per frame in the recording loop */
+u32 ct_winmode_cap_channels(void)
+{
+	return READ_ONCE(wm.cap_channels) ? : 2;
 }
 
 bool ct_winmode_rec_mono(void)
