@@ -26,11 +26,12 @@
 #   sudo ./src/xfi_dsp_install.sh install-nodkms  driver for the running kernel only, survives reboots until a kernel update
 #   sudo ./src/xfi_dsp_install.sh install         DKMS if it is installed, otherwise like install-nodkms
 #                                                 (then reboot, or start it now: sudo /usr/local/sbin/xfi-dsp-mode <mode>)
-#   Mode: sudo env XFI_MODE=hp|ent|ent51 ./src/xfi_dsp_install.sh install...   default hp = Entertainment mode,
-#   headphones, 7.1 input through CMSS-3D Headphone, PipeWire output 7.1; ent = Entertainment mode 2/2.1 speakers; ent51 =
+#   Mode: sudo env XFI_MODE=hp|ent51 ./src/xfi_dsp_install.sh install...   default hp = Entertainment mode,
+#   headphones or stereo speakers, 7.1 input through CMSS-3D (for Headphones or Speakers), PipeWire output 7.1; ent51 =
 #   Entertainment mode 5.1 speakers (PipeWire output 5.1, PipeWire's own stereo upmix off: ~/.config/pipewire/*/xfi-dsp-upmix.conf).
 #   The Game modes are gone: 'game' (stereo) since 2026-11-11, 'gamehp' (7.1 + headphones, called hp71 before) since 2026-11-25 -
 #   hp does everything gamehp did and more; XFI_MODE=gamehp or hp71 installs hp. hp was called enthp until 2026-11-25 (still accepted).
+#   'ent' (2/2.1 stereo speakers) is gone since 2026-11-26: hp's CMSS-3D for: Speakers is its spread; XFI_MODE=ent installs hp.
 #   Every mode that can be built is installed too: the tray app's menu switches between them (/usr/local/sbin/
 #   xfi-dsp-mode via pkexec; /etc/polkit-1/rules.d/49-xfi-dsp.rules allows that for you without a password).
 #   To try something without installing: ./src/xfi_test.sh
@@ -43,11 +44,12 @@ set -eu
 cd "$(dirname "$0")/.."
 MODE=${XFI_MODE:-hp}
 case $MODE in
-hp|ent|ent51) ;;
+hp|ent51) ;;
 enthp) MODE=hp ;;		# its name until 2026-11-25
 gamehp|hp71) echo "the Game mode '$MODE' was dropped (2026-11-25): installing hp, the headphone mode that replaces it"; MODE=hp ;;
-game) echo "the stereo Game mode 'game' was dropped: use hp (headphones) or ent (stereo speakers)"; exit 1 ;;
-*) echo "unknown XFI_MODE '$MODE' - use hp, ent or ent51"; exit 1 ;;
+ent) echo "the stereo speaker mode 'ent' was dropped (2026-11-26): installing hp (tray: CMSS-3D for: Speakers)"; MODE=hp ;;
+game) echo "the stereo Game mode 'game' was dropped: use hp"; exit 1 ;;
+*) echo "unknown XFI_MODE '$MODE' - use hp or ent51"; exit 1 ;;
 esac
 if [ "$(id -u)" = 0 ]; then
 	U=${SUDO_USER:-}
@@ -62,7 +64,7 @@ FW=/lib/firmware/ctxfi/xfi20k1-dsp.bin
 CONF=/etc/modprobe.d/xfi-dsp.conf		# old autostart (winmode_autostart=1, before 2026-11-01) - removed
 SVC=/etc/systemd/system/xfi-dsp.service
 DEPMODC=/etc/depmod.d/xfi-dsp.conf
-DKMS_VER=2026.11.26.1
+DKMS_VER=2026.11.26.2
 AUTO=/usr/local/sbin/xfi-dsp-autostart
 TRAY=/usr/local/bin/xfi-tray
 UPMIX=/usr/local/bin/xfi-upmix		# tray's "Stereo Envelopment" (ent51 5.1), filters in /usr/local/share/xfi-dsp
@@ -72,8 +74,8 @@ WPC=$UHOME/.config/wireplumber/wireplumber.conf.d/xfi-dsp.conf
 UPMIXC="$UHOME/.config/pipewire/client.conf.d/xfi-dsp-upmix.conf $UHOME/.config/pipewire/pipewire-pulse.conf.d/xfi-dsp-upmix.conf"	# ent51: PipeWire upmix off
 TRAYDT=$UHOME/.config/autostart/xfi-tray.desktop
 FWSRC=firmware/xfi20k1-dsp-$MODE.bin
-MODES="hp ent ent51"		# all installed (/lib/firmware/ctxfi/xfi20k1-dsp-<mode>.bin): the tray switches between them
-OLD_MODES="gamehp enthp"	# dropped or renamed modes: their installed firmware is removed (else the tray would still offer them)
+MODES="hp ent51"		# all installed (/lib/firmware/ctxfi/xfi20k1-dsp-<mode>.bin): the tray switches between them
+OLD_MODES="gamehp enthp ent"	# dropped or renamed modes: their installed firmware is removed (else the tray would still offer them)
 SWITCH=/usr/local/sbin/xfi-dsp-mode	# root helper for that, with its scripts in /usr/local/share/xfi-dsp
 POLKIT=/etc/polkit-1/rules.d/49-xfi-dsp.rules	# lets $U run it through pkexec without a password
 
@@ -135,7 +137,6 @@ pw_install() {
 	as_user cp src/xfi-dsp-output.conf src/xfi-dsp-input.conf src/xfi-dsp-mic.conf src/xfi-dsp-wuh.conf "$(dirname "$PSET")/"
 	P=$(dirname "$PSET")
 	case $MODE in
-	ent) OUT_MAP=left,right; IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh" ;;	# ent has What U Hear too (2026-11-09)
 	hp) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right	# Entertainment + Headphones
 	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh" ;;
 	ent51) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right

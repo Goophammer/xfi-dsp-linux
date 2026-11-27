@@ -8,15 +8,14 @@ The normal Linux driver plays sound through the X-Fi but leaves its DSP unused. 
 
 ## Feature status
 
-Three modes. You pick one, and the tray app switches between them without a reboot:
+Two modes. You pick one, and the tray app switches between them without a reboot:
 
 | Mode | For | Input from apps |
 |---|---|---|
-| `hp` (new) | Headphones or stereo: 7.1 downmixed by CMSS-3D, with EAX rooms and voice effects | up to 7.1 |
-| `ent` | Stereo speakers (2/2.1), fewer features | stereo |
+| `hp` (new) | Headphones or stereo speakers: 7.1 downmixed by CMSS-3D (for headphones or speakers), with EAX rooms and voice effects | up to 7.1 |
 | `ent51` (new) | 5.1 speakers, with subwoofer, EAX rooms, CMSS-3D Xpand/Surround on the card | up to 5.1 |
 
-All three are Creative's Entertainment Mode. `ent` has no EAX, no voice effects and no 7.1 input, and its subwoofer jack stays silent (as on Windows with 2/2.1 speakers).
+Both are Creative's Entertainment Mode. The stereo speaker mode `ent` was dropped: `hp` with CMSS-3D for Speakers gives its spread, with EAX, voice effects and 7.1 input on top.
 
 Rows that name a mode apply only to it; the others apply to all.
 
@@ -24,15 +23,16 @@ Rows that name a mode apply only to it; the others apply to all.
 |---|---|
 | **Effects** | |
 | CMSS-3D headphone surround for games, movies and music, up to 7.1 (mode `hp`) | ✅ |
-| CMSS-3D Stereo Envelopment on the card itself, as Creative's XP driver: stereo spread around you, with a Front to Surround slider (modes `hp`, `ent`) | ✅ |
+| CMSS-3D Stereo Envelopment on the card itself, as Creative's XP driver: stereo spread around you, with a Front to Surround slider (mode `hp`) | ✅ |
+| CMSS-3D for speakers in `hp`: Creative's 2/2.1 speaker spread instead of the headphone surround, chosen in the tray (CMSS-3D for: Speakers), as on XP | ✅ |
 | CMSS-3D for 5.1 speakers on the card itself, as Creative's XP driver: Xpand or Surround, stereo spread to all speakers (mode `ent51`) | ✅ |
 | Crystalizer, with level slider | ✅ |
 | SVM (Smart Volume Management) | ✅ |
 | EQ: all 10 presets, with level slider | ✅ |
 | Configurable 10-band EQ, with a live curve of what the card does | ✅ \*\* |
 | Bass and Treble sliders, on top of any preset or your own EQ, as on Windows | ✅ \*\* |
-| Bass Boost, with level slider (3 to 12 dB) (modes `hp`, `ent`) | ✅ |
-| Bass Boost cutoff slider (10 to 200 Hz) (modes `hp`, `ent`) | ✅ |
+| Bass Boost, with level slider (3 to 12 dB) (mode `hp`) | ✅ |
+| Bass Boost cutoff slider (10 to 200 Hz) (mode `hp`) | ✅ |
 | EAX rooms on music, movies and games: 34 presets, EAX level (modes `hp`, `ent51`, [see EAX](#eax)) | ✅ |
 | EAX room editor: 14 sliders, your own rooms saved by name (modes `hp`, `ent51`) | ✅ |
 | **Output** | |
@@ -98,7 +98,7 @@ Full instructions are in **[INSTALL.md](INSTALL.md)**. The test in step 5 closes
    ```bash
    ./src/xfi_test.sh
    ```
-6. Install permanently. This installs all three modes and starts in `hp`; the tray app switches between them:
+6. Install permanently. This installs both modes and starts in `hp`; the tray app switches between them:
    ```bash
    sudo ./src/xfi_dsp_install.sh install-dkms
    ```

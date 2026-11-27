@@ -9,9 +9,10 @@ such as QasMixer shows the same controls as switches and sliders.
 | DSP Crystalizer / DSP Crystalizer Level | Crystalizer on/off and intensity |
 | DSP SVM | Smart Volume Management |
 | DSP EQ Preset / DSP EQ Level | EQ (all 10 presets by name). Each preset has its own level: picking a preset resets it and the slider stays where it was. Your own 10-band EQ and Bass/Treble sliders on top of any preset are in the tray |
-| DSP CMSS-3D | hp: headphone surround; ent and hp: stereo spread around you; ent51: stereo spread to all speakers |
+| DSP CMSS-3D | hp: headphone surround or stereo spread around you (DSP CMSS-3D Type); ent51: stereo spread to all speakers |
 | DSP CMSS-3D Mode | ent51: Xpand (stereo to all speakers) or Surround (moved towards the back) |
-| DSP CMSS-3D Level / DSP CMSS-3D Surround Level | ent and hp: how far stereo is spread, 0 = Front, 100 = Surround (tray: Stereo Envelopment). ent51: Xpand's and Surround's level; the tray shows one slider for the mode that is on. Locked while CMSS-3D is off |
+| DSP CMSS-3D Type | hp: what CMSS-3D is made for. Headphones = the headphone surround, Speakers = the stereo spread of Creative's 2/2.1 speaker setting, on the same output. The Level slider works with both. Switching is seamless (a 10 ms dip) |
+| DSP CMSS-3D Level / DSP CMSS-3D Surround Level | hp: how far stereo is spread, 0 = Front, 100 = Surround (tray: Stereo Envelopment). ent51: Xpand's and Surround's level; the tray shows one slider for the mode that is on. Locked while CMSS-3D is off |
 | DSP Bass Boost / DSP Bass Boost Level / DSP Bass Boost Cutoff | more bass (all modes but ent51). The level runs from 3 dB (0) to 12 dB (18) in 0.5 dB steps, 6 = Windows' default, and can clip at the top. The cutoff is in Hz, 10 to 200, 100 = Windows' default. What U Hear recordings don't include it |
 | DSP EAX (switch) / DSP EAX Preset / DSP EAX Level | hp, ent51: EAX on/off, the room, and how strong it is. The tray's EAX tab also has the room editor, your own saved rooms, and the switches for PC audio and Mic Monitor (hp also: recording) |
 | DSP Voice Effect | hp: the voice effect. Its sliders and your saved presets are in the tray's Voice tab |

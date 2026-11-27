@@ -3,10 +3,9 @@
 What works, the tested cards and systems: [README](README.md). This package has no Creative driver files: the firmware is built
 on your PC from Creative's own files (step 1), so `firmware/*.bin` contains Creative's code - keep it to yourself.
 
-Three modes; the tray app switches between them without a reboot:
+Two modes; the tray app switches between them without a reboot:
 
-- `hp` (default, "HP - Headphones/stereo (7.1 downmix)" in the tray): headphones, 7.1 input, CMSS-3D, EAX rooms, voice effects
-- `ent`: stereo speakers (2/2.1; the subwoofer jack stays silent, as on Windows)
+- `hp` (default, "HP - Headphones/stereo (7.1 downmix)" in the tray): headphones or stereo speakers, 7.1 input, CMSS-3D (for headphones or speakers), EAX rooms, voice effects
 - `ent51`: 5.1 speakers with subwoofer (front on the green jack, rear on gray, center and subwoofer on orange), 5.1 input, EAX rooms, CMSS-3D Xpand/Surround
 
 ## 1. Put the Creative files in place
@@ -54,7 +53,7 @@ As your normal user, in this folder:
 ```bash
 ./build.sh
 ```
-This builds the driver and the firmware of all three modes. Only one: name it, e.g. `./build.sh ent51`.
+This builds the driver and the firmware of both modes. Only one: name it, e.g. `./build.sh ent51`.
 
 ## 4. Try it (until the next reboot)
 
@@ -64,7 +63,7 @@ then loads our driver and starts PipeWire again. A reboot brings your normal dri
 ```bash
 ./src/xfi_test.sh
 ```
-That loads `hp`; for another mode name it: `./src/xfi_test.sh ent` or `./src/xfi_test.sh ent51`. It asks for your password and
+That loads `hp`; for the other mode name it: `./src/xfi_test.sh ent51`. It asks for your password and
 takes about 10 seconds; then "X-Fi DSP" is the default output and "X-Fi DSP Mic" the default input. The effects are in
 `alsamixer -c XFi` ([all controls](docs/CONTROLS.md)), or in the tray app: `python3 src/xfi_tray.py`.
 
@@ -79,8 +78,8 @@ To clean up, then reboot (with a permanent install, do this after testing anothe
 sudo ./src/xfi_dsp_install.sh install-dkms
 ```
 This installs the driver through DKMS (rebuilt for every new kernel), every mode's firmware, the PipeWire profile, the tray app and
-an autostart service that starts the DSP after boot. It starts in `hp`; for another mode put `env XFI_MODE=ent` or
-`env XFI_MODE=ent51` after `sudo`. With Secure Boot on, it also asks for the one-time password of step 2 if the key isn't enrolled yet.
+an autostart service that starts the DSP after boot. It starts in `hp`; for `ent51` put `env XFI_MODE=ent51` after
+`sudo`. With Secure Boot on, it also asks for the one-time password of step 2 if the key isn't enrolled yet.
 
 - **On Fedora/Nobara it can take several minutes** at "Executing post-transaction command" (the initramfs of every kernel is rebuilt). Let it finish.
 - Then **reboot**, or start it right away: `sudo /usr/local/sbin/xfi-dsp-mode hp`. `cat /sys/kernel/xfi_dsp/winmode` should say `running`.
@@ -102,7 +101,7 @@ add **`modprobe.blacklist=snd_ctxfi`** at the end of the line starting with `lin
 
 Installed with step 5 and started at login: red bars while the DSP runs, grey when it doesn't. Click it for the effects, EQ,
 microphone, EAX and voice effects (`hp`); it **restores your settings after every boot**, which the driver alone doesn't do.
-**Mode** in its status box switches between `hp`, `ent` and `ent51` (about 10 seconds of silence); the next boot starts that mode
+**Mode** in its status box switches between `hp` and `ent51` (about 10 seconds of silence); the next boot starts that mode
 too, and each mode keeps its own settings. **Use system colors** in the icon's right-click menu switches to a dark blue look.
 
 ## Good to know

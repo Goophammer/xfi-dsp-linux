@@ -126,7 +126,7 @@ MODULE_PARM_DESC(winmode_full_pauses, "Windows mode: replay every pause of the W
 #define OP_WAITEQ	6	/* wait until arg reads w1: the DSP kernel's command mailbox status (2 = accepted) */
 #define OP_DEVLO	7	/* low/high 32 bits of the bus address of OUR page backing device address w1 */
 #define OP_DEVHI	8
-#define OP_TASK		10	/* controls only: a DSP task's entry address (wm_voice_apply) */
+#define OP_TASK		10	/* controls only: a DSP task's entry address (wm_voice_apply, wm_spk_apply) */
 #define OP_CODEC	9	/* codec register over I2C: arg = device (DAC 0x180080), w1 = data << 8 | reg */
 
 #define GIE		0x1C6014
@@ -232,6 +232,8 @@ static int wm_master = -1;	/* firmware control WM_MASTER_NAME: not registered, c
 #define WM_VOICE_MON	"DSP Voice Monitor Playback Switch"
 #define WM_VOICE_REC	"DSP Voice Recording Playback Switch"
 #define WM_VOICE_LEVEL	"DSP Voice Level Playback Volume"
+#define WM_SPK		"DSP CMSS-3D Type"	/* recipes/hp: CMSS-3D for headphones or speakers, see wm_spk_apply */
+#define WM_CMSS		"DSP CMSS-3D Playback Switch"
 #define WM_ROUTE_IN	"DSP Route Input"	/* not an ALSA control: 0 = stereo sound on the card's stereo input, 1 = surround on the speakers' places */
 #define WM_VOICE_ROUTE	"DSP Voice Route "	/* not ALSA controls: off/on (or level) writes the driver uses */
 #define WM_MIC_VOLUME	"DSP Mic Capture Volume"
@@ -980,6 +982,76 @@ static void wm_voice_apply(struct wm_ctl *c)
 }
 
 /*
+ * CMSS-3D for headphones or speakers (2026-11-26, recipes/hp, analysis/hp_spk_recipe.py): Creative's SpatialEnterHP (the start's) or
+ * SpatialEnter2.0 (Entertainment mode's 2/2.1 spread), swapped in the DSP kernel's task list as Windows XP does when its speaker setting
+ * changes. A state: the writes before its task op (the module's code and own data, in memory nothing runs), its task, the writes after
+ * it (its tables and working memory, in the place both modules share). Muted through the master's gains for the swap (all of
+ * them: fading only param 0x0e faded the left channel alone, user 2026-11-26). Afterwards the
+ * CMSS-3D switch's state again: it switches both modules, and the state's data has the module's own on/off word.
+ */
+#define WM_TASKB_SWAP	0xA		/* list B: arg = new PC << 16 | old PC */
+static unsigned int winmode_spk_fade_ms = 10;	/* 0 = a slight click, 1 already none (user 2026-11-26); 100 = all the way down (slope 0x1892) */
+module_param(winmode_spk_fade_ms, uint, 0644);
+MODULE_PARM_DESC(winmode_spk_fade_ms, "Windows mode (hp): fade before the CMSS-3D Type swap in ms, 0 = no fade (test)");
+static u32 wm_spk_at;			/* the state whose task runs (0 = the start's) */
+
+/* all of the master's gains (one per channel and path: params 0x0e/0x0f, 0x12/0x13, ..), down to 1e-5 or back to the control's state, as glides */
+static void wm_master_fade(bool down)
+{
+	const struct wm_state_ops *st;
+
+	if (wm_master < 0)
+		return;
+	st = &wm_ctls[wm_master].st[wm_ctls[wm_master].want];
+	for (u32 k = 0; k < st->n; k++) {
+		u32 a = st->ops[2 * k] & 0x0FFFFFFF;
+
+		if ((st->ops[2 * k] >> 28) != OP_WRITE || a < WM_PT_LO || a >= WM_PT_HI)
+			continue;
+		wr(a, down ? 0xA8 : st->ops[2 * k + 1]);
+		wr(a + 0x4000, down ? 0x9892 : 0x1892);
+	}
+}
+
+static void wm_spk_apply(struct wm_ctl *c)
+{
+	const struct wm_state_ops *st = &c->st[c->want];
+	const struct wm_ctl *sw = wm_find_ctl(WM_CMSS);
+	u32 old = wm_voice_pc(c, wm_spk_at), pc = wm_voice_pc(c, c->want), k;
+	int err;
+
+	if (c->want == wm_spk_at)
+		return;
+	if (!old || !pc || old == pc) {
+		c->want = wm_spk_at;
+		return;
+	}
+	for (k = 0; k < st->n && (st->ops[2 * k] >> 28) != OP_TASK; k++)
+		if ((st->ops[2 * k] >> 28) == OP_WRITE)
+			wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
+	if (winmode_spk_fade_ms) {
+		wm_master_fade(true);
+		msleep(min(winmode_spk_fade_ms, 1000u));
+	}
+	err = wm_task(pc << 16 | old, WM_TASKB_SWAP);
+	if (!err) {
+		for (k++; k < st->n; k++)
+			if ((st->ops[2 * k] >> 28) == OP_WRITE)
+				wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
+		wm_spk_at = c->want;
+		if (sw)
+			wm_state_write(sw, sw->want);
+		if (winmode_spk_fade_ms)
+			msleep(20);
+	} else {
+		c->want = wm_spk_at;		/* nothing changed */
+	}
+	if (winmode_spk_fade_ms)
+		wm_master_fade(false);
+	dev_info(wm.atc->card->dev, "X-Fi Windows mode: CMSS-3D for %s%s\n", c->st[wm_spk_at].label, err ? " (the swap failed)" : "");
+}
+
+/*
  * 7.1 input with a stereo route (recipes/hp): stereo music belongs on the card's stereo input (CMSS-3D's spreading works there), a game's
  * 7.1 on the speakers' places. The sink is always 8 channels, so ct_winplay looks at the samples and says which it is; both routes are fades.
  */
@@ -1016,6 +1088,10 @@ static void wm_ctl_apply(struct wm_ctl *c)
 	struct wm_state_ops *st = &c->st[c->want];
 	bool eax_rec = wm_find_ctl(WM_EAX_REC);
 
+	if (!strcmp(c->name, WM_SPK)) {
+		wm_spk_apply(c);
+		return;
+	}
 	if (!strncmp(c->name, WM_VOICE_PRE, strlen(WM_VOICE_PRE))) {
 		if (!strcmp(c->name, WM_VOICE))
 			wm_voice_apply(c);
@@ -1174,6 +1250,7 @@ static void wm_apply_effects(void)
 		wm_voice_fed = false;
 		memcpy(wm_voice_rt, rt, sizeof(rt));
 	}
+	wm_spk_at = 0;				/* the start's spatializer */
 	wm_eax_feed_at = 1;			/* the start's state: voice into the reverb, the reverb not heard */
 	wm_eax_hear_at = 0;
 	for (unsigned int i = 0; i < wm_n_ctls; i++)

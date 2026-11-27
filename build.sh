@@ -1,8 +1,8 @@
 #!/bin/bash
 # build.sh - build the X-Fi DSP driver and firmware on THIS computer (no root needed).
 #   ./build.sh               driver (src/snd-ctxfi.ko) + every mode's firmware (firmware/xfi20k1-dsp-<mode>.bin):
-#                            hp, ent and ent51 - the tray app switches between them
-#   ./build.sh ent51         driver + only the firmwares named (hp, ent, ent51)
+#                            hp and ent51 - the tray app switches between them
+#   ./build.sh ent51         driver + only the firmwares named (hp, ent51)
 # Needs: Creative's installer or the two Creative driver files in creative/ (see INSTALL.md), python3, make, gcc, kernel headers.
 set -eu
 [ "$(id -u)" != 0 ] || { echo "run ./build.sh WITHOUT sudo (as root it leaves root-owned files in this folder)"; exit 1; }
@@ -10,14 +10,15 @@ cd "$(dirname "$(readlink -f "$0")")"
 MODES=()
 for a in "$@"; do
 	case "$a" in
-	hp|ent|ent51) MODES+=("$a") ;;
+	hp|ent51) MODES+=("$a") ;;
 	enthp) MODES+=(hp) ;;	# its name until 2026-11-25
 	gamehp|hp71) echo "the Game mode $a was dropped (2026-11-25): building hp"; MODES+=(hp) ;;
-	all) MODES=(hp ent ent51) ;;	# the default anyway
+	ent) echo "the stereo speaker mode ent was dropped (2026-11-26): building hp (its CMSS-3D for: Speakers does what ent did)"; MODES+=(hp) ;;
+	all) MODES=(hp ent51) ;;	# the default anyway
 	*) sed -n '2,6p' "$0"; exit 1 ;;
 	esac
 done
-[ ${#MODES[@]} -gt 0 ] || MODES=(hp ent ent51)
+[ ${#MODES[@]} -gt 0 ] || MODES=(hp ent51)
 need() { command -v "$1" >/dev/null || { echo "missing: $1 ($2)"; exit 1; }; }
 need python3 "install python3"
 need make "install make (package: make / build-essential)"

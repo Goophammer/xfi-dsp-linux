@@ -3,7 +3,7 @@
 # normal setup is back. Run as your normal user (it asks for sudo). Stops PipeWire briefly and closes every program
 # using a sound device (see src/rearm.sh).
 #   ./src/xfi_test.sh                      load hp (Entertainment mode, 7.1 + CMSS-3D Headphone)
-#   ./src/xfi_test.sh hp|ent|ent51      load that mode, or switch to it
+#   ./src/xfi_test.sh hp|ent51          load that mode, or switch to it
 #   ./src/xfi_test.sh off                  remove what the test left behind (test firmware; PipeWire profile, or with a
 #                                          permanent install put that one's profile back), then reboot
 set -eu
@@ -11,9 +11,10 @@ cd "$(dirname "$(readlink -f "$0")")/.."
 [ "$(id -u)" != 0 ] || { echo "run as your normal user, not with sudo"; exit 1; }
 TEST=/lib/firmware/ctxfi/xfi20k1-dsp-test.bin
 case "${1:-hp}" in
-hp|ent|ent51) M=${1:-hp} ;;
+hp|ent51) M=${1:-hp} ;;
 enthp) M=hp ;;	# its name until 2026-11-25
 gamehp|hp71) M=hp; echo "the Game mode $1 was dropped (2026-11-25): loading hp" ;;
+ent) M=hp; echo "the stereo speaker mode ent was dropped (2026-11-26): loading hp (tray: CMSS-3D for: Speakers)" ;;
 off)
 	sudo rm -f "$TEST"
 	if [ -e /etc/systemd/system/xfi-dsp.service ]; then

@@ -26,9 +26,10 @@ CARD = 'XFi'
 CONF = os.path.expanduser('~/.config/xfi-dsp/settings.json')
 SOURCE_CTL = 'DSP Recording Source'
 CMSS_CTL = 'DSP CMSS-3D Playback Switch'
-CMSS_LEVEL = 'DSP CMSS-3D Level Playback Volume'	# ent, hp: Creative's Stereo Envelopment slider, 0 = Front, 100 = Surround
+CMSS_LEVEL = 'DSP CMSS-3D Level Playback Volume'	# hp (and the archived ent): Creative's Stereo Envelopment slider, 0 = Front, 100 = Surround
 CMSS_MODE = 'DSP CMSS-3D Mode'		# XP-based 5.1 (2026-11-25): Xpand / Surround on the card; CMSS_LEVEL is then Xpand's level and
 CMSS_SURR = 'DSP CMSS-3D Surround Level Playback Volume'	# this one Surround's: the tray shows one slider for the mode that is on (cmss_*)
+CMSS_TYPE = 'DSP CMSS-3D Type'		# hp (2026-11-26): Headphones (SpatialEnterHP) or Speakers (SpatialEnter2.0 = ent's 2/2.1 spread), CMSS_LEVEL moves both
 WUH_LEVEL = 'DSP What U Hear Level Capture Volume'	# hp: before the recorder, 0..60 = -30..0 dB
 LEVEL_CTL = 'DSP Mic Capture Volume'	# the mic's level, also PipeWire's input volume
 BOOST_CTL = 'DSP Mic Boost Capture Volume'	# the input chip's gain, in dB
@@ -74,10 +75,10 @@ SUBLEVEL_CTL = 'DSP Subwoofer Level Playback Volume'
 
 
 SWITCH = '/usr/local/sbin/xfi-dsp-mode'	# root helper (pkexec; polkit rule from the installer: no password)
-# the modes the tray switches between. gamehp (Game, headphones) was dropped 2026-11-25 (hp replaces it); a gamehp firmware that
-# is still loaded (an old install, a test) is still recognised (loaded_mode, OUT_MAP) and keeps its saved settings
-MODES = [('hp', 'Headphones/stereo (7.1 downmix)'), ('ent', 'Entertainment, stereo speakers'),
-         ('ent51', 'Entertainment, 5.1 speakers')]
+# the modes the tray switches between. gamehp (Game, headphones) was dropped 2026-11-25 (hp replaces it), ent (stereo speakers)
+# 2026-11-26 (hp's CMSS-3D for: Speakers); a firmware of theirs that is still loaded (an old install, a test) is still recognised
+# (loaded_mode, OUT_MAP) and keeps its saved settings
+MODES = [('hp', 'Headphones/stereo (7.1 downmix)'), ('ent51', 'Entertainment, 5.1 speakers')]
 
 
 def installed_modes():
@@ -124,6 +125,7 @@ LAYOUT = [
     ('Output', 'DSP Auto Mute Speakers Playback Switch', 'Mute speakers when headphones are plugged in', None),
     ('Effects', CMSS_CTL, 'CMSS-3D', CMSS_LEVEL),
     ('Effects', CMSS_MODE, 'CMSS-3D mode', None),
+    ('Effects', CMSS_TYPE, 'CMSS-3D for', None),
     ('Effects', UPMIX_CTL, 'Stereo Envelopment', UPMIX_AMOUNT),
     ('Effects', 'DSP Crystalizer Playback Switch', 'Crystalizer', 'DSP Crystalizer Level Playback Volume'),
     ('Effects', 'DSP SVM Playback Switch', 'SVM', None),
