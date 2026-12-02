@@ -4,6 +4,8 @@
 
 The normal Linux driver plays sound through the X-Fi but leaves its DSP unused. This project starts the DSP the way Creative's Windows driver does, so the effects run on the card itself. Games and movies send up to 7.1 audio, the card turns it into surround for your headphones, and the taskbar volume and microphone work as usual.
 
+![The X-Fi tray app](docs/tray.png)
+
 > **Status: test release.** Developed and tested on two cards: a Sound Blaster X-Fi XtremeGamer (SB073x) and an X-Fi Titanium Fatal1ty (SB0880 board, sold as SB0886). Reports from other cards are very welcome.
 
 ## Feature status
