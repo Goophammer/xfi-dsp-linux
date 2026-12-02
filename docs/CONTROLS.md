@@ -3,11 +3,17 @@
 The tray app shows all of these. In `alsamixer` the microphone controls are on the Capture page (F4); a graphical ALSA mixer
 such as QasMixer shows the same controls as switches and sliders.
 
+While the DSP runs, the original driver's controls (Master, PCM, Front, Line, Mic, IEC958, ...) do nothing, so alsamixer
+shows them greyed out (both cards); they come back when the DSP stops. The EAX preset's modulation depth and rate are
+set by the preset and are not shown (the tray's EAX room editor has its own), and neither are the voice effect controls
+(the tray's Voice tab).
+
 | Control | What it does |
 |---|---|
 | DSP Master | the volume (moved by the taskbar slider through PipeWire) |
-| DSP Crystalizer / DSP Crystalizer Level | Crystalizer on/off and intensity |
-| DSP SVM | Smart Volume Management |
+| DSP Crystalizer / DSP Crystalizer Level | Crystalizer on/off and intensity. In hp the level goes to 150 %: 0 to 100 % are Creative's steps; above 100 % the bass and treble lift and the boost on drum hits and other transients keep growing along Creative's own curves, the transient detector stays as at 100 %, and the output is turned down a little as Creative does between 80 and 100 % (ent51: Creative's 0 to 95) |
+| DSP SVM / DSP SVM Strength | Smart Volume Management: evens out loud and quiet passages. Strength 0 to 100 %, 100 % = Creative's SVM (quiet sounds about +22 dB, loud ones about -4 dB), 0 % = no effect. Background noise is lifted by as much as quiet sounds. Scout Mode (below) goes further |
+| DSP SVM Scout Mode | SVM at 150 % with the fastest recovery (as fast as SVM reacts to a loud sound): after gunfire or an explosion, quiet sounds such as footsteps come back at once instead of after 2 to 5 seconds. Meant for games; music pumps with it. Works while SVM is on (the tray switches SVM on with it); while it is on, the Strength slider is not used |
 | DSP EQ Preset / DSP EQ Level | EQ (all 10 presets by name). Each preset has its own level: picking a preset resets it and the slider stays where it was. Your own 10-band EQ and Bass/Treble sliders on top of any preset are in the tray |
 | DSP CMSS-3D | hp: headphone surround or stereo spread around you (DSP CMSS-3D Type); ent51: stereo spread to all speakers |
 | DSP CMSS-3D Mode | ent51: Xpand (stereo to all speakers) or Surround (moved towards the back) |
@@ -15,13 +21,14 @@ such as QasMixer shows the same controls as switches and sliders.
 | DSP CMSS-3D Level / DSP CMSS-3D Surround Level | hp: how far stereo is spread, 0 = Front, 100 = Surround (tray: Stereo Envelopment). ent51: Xpand's and Surround's level; the tray shows one slider for the mode that is on. Locked while CMSS-3D is off |
 | DSP Bass Boost / DSP Bass Boost Level / DSP Bass Boost Cutoff | more bass (all modes but ent51). The level runs from 3 dB (0) to 12 dB (18) in 0.5 dB steps, 6 = Windows' default, and can clip at the top. The cutoff is in Hz, 10 to 200, 100 = Windows' default. What U Hear recordings don't include it |
 | DSP EAX (switch) / DSP EAX Preset / DSP EAX Level | hp, ent51: EAX on/off, the room, and how strong it is. The tray's EAX tab also has the room editor, your own saved rooms, and the switches for PC audio and Mic Monitor (hp also: recording) |
-| DSP Voice Effect | hp: the voice effect. Its sliders and your saved presets are in the tray's Voice tab |
+| DSP Voice Effect | hp: the voice effect. Its sliders and your saved presets are in the tray's Voice tab; the voice controls are not shown in alsamixer (`amixer -c XFi controls` lists them, iface CARD) |
 | DSP What U Hear Level | hp, ent51: how loud What U Hear is recorded, -30 to 0 dB |
+| DSP Channel Front Left … Side Right | hp (all 8), ent51 (the first 6): the level of each channel that games and players send, -30 to +6 dB in 0.5 dB steps, 0 dB = 60. Applied before the DSP, so stereo music spread by CMSS-3D is not split by them (Front Left/Right act as a balance). Above 0 dB loud passages can clip. The tray's Channels tab has a test noise per channel and resets all to 0 dB |
 | DSP Recording Source | `Mic`, or `What U Hear` = everything you hear (music, games, the mic with its effects). The mic alone stays dry. Also selectable as the input's port in your desktop's sound settings |
-| DSP Mic Monitor | hear the microphone through the speakers |
+| DSP Mic Monitor / DSP Mic Monitor Level | hear the microphone through the speakers, and how loud: -40 to 0 dB in 0.5 dB steps, like Windows' Microphone playback slider (0 dB = as loud as before; Windows goes no higher either). Mic Boost raises both the monitor and the recording, Mic Level only the recording, this only the monitor |
 | DSP Auto Mute Speakers | SB073x: silences the rear jacks while headphones are in the front panel header. Off by default |
 | DSP Mic Capture Volume (Capture page) | microphone recording level (top = Windows' 100, about +6 dB). It also sets the What U Hear level, which starts at 1.0 and is not changed by the taskbar volume |
-| DSP Mic Boost (Capture page) | gain on the card's input chip, 0 to +20 dB in 1 dB steps, before everything else. Off at the start, the tray restores yours. Raises background noise by the same amount |
+| DSP Mic Boost (Capture page) | gain on the card's input chip, before everything else, in 1 dB steps. XtremeGamer: 0 to +20 dB, off at the start. X-Fi Titanium: 0 to +24 dB, +20 dB at the start (the rear jack; the front-panel mic is set by it too, as the card has no analog boost there). The tray restores yours. Raises background noise by the same amount |
 
 In `alsamixer` DSP Master jumps from 0 to 15: its range ends at -50 dB, which is 15 on that scale, and 0 is mute. The taskbar
 and the tray panel go lower, in software.

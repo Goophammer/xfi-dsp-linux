@@ -1,7 +1,8 @@
 #!/bin/bash
 # build.sh - build the X-Fi DSP driver and firmware on THIS computer (no root needed).
-#   ./build.sh               driver (src/snd-ctxfi.ko) + every mode's firmware (firmware/xfi20k1-dsp-<mode>.bin):
-#                            hp and ent51 - the tray app switches between them
+#   ./build.sh               driver (src/snd-ctxfi.ko) + every mode's firmware for both cards: hp and ent51 for the
+#                            XtremeGamer (firmware/xfi20k1-dsp-<mode>.bin) and the Titanium (firmware/xfi20k2-dsp-<mode>.bin,
+#                            converted from the XtremeGamer's) - the tray app switches between them
 #   ./build.sh ent51         driver + only the firmwares named (hp, ent51)
 # Needs: Creative's installer or the two Creative driver files in creative/ (see INSTALL.md), python3, make, gcc, kernel headers.
 set -eu
@@ -44,7 +45,14 @@ while read -r name size sum; do
 	got=$(sha256sum "$f" | cut -d' ' -f1)
 	if [ "$got" = "$sum" ]; then echo "  ok: $f"; else echo "  WRONG VERSION: $f (sha256 $got, need $sum, size $size)"; ok=0; fi
 done < <(grep '^#FILE' recipes/hp/winmode_seq.txt | cut -d' ' -f2-)
-[ $ok = 1 ] || { echo "Put the right files into creative/ (INSTALL.md, step 1) and run ./build.sh again."; exit 1; }
+if [ $ok = 0 ]; then
+	echo
+	echo "Download Creative's Windows driver for the Sound Blaster X-Fi (XtremeGamer / XtremeMusic, driver 2.30):"
+	echo "    SBXF_PCDRV_L11_2_30_0012.exe   (from Creative's support site)"
+	echo "and put it into creative/ - this script unpacks it. The X-Fi TITANIUM uses this same package: its firmware is"
+	echo "made from it (the Titanium's own driver package is not needed). Details: INSTALL.md, step 1."
+	exit 1
+fi
 
 echo "== building the driver for kernel $(uname -r)"
 make -C "$KB" M="$PWD/src" modules
@@ -52,7 +60,21 @@ make -C "$KB" M="$PWD/src" modules
 
 for m in $(printf '%s\n' "${MODES[@]}" | awk '!s[$0]++'); do
 	echo "== building the $m firmware from your Creative files"
-	python3 src/fw_blob.py recipes/$m/winmode_seq.txt recipes/$m/mode.json creative firmware/xfi20k1-dsp-$m.bin | head -1
+	# to a temporary file, the exit status checked (Codex review 2026-11-29: '| head -1' hid a failed generator - 'Done.' after
+	# an error, and a write that broke half-way left a damaged firmware under the real name)
+	out=firmware/xfi20k1-dsp-$m.bin
+	if ! python3 src/fw_blob.py recipes/$m/winmode_seq.txt recipes/$m/mode.json creative "$out.tmp" > "$out.log" 2>&1; then
+		cat "$out.log"; rm -f "$out.tmp" "$out.log"
+		echo "the $m firmware could not be built"; exit 1
+	fi
+	head -1 "$out.log"; rm -f "$out.log"; mv -f "$out.tmp" "$out"
+	# the X-Fi Titanium's (20K2) firmware of the same mode: the same DSP program on the Titanium's address map
+	t=firmware/xfi20k2-dsp-$m.bin
+	if ! python3 src/fw_20k1_to_20k2.py "$out" "$t.tmp" > "$t.log" 2>&1; then
+		cat "$t.log"; rm -f "$t.tmp" "$t.log"
+		echo "the Titanium $m firmware could not be built"; exit 1
+	fi
+	echo "   Titanium: $t"; rm -f "$t.log"; mv -f "$t.tmp" "$t"
 done
 echo
-echo "Done. Next: INSTALL.md step 4 (try it) or step 5 (install)."
+echo "Done. Next: INSTALL.md step 4 (try it) or step 5 (install) - with an X-Fi Titanium straight to step 5, then reboot."

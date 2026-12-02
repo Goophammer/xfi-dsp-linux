@@ -4,7 +4,7 @@
 
 The normal Linux driver plays sound through the X-Fi but leaves its DSP unused. This project starts the DSP the way Creative's Windows driver does, so the effects run on the card itself. Games and movies send up to 7.1 audio, the card turns it into surround for your headphones, and the taskbar volume and microphone work as usual.
 
-> **Status: test release.** Developed and tested on one card, a Sound Blaster X-Fi XtremeGamer (SB073x). Reports from other cards are very welcome.
+> **Status: test release.** Developed and tested on two cards: a Sound Blaster X-Fi XtremeGamer (SB073x) and an X-Fi Titanium Fatal1ty (SB0880 board, sold as SB0886). Reports from other cards are very welcome.
 
 ## Feature status
 
@@ -12,8 +12,8 @@ Two modes. You pick one, and the tray app switches between them without a reboot
 
 | Mode | For | Input from apps |
 |---|---|---|
-| `hp` (new) | Headphones or stereo speakers: 7.1 downmixed by CMSS-3D (for headphones or speakers), with EAX rooms and voice effects | up to 7.1 |
-| `ent51` (new) | 5.1 speakers, with subwoofer, EAX rooms, CMSS-3D Xpand/Surround on the card | up to 5.1 |
+| `hp` | Headphones or stereo speakers: 7.1 downmixed by CMSS-3D, with EAX rooms and voice effects | up to 7.1 |
+| `ent51` | 5.1 speakers, with subwoofer, EAX rooms, CMSS-3D Xpand/Surround on the card | up to 5.1 |
 
 Both are Creative's Entertainment Mode. The stereo speaker mode `ent` was dropped: `hp` with CMSS-3D for Speakers gives its spread, with EAX, voice effects and 7.1 input on top.
 
@@ -22,62 +22,72 @@ Rows that name a mode apply only to it; the others apply to all.
 | Feature | Status |
 |---|---|
 | **Effects** | |
-| CMSS-3D headphone surround for games, movies and music, up to 7.1 (mode `hp`) | ✅ |
-| CMSS-3D Stereo Envelopment on the card itself, as Creative's XP driver: stereo spread around you, with a Front to Surround slider (mode `hp`) | ✅ |
+| CMSS-3D headphone surround for games and movies, up to 7.1 (mode `hp`) | ✅ |
+| CMSS-3D Stereo Envelopment on the card itself, stereo spread around you, with a Front to Surround slider (mode `hp`) | ✅ |
 | CMSS-3D for speakers in `hp`: Creative's 2/2.1 speaker spread instead of the headphone surround, chosen in the tray (CMSS-3D for: Speakers), as on XP | ✅ |
-| CMSS-3D for 5.1 speakers on the card itself, as Creative's XP driver: Xpand or Surround, stereo spread to all speakers (mode `ent51`) | ✅ |
-| Crystalizer, with level slider | ✅ |
+| CMSS-3D for 5.1 speakers on the card itself, Xpand or Surround, stereo spread to all speakers (mode `ent51`) | ✅ |
+| Crystalizer, with level slider (up to 150 % in `hp`) | ✅ |
 | SVM (Smart Volume Management) | ✅ |
+| SVM strength slider, 0 to 100 % (100 % = Creative's SVM) | ✅ |
+| Scout Mode toggle (experimental): SVM at 150 % with the fastest recovery, so quiet sounds come back right after loud ones (for games) | ✅ |
 | EQ: all 10 presets, with level slider | ✅ |
-| Configurable 10-band EQ, with a live curve of what the card does | ✅ \*\* |
-| Bass and Treble sliders, on top of any preset or your own EQ, as on Windows | ✅ \*\* |
+| Configurable 10-band EQ, with a live curve of what the card does | ✅ \* |
+| Bass and Treble sliders, on top of any preset or your own EQ, as on Windows | ✅ \* |
 | Bass Boost, with level slider (3 to 12 dB) (mode `hp`) | ✅ |
 | Bass Boost cutoff slider (10 to 200 Hz) (mode `hp`) | ✅ |
 | EAX rooms on music, movies and games: 34 presets, EAX level (modes `hp`, `ent51`, [see EAX](#eax)) | ✅ |
-| EAX room editor: 14 sliders, your own rooms saved by name (modes `hp`, `ent51`) | ✅ |
+| EAX room editor: 14 sliders, your own rooms saved by name (modes `hp`, `ent51`) | ✅ \* |
 | **Output** | |
 | Stereo output on the green jack | ✅ |
 | Front panel header (your PC case's headphone and mic jacks) | ✅ |
 | Muting speakers when front panel headphones are plugged in (optional, off by default) | ✅ |
 | Taskbar volume, controlling the DSP | ✅ |
+| Channel levels: how loud each channel of a game or movie plays, with a test noise per channel (tray, Channels tab) | ✅ |
 | 5.1 speakers with subwoofer: Bass Redirection, crossover 10-200 Hz (mode `ent51`) | ✅ |
 | 4.1/7.1 speaker output | ❌ Not done |
 | **Recording** | |
-| Microphone recording and Mic Monitor | ✅ |
-| Nine voice effects for recordings, calls and Mic Monitor: pitch, frequency shift, ring modulator, vocal morpher, chorus, flanger, auto wah, distortion, parametric EQ (mode `hp`, [see Voice effects](#voice-effects)) | ✅ |
+| Microphone recording and Mic Monitor, with its own level (-40 to 0 dB, as Windows' slider) | ✅ |
+| Nine voice effects for recordings, calls and Mic Monitor: pitch, frequency shift, ring modulator, vocal morpher, chorus, flanger, auto wah, distortion, parametric EQ (mode `hp`, [see Voice effects](#voice-effects)) | ✅ \* |
 | EAX in microphone recordings and calls, or only in Mic Monitor (mode `hp`) | ✅ |
-| Mic Boost, up to +20 dB | ✅ |
+| Mic Boost | ✅ |
 | What U Hear (record everything you hear), with its own level slider in `hp` and `ent51` (in `ent51` front left/right only) | ✅ |
 | Line-in or S/PDIF | ❌ Not done |
 | **System** | |
 | Sleep and resume | ✅ |
 | Automatic rebuild after kernel updates (DKMS) | ✅ |
 | Tray app with all controls, restoring your settings after a reboot | ✅ |
-| CMSS-3D test in the tray app: a helicopter flies around you (mode `hp`) | ✅ |
+| CMSS-3D test in the tray app (mode `hp`) | ✅ |
 | Switching between the modes in the tray app, without a reboot | ✅ |
 
-\*\* DSP effects, but available in the tray app only, hidden from alsamixer so it isn't cluttered with 12 more sliders.
+\* DSP effects, but available in the tray app only, hidden from alsamixer to keep it uncluttered.
 
 ## Requirements
 
-- **A 20K1 X-Fi card.** Tested: Sound Blaster X-Fi XtremeGamer (SB073x), PCI `1102:0005`, subsystem `1102:0031`. Other 20K1 cards are untested: they may work.
-- **Linux 7.0 or newer.** Older kernels are untested and may not compile
+- **An X-Fi card**, one of:
+  - **20K1:** tested on the Sound Blaster X-Fi XtremeGamer (SB073x), PCI `1102:0005`, subsystem `1102:0031`. Other 20K1 cards are untested: they may work.
+  - **20K2, X-Fi Titanium:** the Titanium Fatal1ty, PCI `1102:000b`, subsystem `1102:0043`: revision 03 (Champion) is tested, revision 04 (Professional) gets the same card memory settings but hasn't been tested.
+    - On other Titanium boards (other subsystems, Titanium HD, OEM models) the DSP mode stays off and the card plays as a normal sound card: their card memory needs settings we haven't been able to test yet. If you have one, a report helps ([Help wanted](#help-wanted)).
+    - On the other SB0880 boards (subsystems `0041`, `0042`, or `0043` with another revision) the install asks whether to **try the DSP mode anyway** (`sudo env XFI_ANY_BOARD=1 ...` answers yes, `=0` no). The driver then still requires the tested board's card memory settings (it reads them at every start and refuses if they differ), and it doesn't touch the card memory controller when it finds it in a state it doesn't know. This is untested: the DSP may not start, and in the worst case the card hangs the PC until a full power-off. Save your work before the first start, and please report what happens.
+- **Linux 7.0 or newer.** Older kernels are untested and may not compile.
 - **PipeWire with WirePlumber**
 - **Creative's driver installer**, which you download yourself (next section)
 
-Tested on Nobara 44 (Linux 7.2 and 7.3) with the card in a StarTech PCIe-to-PCI adapter (PEX1PCI1), and on Xubuntu 26.04 (Linux 7.0) in a different PC with a native PCI slot. `hp` was tested on Nobara only.
+The XtremeGamer was tested on Nobara 44 (Linux 7.2 and 7.3) in a StarTech PCIe-to-PCI adapter (PEX1PCI1), and on Xubuntu 26.04 (Linux 7.0) in a PCI slot. The X-Fi Titanium was tested on Nobara 44 (Linux 7.3).
 
-Tested games, all in 7.1: ARC Raiders, Squad, Star Wars Jedi: Survivor, Star Wars Battlefront II (2017).
-CMSS-3D works as expected, with much improved positional audio.
+Tested games, all in 7.1: ARC Raiders, Squad, Star Wars Jedi: Survivor, Star Wars Battlefront II (2017). CMSS-3D works as expected, with much improved positional audio.
 
-- **Secure Boot:** the installer signs the driver and asks you to enroll its key once at the next boot. Untested so far, please report
-- **Nobara's Easy Anti-Cheat kernel** can't load this driver: it only accepts modules signed by Nobara. Same for any upcoming distros with EAC kernel.
-- **Immutable Linux Distros** are not supported
-- **20K2 cards** (X-Fi Titanium, Titanium HD and others, PCI `1102:000b`) are not supported yet
+## Not supported
+
+- **Nobara's Easy Anti-Cheat kernel** can't load this driver: it only accepts modules signed by Nobara. The same goes for other distros' EAC kernels.
+- **Immutable distros:** the install writes to the system folders (drivers, firmware).
+
+## Untested
+
+- **Secure Boot:** the installer signs the driver and asks you to enroll its key once at the next boot. Untested so far, please report.
 
 ## You need your own Creative driver files
 
-This project contains **no Creative driver files and no Creative DSP program**. You download Creative's driver installer, and a script unpacks the two files it needs (`ha20x2k.sys` and `CTEXFIFX.sys`) from it. The firmware is then built from them on your own PC, the same way [b43-fwcutter](https://wireless.docs.kernel.org/en/latest/en/users/drivers/b43.html) has long done for Broadcom Wi-Fi firmware on Linux. Please don't distribute the firmware it creates, because it contains Creative's proprietary code.
+This project contains **no Creative driver files and no Creative DSP program**. You download Creative's driver installer, and a script unpacks the two files it needs (`ha20x2k.sys` and `CTEXFIFX.sys`) from it. **The X-Fi Titanium uses this same XtremeGamer package**: its firmware is built from it too, and the Titanium's own driver isn't needed. The firmware is then built from them on your own PC, the same way [b43-fwcutter](https://wireless.docs.kernel.org/en/latest/en/users/drivers/b43.html) has long done for Broadcom Wi-Fi firmware on Linux. Please don't distribute the firmware it creates, because it contains Creative's proprietary code.
 
 ## Install
 
@@ -94,7 +104,7 @@ Full instructions are in **[INSTALL.md](INSTALL.md)**. The test in step 5 closes
    ```bash
    ./build.sh
    ```
-5. Try it. This lasts until the next reboot, then your normal driver is back. It loads `hp`; for another mode add its name, e.g. `./src/xfi_test.sh ent51`:
+5. Try it (XtremeGamer only; on a Titanium go straight to step 6). This lasts until the next reboot, then your normal driver is back. It loads `hp` and opens the tray app; for another mode add its name, e.g. `./src/xfi_test.sh ent51`:
    ```bash
    ./src/xfi_test.sh
    ```
@@ -103,35 +113,41 @@ Full instructions are in **[INSTALL.md](INSTALL.md)**. The test in step 5 closes
    sudo ./src/xfi_dsp_install.sh install-dkms
    ```
 
-After installing, the effects are in the tray app. They are also in `alsamixer -c XFi`, where the microphone level is on the Capture page (F4).
+On a Titanium, reboot after step 6: its driver can only be replaced with a power cycle. For later updates, `sudo ./src/xfi_dsp_install.sh reload` does it without a reboot if your PC sleeps in S3 (`deep` in `/sys/power/mem_sleep`): Sleep/resume power cycles the card. After installing, the effects are in the tray app. They are also in `alsamixer -c XFi`, where the microphone level is on the Capture page (F4).
 
 ## Good to know
 
-- **Check your game's audio setting.** CMSS-3D needs surround from the game, so pick System Default, Surround, Speakers or Auto. In Stereo, Headphones or Mono mode the game sends no surround to work with.
+- **Check your game's audio setting.** Pick System Default, Surround, Speakers or Auto: then the game sends surround and CMSS-3D places it around you. Games that mix their own 3D headphone sound, such as Counter-Strike 2, only send stereo, with 3D audio directions already in it.
 - **Several effects at once can clip,** and so can Bass Boost on music that already has a lot of bass, or CMSS-3D near Surround in `hp` (it gets louder there). Lower the level or the volume.
-- **Music and games in `hp`:** the driver notices what plays. Surround sound goes to CMSS-3D; stereo sound is spread around you, and only there the Stereo Envelopment slider does something.
+- **Music and games in `hp`:** the driver notices what plays. A game's surround goes to CMSS-3D's speakers around you. On stereo (music, stereo-only games) the Stereo Envelopment slider sets how far it is spread around you; on surround the slider does nothing.
 - **What U Hear in voice chat** lets other people hear everything you hear, including their own voices.
 - **What U Hear can clip** when several effects make the sound louder than full scale. In `hp`, turn its level down (Microphone tab). Turn effects off when you play a recording back, or they are applied a second time.
 
+### On the X-Fi Titanium
+
+- **Both modes**, switched from the tray in about 10 seconds without reloading the driver.
+- **Front panel:** the headphone jack works, the front mic works with **Mic jack: Front** (Microphone tab); there **Mic Boost** sets its level, as the card has no analog boost for it.
+- **Sleep and wake** work. **Updating the driver needs a power cycle**: the Titanium only resets without power, so a plain reload leaves it silent. Reboot, or use `sudo ./src/xfi_dsp_install.sh reload` (a short S3 sleep: press a key once the screen is dark, or it wakes by itself after about 15 seconds; it refuses on PCs without S3).
+
 ### Known problems
 
-One open bug:
+Open bugs:
 
-- **Sometimes there is no sound although the DSP runs.** It is rare, and happens after the DSP was started again. Start the mode again from the tray, or restart the PC.
+- **Sometimes there is no sound although the DSP runs.** It is rare, and happens after the DSP was restarted many times. Power off and start the PC again.
+- **Possible freeze when trying it (step 5) with the distro's X-Fi driver running** (XtremeGamer behind an ASM1083 PCIe-to-PCI bridge, [issue #4](https://github.com/Goophammer/xfi-dsp-linux/issues/4)); not reproduced on our boards yet. If it happens to you, install (step 6) and reboot instead: our driver then loads at boot.
 
 ### EAX
 
 In `hp` and `ent51` the card runs its own EAX reverb on **everything the PC plays** and on your voice in Mic Monitor; in `hp` also, if you want, in your recordings and calls. You choose one of 34 rooms and presets, or make your own room with 14 sliders and save it under a name. With 5.1 speakers the reverb plays on the rear speakers too. The reverb is the card's, not a game's: a game that drives EAX itself (DirectSound3D or OpenAL) still can't reach it, because Linux has no driver for that. For old DirectSound3D games, [DSOAL](https://github.com/kcat/dsoal) with OpenAL Soft recreates EAX in software, also under Wine and Proton, and OpenAL Soft itself does it for OpenAL games.
-
 
 ### Voice effects
 
 In `hp`, the card runs Creative's own DSP effects on the microphone. They are in Creative's driver file, and most of them are also in Creative's Audio Creation mode on Windows. Open the Voice tab of the tray app and pick an effect.
 
 - **One effect at a time.** It is applied to your microphone, and to Mic Monitor if that is on.
-- **Save your own presets** with the Save button, and delete them again.
-- **After a start the effect is Off,** so nobody hears a surprise voice in a call. Your sliders are kept.
-- **EAX rooms work on the effect voice too.**
+- **Save your own presets**
+- **After a restart the effect is Off**
+- **EAX rooms work on the effect voice too**
 
 ## How it works
 
@@ -145,10 +161,13 @@ If you have an X-Fi, especially a different model, please open an issue saying w
 
 - your card model and `lspci -nnv -d 1102:` output
 - your distro and kernel version (`uname -r`)
-- whether the card is in a native PCI slot or a PCIe-to-PCI adapter
-- the mode you tried
-- what worked and what didn't: sound, effects, microphone, What U Hear, sleep and resume
-- `sudo dmesg | grep -iE "ctxfi|windows mode|windows path|xfi"`
+- native PCI slot or PCIe-to-PCI adapter
+- the mode you used (`hp` or `ent51`)
+- what worked and what didn't: sound, effects, microphone, What U Hear, the tray app, sleep and resume
+- `cat /sys/kernel/xfi_dsp/winmode*`
+- `sudo journalctl -k -b | grep -i ctxfi`
+
+Especially welcome: an X-Fi Titanium Fatal1ty Professional (revision 04, accepted but untested), other Titanium boards with the install's "try the DSP mode anyway" option, other 20K1 cards (XtremeMusic, Platinum, Fatal1ty, Elite Pro), and installs with Secure Boot on.
 
 ## Legal
 

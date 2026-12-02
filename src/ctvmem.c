@@ -145,6 +145,21 @@ ct_vm_map(struct ct_vm *vm, struct snd_pcm_substream *substream, int size)
 	return block;
 }
 
+/* map n DMA pages (one per device page) into a fresh device block - for buffers that are not a PCM's
+ * (20K2 Windows-mode test, ct_wm20k2.c, 2026-11-27); unmap with vm->unmap */
+struct ct_vm_block *ct_vm_map_dma(struct ct_vm *vm, const dma_addr_t *pages, unsigned int n, struct ct_atc *atc)
+{
+	struct ct_vm_block *block = get_vm_block(vm, n << CT_PAGE_SHIFT, atc);
+	unsigned long *ptp;
+
+	if (!block)
+		return NULL;
+	ptp = (unsigned long *)vm->ptp[0].area;
+	for (unsigned int i = 0; i < n; i++)
+		ptp[(block->addr >> CT_PAGE_SHIFT) + i] = pages[i];
+	return block;
+}
+
 /*
  * Point PTEs [start, start + pages) at the scratch page, so device accesses
  * to unmapped addresses land in a page we own instead of physical address 0

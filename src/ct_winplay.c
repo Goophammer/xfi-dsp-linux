@@ -168,6 +168,7 @@ static enum hrtimer_restart winplay_tick(struct hrtimer *t)
 	u32 n, i, g = 65536, *src = NULL;
 	int c;
 	bool multi = false;
+	struct ct_chlevel_run lv = { .flat = true };	/* per-channel levels (ct_chlevel.c) */
 
 	spin_lock_irqsave(&p->lock, flags);
 	if (!p->running || !p->ss) {
@@ -216,6 +217,7 @@ static enum hrtimer_restart winplay_tick(struct hrtimer *t)
 	p->c_last = c;
 	src = (u32 *)rt->dma_area;
 	g = ct_winmode_has_master() ? 65536 : winplay_gain_q16[min(READ_ONCE(p->vol), (unsigned int)WINPLAY_VOL_MAX)];
+	ct_chlevel_begin(&p->atc->chlevel, &lv, p->ch, n);
 advance:
 	for (i = 0; i < n; i++) {
 		if (p->loop) {
@@ -224,6 +226,7 @@ advance:
 
 			for (u32 k = 0; k < p->ch; k++)
 				d[k] = g == 65536 ? f[k] : (u32)(s32)(((s64)(s32)f[k] * g) >> 16);
+			ct_chlevel_frame(&lv, d);	/* before the LFE fold: the LFE level counts there too */
 			if (p->route) {
 				for (u32 k = 2; k < p->ch && !multi; k++)
 					multi = (u32)((s32)f[k] ^ ((s32)f[k] >> 31)) > WINPLAY_MULTI_MIN;
@@ -511,5 +514,6 @@ int ct_winplay_create(struct ct_atc *atc)
 	err = snd_ctl_add(atc->card, snd_ctl_new1(&winplay_vol_ctl, p));
 	if (err)
 		dev_warn(atc->card->dev, "X-Fi Windows path: volume control not created (%d)\n", err);
+	ct_chlevel_create(atc, &atc->chlevel);		/* 'DSP Channel ...' levels (a failure only loses them) */
 	return 0;
 }

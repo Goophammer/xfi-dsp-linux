@@ -1,9 +1,10 @@
 # xfi-dsp.service - start the X-Fi DSP after boot, with a crash guard (see /usr/local/sbin/xfi-dsp-autostart).
 # Installed by src/xfi_dsp_install.sh; disable with: sudo systemctl disable xfi-dsp.service
-# Type=simple: runs in the background, so the boot does not wait for the ~12 s DSP load.
+# Type=simple: runs in the background, so the boot does not wait for the ~8-12 s DSP load. After alsa-state: the X-Fi Titanium's
+# normal mixer restore must land before its load (xfi-dsp-autostart).
 [Unit]
 Description=Creative X-Fi DSP (Windows mode) autostart
-After=systemd-udev-settle.service sound.target
+After=systemd-udev-settle.service sound.target alsa-state.service
 Wants=sound.target
 
 [Service]

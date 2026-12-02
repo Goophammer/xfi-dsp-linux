@@ -1,5 +1,5 @@
 #!/bin/bash
-# xfi-dsp-autostart - start the X-Fi DSP ("Windows mode") at boot, with a crash guard. Run by xfi-dsp.service as
+# xfi-dsp-autostart - start the X-Fi DSP ("Windows mode") at boot, with a crash guard - XtremeGamer (20K1) or Titanium (20K2). Run by xfi-dsp.service as
 # root (installed to /usr/local/sbin by xfi_dsp_install.sh).
 #
 # Guard: a marker file is written (and synced to disk) before the start and removed once Windows mode reports
@@ -20,8 +20,47 @@ pw_rescan() {
 	fi
 }
 
-for _ in $(seq 60); do [ -w "$W" ] && break; sleep 0.5; done
-[ -w "$W" ] || { log "$W not there - our snd-ctxfi is not loaded (distro driver, or no X-Fi 20K1)"; exit 0; }
+W2=/sys/kernel/xfi_dsp/winmode20k2	# the X-Fi Titanium (20K2)
+for _ in $(seq 60); do [ -w "$W" ] || [ -w "$W2" ] && break; sleep 0.5; done
+
+# ---- X-Fi Titanium (2026-11-29): the mode saved in /etc/xfi-dsp-mode, loaded IN the driver; same crash guard ----------
+if [ -w "$W2" ] && [ ! -w "$W" ]; then
+	[ -e /etc/xfi-dsp-noautostart ] && { log "autostart disabled (/etc/xfi-dsp-noautostart) - the Titanium plays as a plain sound card"; exit 0; }
+	if [ -e "$MARK" ]; then
+		log "the previous DSP start did not finish (freeze or reset during loading) - NOT starting it this boot."
+		log "retry: sudo rm $MARK, then reboot; details: journalctl -b -1 -k | grep -i x-fi"
+		exit 0
+	fi
+	case "$(cat "$W2")" in *"not qualified"*|*"not available"*) log "Titanium: $(cat "$W2") - it plays as a plain sound card"; exit 0 ;; esac
+	case "$(cat "$W2")" in done:*"stream on"*) log "already running: $(cat "$W2")"; exit 0 ;; esac
+	M=$(cat /etc/xfi-dsp-mode 2>/dev/null); case "$M" in hp|ent51) ;; *) M=hp ;; esac
+	[ -f "/lib/firmware/ctxfi/xfi20k2-dsp-$M.bin" ] || { log "no /lib/firmware/ctxfi/xfi20k2-dsp-$M.bin - install again"; exit 1; }
+	# alsactl restores the normal driver's settings when the card appears; that must land BEFORE the load stops the driver's
+	# own writes (2026-11-28: the ADC stayed on line-in)
+	udevadm settle -t 10 2>/dev/null; sleep 1
+	# the guard must be on disk before the load, or it guards nothing (Codex final 2026-11-30: a failed write went on)
+	{ mkdir -p "$(dirname "$MARK")" && date > "$MARK" && sync; } ||
+		{ log "could not write the crash guard $MARK (disk full?) - not starting the DSP this boot"; exit 1; }
+	# stopped (reboot/shutdown) while the load still runs in the kernel: the guard stays - its end is unknown
+	trap 'case "$(cat "$W2" 2>/dev/null)" in "[running]"*) log "stopped while the DSP load still runs - the crash guard stays";;
+	      *) rm -f "$MARK"; sync; log "stopped during the DSP start (normal reboot or shutdown) - it will start again next boot";; esac; exit 0' TERM INT
+	echo "mode $M" > "$W2" || { rm -f "$MARK"; log "could not start: $(cat "$W2")"; exit 1; }	# one command: mode + load
+	for _ in $(seq 240); do sleep 0.5; s=$(cat "$W2"); case "$s" in "[running]"*) ;; *) break ;; esac; done
+	case "$s" in "[running]"*)
+		log "the DSP load has not finished after 120 s - the crash guard stays (the next boot skips the autostart)"; exit 1 ;;
+	esac
+	rm -f "$MARK"; sync
+	case "$s" in
+	done:*"stream on"*"(mode $M)") log "DSP running ($M)" ;;
+	*) log "DSP start FAILED: $s"; exit 1 ;;
+	esac
+	# the effects as they were: alsa-state stored every control at shutdown, but at card-add the DSP's did not exist yet
+	alsactl restore XFi 2>/dev/null && log "effect settings restored" || log "no saved effect settings (first boot?)"
+	pw_rescan
+	exit 0
+fi
+
+[ -w "$W" ] || { log "no X-Fi DSP interface - our snd-ctxfi is not loaded (distro driver, or no X-Fi)"; exit 0; }
 # not starting the DSP: the card came up muted for it (SB073x), "normal" unmutes now instead of after a minute
 [ -e /etc/xfi-dsp-noautostart ] && { log "autostart disabled (/etc/xfi-dsp-noautostart)"; echo normal > "$W"; exit 0; }
 if [ -e "$MARK" ]; then
@@ -32,9 +71,12 @@ if [ -e "$MARK" ]; then
 fi
 case "$(cat "$W")" in running*|loading*) log "already $(cat "$W")"; exit 0 ;; esac
 
-mkdir -p "$(dirname "$MARK")" && date > "$MARK" && sync
-# systemd stops us on a normal reboot or shutdown; a freeze or power loss can't, so only those leave the marker
-trap 'rm -f "$MARK"; sync; log "stopped during the DSP start (normal reboot or shutdown) - it will start again next boot"; exit 0' TERM INT
+{ mkdir -p "$(dirname "$MARK")" && date > "$MARK" && sync; } ||
+	{ log "could not write the crash guard $MARK (disk full?) - not starting the DSP this boot"; echo normal > "$W"; exit 1; }
+# systemd stops us on a normal reboot or shutdown; a freeze or power loss can't, so only those leave the marker - unless the
+# start is still loading when we are stopped: its end is unknown, the guard stays (Codex final 2026-11-30)
+trap 'case "$(cat "$W" 2>/dev/null)" in loading*) log "stopped while the DSP still loads - the crash guard stays";;
+      *) rm -f "$MARK"; sync; log "stopped during the DSP start (normal reboot or shutdown) - it will start again next boot";; esac; exit 0' TERM INT
 echo start > "$W" || { rm -f "$MARK"; log "could not start: $(cat "$W")"; exit 1; }
 for _ in $(seq 240); do
 	s=$(cat "$W")
@@ -44,4 +86,8 @@ for _ in $(seq 240); do
 	esac
 	sleep 0.5
 done
-rm -f "$MARK"; log "DSP did not come up within 120 s (state: $(cat "$W"))"; exit 1
+case "$(cat "$W")" in
+loading*) log "DSP did not come up within 120 s, still loading - the crash guard stays (the next boot skips the autostart)" ;;
+*) rm -f "$MARK"; sync; log "DSP did not come up within 120 s (state: $(cat "$W"))" ;;
+esac
+exit 1

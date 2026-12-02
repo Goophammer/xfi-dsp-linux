@@ -10,6 +10,9 @@ set -u
 # the X-Fi 20K1 (PCI 1102:0005) - found by ID, so this works on any machine; PCI=... overrides
 PCI=${PCI:-$(lspci -Dn -d 1102:0005 2>/dev/null | awk '{print $1; exit}')}
 [ -n "$PCI" ] || { echo "no Creative X-Fi 20K1 (PCI 1102:0005) found"; exit 1; }
+# an X-Fi Titanium (20K2) in the same PC shares the module: reloading it would unload the Titanium's driver too, and a
+# Titanium needs a power cycle for that (2026-11-29) - reboot instead
+lspci -Dn -d 1102:000b 2>/dev/null | grep -q . && { echo "an X-Fi Titanium is in this PC too: no driver reload here - reboot instead"; exit 1; }
 D=/sys/bus/pci/devices/$PCI
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KO=${KO:-$SELF_DIR/snd-ctxfi.ko}
@@ -53,6 +56,88 @@ free_snd() {
 	try_rmmod
 }
 
+# card_ok: is D the X-Fi 20K1 (1102:0005)? PCI=... may name any device: a stale address would get the reset or the PCI
+# removal (Codex recheck C2E9E1D8) - checked for every path before anything stops. Prints why not and returns 1.
+card_ok() {
+	[ "$(cat "$D/vendor" 2>/dev/null)" = 0x1102 ] && [ "$(cat "$D/device" 2>/dev/null)" = 0x0005 ] ||
+		{ echo "$PCI is not an X-Fi 20K1 (1102:0005)"; return 1; }
+}
+
+# bus_reset_check: prints why the X-Fi's bus can't be reset and returns 1, or prints nothing and returns 0 (needs D, OLD_METHOD)
+bus_reset_check() {
+	local bus n
+	bus=$(dirname "$(readlink -f "$D")")
+	case "$(cat "$bus/class" 2>/dev/null)" in
+	0x060400|0x060401) ;;		# PCI bridge, normal or subtractive decode
+	*) echo "the X-Fi is not behind a PCI bridge"; return 1 ;;
+	esac
+	# PCI functions only: a PCIe port's service devices (e.g. 0000:03:00.0:pcie010) are children of the bridge too
+	n=$(ls -d "$bus"/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7] 2>/dev/null | wc -l)
+	[ "$n" = 1 ] || { echo "other devices share the X-Fi's bus"; return 1; }
+	[[ " $OLD_METHOD " = *" bus "* ]] || { echo "the kernel offers no bus reset here (methods: $OLD_METHOD)"; return 1; }
+}
+
+# choose_reset: which reset method the card gets, decided BEFORE anything stops (needs D, OLD_METHOD). Sets WANT (bus, pm, or
+# empty = the kernel's own order, as the plain PM reset always did) and NOTE (why not the bus reset, shown at the reset), or
+# prints why no reset is possible and returns 1.
+choose_reset() {
+	local why
+	WANT=
+	NOTE=
+	[ "${FULL:-0}" != 1 ] && [ "${RESET:-}" = bus ] || return 0
+	if why=$(bus_reset_check); then
+		WANT=bus
+		return 0
+	fi
+	[[ " $OLD_METHOD " = *" pm "* ]] || { echo "no bus reset ($why) and no power-management reset (methods: $OLD_METHOD)"; return 1; }
+	WANT=pm
+	NOTE="no bus reset: $why - using the power-management reset instead"
+}
+# set_method M: the kernel's only reset method is M, read back
+set_method() { { echo "$1" > "$D/reset_method"; } 2>/dev/null && [ "$(cat "$D/reset_method" 2>/dev/null)" = "$1" ]; }
+# restore_method: the kernel's original order back (only if select_reset changed it)
+restore_method() { [ -z "${WANT:-}" ] || { echo "$OLD_METHOD" > "$D/reset_method"; } 2>/dev/null || true; }
+# select_reset: makes WANT the only method the kernel uses and checks that it took (Codex recheck C2E9E1D8: the PM fallback
+# was announced but the kernel's order decided). A bus reset that can't be selected falls back to a selected PM reset when the
+# kernel offers one. Prints why and returns 1 if nothing eligible could be selected; the original order is back then.
+select_reset() {
+	[ -n "$WANT" ] || return 0
+	set_method "$WANT" && return 0
+	if [ "$WANT" = bus ] && [[ " $OLD_METHOD " = *" pm "* ]] && set_method pm; then
+		WANT=pm
+		NOTE="selecting the bus reset failed - using the power-management reset instead"
+		return 0
+	fi
+	restore_method
+	echo "selecting the $WANT reset failed (methods: $OLD_METHOD)"
+	return 1
+}
+# do_reset: the reset itself, the driver unloaded. Returns 1 if it failed (the original method order is back then): the
+# caller loads NO driver - the DSP on a card that didn't reset is what this script exists to avoid (Codex recheck
+# C2E9E1D8: a failed reset went on to the module load, and the caller started the DSP).
+do_reset() {
+	[ -z "$NOTE" ] || echo "  $NOTE"
+	echo "== PCI reset (method: $(cut -d' ' -f1 "$D/reset_method")) =="
+	echo "  power_state before: $(cat "$D/power_state" 2>/dev/null)"
+	if ! echo 1 > "$D/reset"; then
+		echo "  reset FAILED"
+		restore_method
+		return 1
+	fi
+	echo "  reset OK"
+	[ -z "$WANT" ] || { restore_method; echo "  reset method back to: $(cat "$D/reset_method")"; }
+}
+
+# (2026-12-01, second check + Codex recheck C2E9E1D8) Every refusal comes before the running driver is unloaded: the checks
+# used to run after it, so a refusal left the card without any driver until a reboot.
+card_ok || { echo "  refusing - nothing was stopped"; exit 1; }
+OLD_METHOD=$(cat "$D/reset_method" 2>/dev/null)
+if ! choose_reset || ! select_reset; then
+	echo "  refusing - nothing was stopped, the driver in use keeps running. Install and reboot instead (INSTALL.md)."
+	exit 1
+fi
+trap restore_method EXIT	# whatever ends the script from here, the kernel's reset order is back
+
 echo "== freeing the card and unloading the driver =="
 free_snd
 sleep 0.3
@@ -65,26 +150,29 @@ fi
 
 if [ "${FULL:-0}" = 1 ]; then
 	echo "== FULL: PCI remove + rescan (re-enumerate) =="
-	echo 1 > "$D/remove"; sleep 1; echo 1 > /sys/bus/pci/rescan; sleep 1
+	if ! echo 1 > "$D/remove"; then
+		user_audio start
+		echo "removing the card from the PCI bus failed: no driver was loaded, the DSP was not started - reboot to get the sound back" >&2
+		exit 1
+	fi
+	sleep 1; echo 1 > /sys/bus/pci/rescan; sleep 1
+	[ -d "$D" ] && card_ok >/dev/null ||
+		{ user_audio start; echo "the X-Fi did not come back after the PCI rescan - reboot to get the sound back" >&2; exit 1; }
 	# the rescan auto-probes snd_ctxfi AND the desktop pipewire pounces on the new card; free it again before we
 	# can bind our build.
 	free_snd
 else
 	# RESET=bus: the PCI bus the card sits on is reset (RST#), as a restart of the PC does - the PM reset leaves some of the card's state
 	# (2026-11-22: stuck playback survived every reload, not a warm restart). Only if the X-Fi is alone on its bus.
-	OLD_METHOD=$(cat "$D/reset_method")
-	if [ "${RESET:-}" = bus ]; then
-		BUS=$(dirname "$(readlink -f "$D")")
-		[ "$(cat "$D/vendor")" = 0x1102 ] && [ "$(cat "$D/device")" = 0x0005 ] || { echo "  $PCI is not the X-Fi - refusing"; user_audio start; exit 1; }
-		[ "$(cat "$BUS/class" 2>/dev/null)" = 0x060400 ] || { echo "  the X-Fi is not behind a PCI bridge - refusing the bus reset"; user_audio start; exit 1; }
-		[ "$(ls -d "$BUS"/0000:* 2>/dev/null | wc -l)" = 1 ] || { echo "  other devices share the X-Fi's bus - refusing the bus reset"; user_audio start; exit 1; }
-		[[ " $OLD_METHOD " = *" bus "* ]] || { echo "  the kernel offers no bus reset here (methods: $OLD_METHOD)"; user_audio start; exit 1; }
-		echo bus > "$D/reset_method" || { echo "  setting the bus reset failed"; user_audio start; exit 1; }
+	# (2026-12-01) Where the bus reset can't be done, the PM reset is used instead: the old checks exited here, AFTER the
+	# distro driver had been unloaded, so xfi_test.sh failed and the card had no driver until a reboot (2nd PC, GitHub issue
+	# #4 repro: its board's ASM1083 says 'subtractive decode', class 0x060401, which the check didn't take as a bridge).
+	# (the method was chosen and selected before the unload: choose_reset, select_reset)
+	if ! do_reset; then
+		user_audio start
+		echo "the card could not be reset: no driver was loaded, the DSP was not started - reboot to get the sound back" >&2
+		exit 1
 	fi
-	echo "== PCI power-management reset (method: $(cat "$D/reset_method")) =="
-	echo "  power_state before: $(cat "$D/power_state" 2>/dev/null)"
-	echo 1 > "$D/reset" && echo "  reset OK" || echo "  reset FAILED"
-	[ "${RESET:-}" = bus ] && { echo "$OLD_METHOD" > "$D/reset_method"; echo "  reset method back to: $(cat "$D/reset_method")"; }
 	sleep 0.5
 	echo "  power_state after:  $(cat "$D/power_state" 2>/dev/null)"
 fi

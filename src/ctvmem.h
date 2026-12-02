@@ -55,6 +55,8 @@ struct ct_vm {
 	dma_addr_t (*get_ptp_phys)(struct ct_vm *vm, int index);
 };
 
+struct ct_atc;
+struct ct_vm_block *ct_vm_map_dma(struct ct_vm *vm, const dma_addr_t *pages, unsigned int n, struct ct_atc *atc);
 int ct_vm_create(struct ct_vm **rvm, struct pci_dev *pci);
 void ct_vm_destroy(struct ct_vm *vm);
 

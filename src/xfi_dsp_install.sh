@@ -8,8 +8,7 @@
 #                                  in the background after boot, with a crash guard - if a start never finished (freeze),
 #                                  the next boot skips it (see the script; disable: sudo touch /etc/xfi-dsp-noautostart)
 #   - tray app                  -> /usr/local/bin/xfi-tray, started at login (~/.config/autostart/xfi-tray.desktop): the DSP's
-#                                  controls, and your settings restored after every boot; its Stereo Envelopment (ent51) =
-#                                  /usr/local/bin/xfi-upmix + /usr/local/share/xfi-dsp/xfi_upmix{,51}.conf
+#                                  controls, and your settings restored after every boot
 #   - PipeWire output           -> card profile "X-Fi DSP" (ALSA device 6 through the DSP; the taskbar
 #                                  volume moves the DSP's master volume after the effects, as in Windows):
 #                                  ~/.local/share/xfi-dsp/xfi-dsp.conf (ACP profile set: X-Fi DSP + Analog Stereo)
@@ -34,10 +33,17 @@
 #   'ent' (2/2.1 stereo speakers) is gone since 2026-11-26: hp's CMSS-3D for: Speakers is its spread; XFI_MODE=ent installs hp.
 #   Every mode that can be built is installed too: the tray app's menu switches between them (/usr/local/sbin/
 #   xfi-dsp-mode via pkexec; /etc/polkit-1/rules.d/49-xfi-dsp.rules allows that for you without a password).
+#   Other Titanium boards (SB0880 subsystem 0041/0042, or 0043 not revision 03/04): the driver keeps their DSP mode off. The
+#   install asks whether to try it anyway (XFI_ANY_BOARD=1 / =0 answers without asking): the driver then still needs the
+#   tested board's RAM straps (/etc/modprobe.d/xfi-dsp-anyboard.conf, w2_force_board=1). Untested, at your own risk.
 #   To try something without installing: ./src/xfi_test.sh
 #   Secure Boot (untested): the module is signed (DKMS does it, or src/xfi_secureboot.sh) and the key queued for
 #   enrollment; confirm it in the blue MOK Manager screen at the next boot. See src/xfi_secureboot.sh.
-#   sudo ./src/xfi_dsp_install.sh uninstall
+#   sudo ./src/xfi_dsp_install.sh uninstall       EVERYTHING of ours (XtremeGamer + Titanium setups, trays, PipeWire parts); reboot after
+#   sudo ./src/xfi_dsp_install.sh purge           the same + the tray's settings
+#   sudo ./src/xfi_dsp_install.sh reload          the installed driver started again without a reboot (after an install).
+#                                                 Titanium: an S3 sleep (power-cycles the card); wake it with a key once
+#                                                 the screen is dark, or it wakes by itself after ~15 s
 #   ./src/xfi_dsp_install.sh pipewire           only the PipeWire part (no root; Windows mode still by hand)
 #   ./src/xfi_dsp_install.sh pipewire-off       remove only the PipeWire part
 set -eu
@@ -64,10 +70,11 @@ FW=/lib/firmware/ctxfi/xfi20k1-dsp.bin
 CONF=/etc/modprobe.d/xfi-dsp.conf		# old autostart (winmode_autostart=1, before 2026-11-01) - removed
 SVC=/etc/systemd/system/xfi-dsp.service
 DEPMODC=/etc/depmod.d/xfi-dsp.conf
-DKMS_VER=2026.11.26.2
+ANYBOARD=/etc/modprobe.d/xfi-dsp-anyboard.conf	# w2_force_board=1: the DSP mode tried on an unqualified SB0880 (asked at install)
+DKMS_VER=2026.12.01.3	# + the X-Fi Titanium (20K2), hp surround detection on the Titanium; 11.30: per-channel levels, .2: 4 GB VMEM fix + board gate (0043 rev 03/04), .3: Titanium Bass Boost Cutoff + EAX switches, .4: EAX voice feed only while recording, .5: Codex final review fixes, .6: Titanium reg_access for the SVM block (measurement), .7: SVM Strength (both cards), .8: Crystalizer Level 0-150 % (hp firmware), .9: SVM Scout Mode (both cards) + reload sets PipeWire up for its mode, .10: Mic Monitor level (both cards), .11: Scout release as fast as the attack, .12: stock controls greyed on the Titanium, EAX Mod + Voice controls hidden, .13: Codex recheck CA749EBF fixes (reg_access lock + lifetime, profile check), .14: opt-in DSP mode on other SB0880 boards (w2_force_board), .15: Codex recheck 0C0C71FE fixes, .16: a refused load keeps the running mode's status; 12.01: Codex recheck 01ED0EB1 fixes, .2: its follow-up (control writes checked, DSP Master required, safe-unload marker), .3: SVM Strength slider 0-100 (150 only via Scout)
 AUTO=/usr/local/sbin/xfi-dsp-autostart
 TRAY=/usr/local/bin/xfi-tray
-UPMIX=/usr/local/bin/xfi-upmix		# tray's "Stereo Envelopment" (ent51 5.1), filters in /usr/local/share/xfi-dsp
+UPMIX=/usr/local/bin/xfi-upmix		# the old PipeWire Stereo Upmix (gone 2026-11-27): removed from older installs
 PWC=$UHOME/.config/pipewire/pipewire.conf.d/xfi-dsp.conf	# old: a separate sink node (before 2026-10-30)
 PSET=$UHOME/.local/share/xfi-dsp/xfi-dsp.conf
 WPC=$UHOME/.config/wireplumber/wireplumber.conf.d/xfi-dsp.conf
@@ -172,6 +179,209 @@ pw_remove() {
 	pw_restart "$units"
 }
 
+# reload (2026-11-30): the INSTALLED driver started again without a reboot, e.g. after installing a new build.
+# XtremeGamer: the mode helper reloads it. Titanium: its core only resets without power, and S3 ('deep') sleep cuts the
+# slot's power - so the audio users stop, the driver unloads, the PC sleeps and wakes (a key once it is asleep - user
+# 2026-11-30: works every time - or by itself after ~15 s, RTC alarm; the
+# screen goes dark), then driver and DSP start again (the dev setup's xfi-ti-daily.sh reload, card-tested 2026-11-29).
+# Refuses before touching anything without deep S3 / rtcwake, or with a running driver that isn't ours with the safe unload.
+# an SB0880 Titanium the driver does not qualify by its IDs (subsystem 1102:0041/0042, or 0043 not revision 03/04): its
+# "<subsystem> rev <rev> (<pci address>)" per card. Its RAM straps can only be read by the driver (it checks them itself).
+sb0880_unqualified() {
+	local d sd rev
+	for d in /sys/bus/pci/devices/*; do
+		[ "$(cat "$d/vendor" 2>/dev/null)" = 0x1102 ] && [ "$(cat "$d/device" 2>/dev/null)" = 0x000b ] || continue
+		[ "$(cat "$d/subsystem_vendor" 2>/dev/null)" = 0x1102 ] || continue
+		sd=$(cat "$d/subsystem_device" 2>/dev/null); rev=$(cat "$d/revision" 2>/dev/null)
+		case "$sd" in
+		0x0041|0x0042) ;;
+		0x0043) case "$rev" in 0x03|0x04) continue ;; esac ;;
+		*) continue ;;
+		esac
+		echo "1102:${sd#0x} rev ${rev#0x} ($(basename "$d"))"
+	done
+}
+# install: the DSP mode on an unqualified SB0880 anyway? XFI_ANY_BOARD=1/0 answers; otherwise an earlier yes is kept, and on a
+# terminal the question is asked (default no). Only DECIDES (ANYBOARD_SET, ANYBOARD_DESC): anyboard_commit writes or removes
+# $ANYBOARD once the driver is installed (Codex recheck 0C0C71FE #4: a failed install changed the next boot's board policy)
+ANYBOARD_SET=0; ANYBOARD_DESC=
+anyboard_decide() {
+	local b ans force=0
+	b=$(sb0880_unqualified)
+	if [ -n "$b" ]; then
+		case "${XFI_ANY_BOARD:-}" in
+		1) force=1 ;;
+		0) force=0 ;;
+		*)	if [ -e "$ANYBOARD" ]; then
+				force=1; echo "(kept from an earlier install: the DSP mode is tried on this board - XFI_ANY_BOARD=0 turns it off)"
+			elif [ -t 0 ]; then
+				echo
+				echo "This X-Fi Titanium is not a qualified board: $b."
+				echo "The DSP mode was set up and tested on subsystem 1102:0043 revision 03 (revision 04 is accepted with the same"
+				echo "settings, untested); on this board the driver keeps it off and the card plays as a plain sound card. You can"
+				echo "try it anyway:"
+				echo " - the driver still checks the card's RAM settings (straps) at every start and refuses if they differ from"
+				echo "   the tested board's, and it does not touch a RAM controller in a state it doesn't know;"
+				echo " - untested: the DSP may not start or may play nothing; in the worst case the card hangs and the PC with it -"
+				echo "   save your work before the first start; a full power-off (not only a reboot) brings the card back;"
+				echo " - XFI_ANY_BOARD=0 with the next install, or uninstall, turns it off again."
+				read -r -p "Try the DSP mode on this board anyway? [y/N] " ans || ans=	# (end of input = no; set -e)
+				case "$ans" in [yY]|[yY][eE][sS]) force=1 ;; esac
+			else
+				echo "(an unqualified SB0880 Titanium: $b - the DSP mode stays off; sudo env XFI_ANY_BOARD=1 ... install tries it)"
+			fi ;;
+		esac
+	fi
+	ANYBOARD_SET=$force
+	ANYBOARD_DESC=$(echo $b)
+}
+anyboard_commit() {	# after the driver is installed
+	if [ "$ANYBOARD_SET" = 1 ]; then
+		# (modprobe.d: a comment only on its own line - after 'options' it would be passed on as a parameter)
+		printf '%s\n' "# xfi_dsp_install.sh: the DSP mode tried on an unqualified SB0880 ($ANYBOARD_DESC) - untested, own risk" \
+			"options snd_ctxfi w2_force_board=1" > "$ANYBOARD"
+		echo "== the DSP mode will be TRIED on this board (untested, at your own risk): $ANYBOARD"
+	else
+		rm -f "$ANYBOARD"
+	fi
+}
+
+have_xfi() {	# have_xfi 0005|000b: such an X-Fi is in this PC (sysfs, no lspci needed)
+	local d
+	for d in /sys/bus/pci/devices/*; do
+		[ "$(cat "$d/vendor" 2>/dev/null)" = 0x1102 ] && [ "$(cat "$d/device" 2>/dev/null)" = "0x$1" ] && return 0
+	done
+	return 1
+}
+reload_ti() {
+	local pci n hold id before after ok M st c marker=/var/lib/xfi-dsp/starting
+	# ---- everything checked BEFORE the audio stops (Codex final B6): a refusal leaves the sound as it was ----
+	M=$(cat /etc/xfi-dsp-mode 2>/dev/null || true); case "$M" in hp|ent51) ;; *) M=hp ;; esac
+	modinfo -F parm snd_ctxfi 2>/dev/null | grep -q '^w2_mode:' || { echo "the installed snd_ctxfi is not ours - install first"; exit 1; }
+	[ -f "/lib/firmware/ctxfi/xfi20k2-dsp-$M.bin" ] || { echo "the $M firmware is not installed - install again"; exit 1; }
+	[ -x "$AUTO" ] || { echo "$AUTO is missing - install again"; exit 1; }
+	[ -e /etc/xfi-dsp-noautostart ] &&
+		{ echo "the DSP autostart is off (/etc/xfi-dsp-noautostart): a reload would start nothing - nothing done"; exit 1; }
+	[ -e "$marker" ] && { echo "the last DSP start never finished ($marker): see journalctl -b -1 -k | grep -i x-fi,"
+			      echo "then sudo rm $marker and try again - nothing done"; exit 1; }
+	for c in setpci fuser rmmod modprobe alsactl rtcwake; do
+		command -v "$c" >/dev/null || { echo "$c is missing - reboot instead (nothing done)"; exit 1; }
+	done
+	grep -q '\[deep\]' /sys/power/mem_sleep 2>/dev/null ||
+		{ echo "this PC's sleep is not S3 ('deep' in /sys/power/mem_sleep): it would not reset the card - reboot instead"; exit 1; }
+	grep -qx '[0-9][0-9]*' /sys/power/suspend_stats/success 2>/dev/null ||
+		{ echo "/sys/power/suspend_stats/success unreadable - reboot instead"; exit 1; }
+	rtcwake -m show >/dev/null 2>&1 || { echo "the RTC wake alarm can't be used (rtcwake -m show) - reboot instead"; exit 1; }
+	exec 9>/run/xfi-dsp-mode.lock			# the mode helper's lock: no mode switch during the reload
+	flock -n 9 || { echo "a mode switch or another reload is running - try again"; exit 1; }
+	if lsmod | grep -q '^snd_ctxfi '; then
+		# the running driver must SAY it unloads safely (Codex recheck 01ED0EB1: w2_mode + winmode20k2 exist on older dev
+		# builds whose unload was not safe): its read-only marker, else a reboot - decided before anything stops
+		[ "$(cat /sys/module/snd_ctxfi/parameters/w2_safe_unload 2>/dev/null)" = Y ] && [ -e /sys/kernel/xfi_dsp/winmode20k2 ] ||
+			{ echo "the running snd_ctxfi is not a driver build with the safe-unload marker (an older or the distro's one):"
+			  echo "  reboot instead - nothing was stopped (after that reboot, reload works for later updates)"; exit 1; }
+		n=$(sed -n 's/^ *\([0-9]*\) \[XFi *\].*/\1/p' /proc/asound/cards | head -1)
+		[ -n "$n" ] || { echo "no ALSA card 'XFi'"; exit 1; }
+		pci=$(basename "$(readlink -f /sys/class/sound/card"$n"/device)")	# the card our driver runs, not just the first
+		[ "$(cat /sys/bus/pci/devices/"$pci"/device 2>/dev/null)" = 0x000b ] || { echo "ALSA card XFi is not the Titanium"; exit 1; }
+		case "$(cat /sys/kernel/xfi_dsp/winmode20k2 2>/dev/null)" in
+		*"not qualified"*|*"not available"*)
+			# Only an option WAITING to be applied is a reason to reload (Codex recheck 0C0C71FE #2): $ANYBOARD written, the
+			# running module loaded WITHOUT w2_force_board (Y = applied: its refusal - straps or aperture - is final), and THIS
+			# card (the one the driver runs) an unqualified SB0880. Decided here, before anything stops
+			if [ -e "$ANYBOARD" ] && [ "$(cat /sys/module/snd_ctxfi/parameters/w2_force_board 2>/dev/null)" != Y ] &&
+			   sb0880_unqualified | grep -qF "($pci)"; then
+				echo "(the DSP mode is TRIED on this board: the reload loads the driver with $ANYBOARD)"
+			elif [ "$(cat /sys/module/snd_ctxfi/parameters/w2_force_board 2>/dev/null)" = Y ]; then
+				echo "this Titanium board was refused even with w2_force_board=1 (its card RAM settings differ from the tested board's):"
+				echo "  $(cat /sys/kernel/xfi_dsp/winmode20k2 2>/dev/null) - it plays as a plain card; nothing to reload"
+				exit 1
+			else
+				echo "this Titanium board is not qualified for the DSP mode (it plays as a plain card) - nothing to reload"
+				exit 1
+			fi ;;
+		esac
+	else
+		pci=$(for d in /sys/bus/pci/devices/*; do [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1102 ] && [ "$(cat "$d/device" 2>/dev/null)" = 0x000b ] && basename "$d"; done | head -1)
+		[ -n "$pci" ] || { echo "no X-Fi Titanium (1102:000b) in this PC"; exit 1; }
+	fi
+	id=$(setpci -s "$pci" 0.l 2>/dev/null || true)
+	[ "$id" = 000b1102 ] || { echo "the card $pci reads '$id' (not 000b1102) - nothing done; reboot"; exit 1; }
+	# ---- from here the sound stops ----
+	if [ -n "${n:-}" ]; then
+		echo "stopping the audio users (effect settings stored first)"
+		alsactl store XFi 2>/dev/null || true
+		as_user env XDG_RUNTIME_DIR=/run/user/$(id -u "$U") systemctl --user stop wireplumber 2>/dev/null || true
+		systemctl stop alsa-state.service 2>/dev/null || true
+		ok=
+		for _ in 1 2 3 4 5; do		# the tray's amixer polls every 3 s: a moment later it's gone
+			sleep 1
+			hold=$(fuser /dev/snd/controlC"$n" /dev/snd/pcmC"$n"D* /dev/snd/hwC"$n"D* 2>/dev/null | tr -s ' ')
+			[ -z "$hold" ] && sync && timeout 30 rmmod snd_ctxfi 2>/dev/null && { ok=1; break; }
+		done
+		if [ -z "$ok" ]; then
+			if [ -n "$hold" ]; then
+				echo "the card is still in use by:"; ps -o pid=,comm= -p "$(echo $hold | tr ' ' ',')" | sed 's/^/  /'
+				echo "close those and run reload again - the driver was NOT unloaded"
+			else
+				echo "rmmod failed - the driver stays"
+			fi
+			systemctl start alsa-state.service 2>/dev/null || true
+			pw_restart; exit 1
+		fi
+		echo "driver unloaded"
+	fi
+	id=$(setpci -s "$pci" 0.l 2>/dev/null || true)
+	[ "$id" = 000b1102 ] || { echo "the card reads '$id' after the unload - not going on; the card has no driver now: reboot"; exit 1; }
+	before=$(cat /sys/power/suspend_stats/success)
+	echo "sleeping (S3) so the card is power-cycled: the screen goes dark. Once it is dark, press a key to wake the PC"
+	echo "(or wait: it wakes by itself after ~15 s). Not before it is dark: a key during the way down can cancel the sleep"
+	sync
+	# through systemd: a raw 'rtcwake -m mem' fails with the NVIDIA driver (it needs systemd's sleep hooks)
+	rtcwake -m no -s 15 >/dev/null || { echo "could not set the wake alarm - the card has no driver now: reboot"; exit 1; }
+	systemctl suspend -i ||
+		{ echo "systemctl suspend failed - the card has no driver now: reboot"; rtcwake -m disable >/dev/null 2>&1 || true; exit 1; }
+	for _ in $(seq 120); do
+		after=$(cat /sys/power/suspend_stats/success 2>/dev/null || echo 0)
+		[ "$after" -gt "$before" ] && break
+		sleep 1
+	done
+	[ "$after" -gt "$before" ] ||
+		{ echo "no sleep within 2 min (a key too early cancels it; journalctl -b | grep 'PM:') - the card has no driver now: reboot";
+		  rtcwake -m disable >/dev/null 2>&1 || true; exit 1; }
+	rtcwake -m disable >/dev/null 2>&1 || true	# woken by a key: the alarm would otherwise wake a later sleep of the user's
+	sleep 3
+	id=$(setpci -s "$pci" 0.l 2>/dev/null || true)
+	[ "$id" = 000b1102 ] || { echo "after the sleep the card reads '$id' - not loading; reboot"; exit 1; }
+	systemctl start alsa-state.service 2>/dev/null || true
+	echo "card power-cycled - loading the driver and starting the DSP ($M)"
+	modprobe snd_ctxfi || { echo "modprobe snd_ctxfi failed - reboot"; pw_restart; exit 1; }
+	"$AUTO" || true				# its own messages; the status below decides
+	st=$(cat /sys/kernel/xfi_dsp/winmode20k2 2>/dev/null || true)
+	# PipeWire set up for the mode just started, as a mode switch does (2026-11-30: the tray, restarted while ent51 ran,
+	# had set it up for ent51 right after an install; the reload started hp and its X-Fi DSP profile could not open the
+	# 8-channel stream - no sound). pw_install restarts WirePlumber (as pw_restart did here before), pipewire-pulse only if
+	# the ent51 upmix setting changes
+	MODE=$M
+	pw_install >/dev/null
+	case "$st" in
+	done:*"stream on"*"(mode $M)")
+		sleep 2
+		# exit 2 = the DSP runs, but the desktop has no X-Fi output (Codex recheck CA749EBF #2: printed 'running' anyway)
+		if ! pw=$(as_user env XDG_RUNTIME_DIR="/run/user/$(id -u "$U")" ./src/xfi_profile.sh 2>&1); then
+			echo "the DSP runs (driver $(cut -c1-8 /sys/module/snd_ctxfi/srcversion 2>/dev/null), mode $M), but PipeWire's X-Fi DSP"
+			echo "output did not come up: $pw"
+			echo "  try ./src/xfi_profile.sh as your user, or log out and in"
+			exit 2
+		fi
+		echo "running: driver $(cut -c1-8 /sys/module/snd_ctxfi/srcversion 2>/dev/null), mode $M" ;;
+	*)
+		echo "the driver is loaded, but the DSP did not start: ${st:-no status}"
+		echo "  (journalctl -k -b | grep -i x-fi; a reboot starts it fresh)"
+		exit 1 ;;
+	esac
+}
+
 case "${1:-}" in
 install-dkms)
 	command -v dkms >/dev/null || { echo "dkms is not installed - install it first, or use install-nodkms"; exit 1; }
@@ -182,6 +392,7 @@ esac
 case "${1:-}" in
 install)
 	./src/xfi_card_check.sh
+	anyboard_decide
 	if ! use_dkms; then
 		[ -f src/snd-ctxfi.ko ] || { echo "src/snd-ctxfi.ko missing - build it first"; exit 1; }
 		[ "$(modinfo -F vermagic src/snd-ctxfi.ko | cut -d' ' -f1)" = "$(uname -r)" ] ||
@@ -192,9 +403,23 @@ install)
 	for m in $MODES; do				# every mode, for the tray's mode switch
 		[ -f "firmware/xfi20k1-dsp-$m.bin" ] || [ ! -f "$R/$m/mode.json" ] && continue
 		echo "== building the $m DSP firmware from your Creative driver files"
-		sudo -u "$U" python3 src/fw_blob.py $R/$m/winmode_seq.txt $R/$m/mode.json "$DRV" "firmware/xfi20k1-dsp-$m.bin" | head -1
+		out=firmware/xfi20k1-dsp-$m.bin		# temporary file + exit status: see build.sh
+		if ! sudo -u "$U" python3 src/fw_blob.py $R/$m/winmode_seq.txt $R/$m/mode.json "$DRV" "$out.tmp" > "$out.log" 2>&1; then
+			cat "$out.log"; rm -f "$out.tmp" "$out.log"
+			echo "the $m firmware could not be built"; exit 1
+		fi
+		head -1 "$out.log"; rm -f "$out.log"; mv -f "$out.tmp" "$out"
 	done
 	[ -f "$FWSRC" ] || { echo "$FWSRC could not be built"; exit 1; }
+	for m in $MODES; do				# the X-Fi Titanium's (20K2) firmware: converted from the 20K1 one (build.sh does it too)
+		[ -f "firmware/xfi20k2-dsp-$m.bin" ] || [ ! -f "firmware/xfi20k1-dsp-$m.bin" ] && continue
+		out=firmware/xfi20k2-dsp-$m.bin
+		if ! sudo -u "$U" python3 src/fw_20k1_to_20k2.py "firmware/xfi20k1-dsp-$m.bin" "$out.tmp" > "$out.log" 2>&1; then
+			cat "$out.log"; rm -f "$out.tmp" "$out.log"
+			echo "the Titanium $m firmware could not be built"; exit 1
+		fi
+		rm -f "$out.log"; mv -f "$out.tmp" "$out"; echo "== Titanium $m firmware: $out"
+	done
 	if use_dkms; then
 		echo "== driver via DKMS (rebuilt automatically for new kernels)"
 		dkms_install
@@ -210,21 +435,35 @@ install)
 		echo "ERROR: the distro's snd-ctxfi would still be loaded after a reboot ($(modinfo -n snd_ctxfi))."
 		echo "Nothing else was installed. Please report this with: dkms status"; exit 1 ;;
 	esac
+	anyboard_commit				# the driver is in place: now the board decision taken at the start
 	install -D -m 644 "$FWSRC" "$FW"
 	for m in $MODES; do
 		[ -f "firmware/xfi20k1-dsp-$m.bin" ] && install -D -m 644 "firmware/xfi20k1-dsp-$m.bin" "/lib/firmware/ctxfi/xfi20k1-dsp-$m.bin"
 	done
 	for m in $OLD_MODES; do rm -f "/lib/firmware/ctxfi/xfi20k1-dsp-$m.bin"; done
+	for m in $MODES; do				# the Titanium's, for both kinds of card in this PC over time (a card swap)
+		[ -f "firmware/xfi20k2-dsp-$m.bin" ] && install -D -m 644 "firmware/xfi20k2-dsp-$m.bin" "/lib/firmware/ctxfi/xfi20k2-dsp-$m.bin"
+	done
+	rm -f /lib/firmware/ctxfi/xfi20k2-dsp-test.bin	# the dev stage's name for hp
+	# the Titanium dev setup (analysis/ti20k2/daily/xfi-ti-daily.sh) gives way: its blacklist would stop this driver at boot
+	if [ -e /etc/systemd/system/xfi-ti-dev.service ] || [ -e /etc/modprobe.d/xfi-ti-dev.conf ]; then
+		systemctl disable xfi-ti-dev.service 2>/dev/null || true
+		rm -f /etc/systemd/system/xfi-ti-dev.service /etc/modprobe.d/xfi-ti-dev.conf
+		rm -rf /var/lib/xfi-ti "$UHOME/.local/share/xfi-ti"
+		rm -f "$UHOME/.config/wireplumber/wireplumber.conf.d/xfi-ti.conf" "$UHOME"/.config/autostart/xfi-tray.desktop.*
+		pkill -f /var/lib/xfi-ti/xfi-tray.py 2>/dev/null || true
+		echo "== the Titanium dev setup (xfi-ti-daily.sh) was replaced by this install"
+	fi
 	echo "$MODE" > /etc/xfi-dsp-mode
 	echo "$U" > /etc/xfi-dsp-user
 	rm -f "$CONF"
 	install -D -m 755 src/xfi-dsp-autostart.sh "$AUTO"
 	install -D -m 644 src/xfi-dsp.service "$SVC"
 	install -D -m 755 src/xfi_tray.py "$TRAY"
-	install -D -m 755 src/xfi_upmix.sh "$UPMIX"
-	install -D -m 644 src/xfi_upmix.conf /usr/local/share/xfi-dsp/xfi_upmix.conf
 	install -D -m 644 src/xfi_heli.flac /usr/local/share/xfi-dsp/xfi_heli.flac	# the tray's CMSS-3D test
-	install -D -m 644 src/xfi_upmix51.conf /usr/local/share/xfi-dsp/xfi_upmix51.conf
+	# the PipeWire Stereo Upmix (gamehp, the old ent51) is gone since 2026-11-27: an older install's copy and its saved amounts
+	rm -f "$UPMIX" /usr/local/share/xfi-dsp/xfi_upmix.conf /usr/local/share/xfi-dsp/xfi_upmix51.conf
+	rm -f "$UHOME"/.config/xfi-dsp/upmix_mode "$UHOME"/.config/xfi-dsp/upmix_amount* "$UHOME"/.config/xfi-dsp/upmix71 "$UHOME"/.config/xfi-dsp/upmix51_*
 	# the tray's mode switch: the helper, what it runs (driver reload, PipeWire setup), and the polkit rule
 	install -D -m 755 src/xfi-dsp-mode.sh "$SWITCH"
 	for f in rearm.sh unstick.sh xfi_secureboot.sh; do install -D -m 755 "src/$f" "/usr/local/share/xfi-dsp/$f"; done
@@ -254,22 +493,61 @@ install)
 		echo "WARNING: Secure Boot is on but DKMS did not sign the module (DKMS older than 3.0?) - it won't load."
 	fi
 	./src/xfi_secureboot.sh enroll || echo "WARNING: the signing key could not be queued for enrollment - with Secure Boot on the driver won't load"
-	echo "Reboot to start it, or start it now (not while a new Secure Boot key waits for the reboot): sudo /usr/local/sbin/xfi-dsp-mode $MODE"
+	if lspci -Dn -d 1102:000b 2>/dev/null | grep -q .; then
+		# reload replaces only a running driver of ours with the safe-unload marker: after a first install (the distro's driver
+		# runs) only a reboot does it (2026-12-01: this said 'reload' for every install)
+		if [ "$(cat /sys/module/snd_ctxfi/parameters/w2_safe_unload 2>/dev/null)" = Y ]; then
+			echo "X-Fi Titanium: reboot to start it, or without a reboot (PCs with S3 sleep): sudo ./src/xfi_dsp_install.sh reload"
+			echo "  (the PC sleeps - the card's core only resets without power - and wakes by itself after ~15 s, or with a key)"
+		else
+			echo "X-Fi Titanium: reboot to start it (the driver running now can only be replaced with a power cycle; for later"
+			echo "  updates, sudo ./src/xfi_dsp_install.sh reload does it without a reboot on PCs with S3 sleep)"
+		fi
+	else
+		echo "Reboot to start it, or start it now (not while a new Secure Boot key waits for the reboot): sudo /usr/local/sbin/xfi-dsp-mode $MODE"
+	fi
 	echo "Effects: alsamixer -c XFi (DSP Crystalizer, DSP SVM, DSP EQ, ...)"
 	;;
-uninstall)
-	systemctl disable xfi-dsp.service 2>/dev/null || true
+uninstall|purge)
+	# EVERYTHING of ours, from both setups (user 2026-11-29: a leftover autostart copy started an old tray next to the new one):
+	# the XtremeGamer install (this script), the Titanium dev setup (analysis/ti20k2/daily/xfi-ti-daily.sh), every firmware
+	# file incl. old test builds, the trays (running + autostart, backups too), PipeWire/WirePlumber files of both, our flag
+	# files. The running driver stays loaded (a Titanium needs a power cycle for a reload): reboot afterwards. 'purge' also
+	# removes the tray's settings (~/.config/xfi-dsp/). Kept: the alsa-state store and a Secure Boot key enrolled for us.
+	systemctl disable xfi-dsp.service xfi-ti-dev.service 2>/dev/null || true
+	pkill -f '/usr/local/bin/xfi-tray|/var/lib/xfi-ti/xfi-tray.py|xfi_tray.py' 2>/dev/null || true
 	command -v dkms >/dev/null && dkms_remove
-	rm -f "$KDIR/snd-ctxfi.ko" "$FW" "$CONF" "$SVC" "$AUTO" "$DEPMODC" /etc/xfi-dsp-mode /etc/xfi-dsp-user "$TRAY" "$TRAYDT" "$UPMIX" \
+	rm -f "$KDIR/snd-ctxfi.ko" "$FW" "$CONF" "$SVC" "$AUTO" "$DEPMODC" /etc/xfi-dsp-mode /etc/xfi-dsp-user "$TRAY" "$UPMIX" \
 		"$SWITCH" "$POLKIT"
-	for m in $MODES $OLD_MODES; do rm -f "/lib/firmware/ctxfi/xfi20k1-dsp-$m.bin"; done
-	rm -rf /usr/local/share/xfi-dsp
-	rm -rf /var/lib/xfi-dsp
+	rm -f /lib/firmware/ctxfi/xfi20k1-dsp*.bin /lib/firmware/ctxfi/xfi20k2-dsp*.bin
+	rmdir /lib/firmware/ctxfi 2>/dev/null || true
+	rm -rf /usr/local/share/xfi-dsp /var/lib/xfi-dsp
+	# the Titanium dev setup
+	rm -f "$ANYBOARD"
+	rm -f /etc/systemd/system/xfi-ti-dev.service /etc/modprobe.d/xfi-ti-dev.conf /etc/modprobe.d/xfi-vmtest.conf \
+		/etc/xfi-ti-noautostart /etc/xfi-ti-regdump /etc/xfi-ti-anyboard /etc/xfi-dsp-noautostart /run/xfi-ti-daily.lock
+	rm -rf /var/lib/xfi-ti
+	# the user's side: tray autostart (and any backup of it), the Titanium's PipeWire profile + WirePlumber rule
+	rm -f "$TRAYDT" "$UHOME"/.config/autostart/xfi-tray.desktop.* "$UHOME/.config/wireplumber/wireplumber.conf.d/xfi-ti.conf"
+	rm -rf "$UHOME/.local/share/xfi-ti"
+	[ "$1" = purge ] && rm -rf "$UHOME/.config/xfi-dsp" && echo "tray settings removed (~/.config/xfi-dsp)"
 	systemctl daemon-reload
 	depmod -a
-	pw_remove
-	echo "removed. The distro snd-ctxfi is used again after a reboot."
+	pw_remove				# XtremeGamer PipeWire files + the upmix files; restarts what needs it
+	echo "removed - everything of the custom X-Fi driver (XtremeGamer and Titanium). The running driver stays until the reboot;"
+	echo "after it the distro snd-ctxfi is used (both cards play as plain sound cards)."
 	;;
+reload)
+	# the installed driver again without a reboot (see reload_ti)
+	if have_xfi 000b; then
+		reload_ti
+	elif have_xfi 0005; then
+		M=$(cat /etc/xfi-dsp-mode 2>/dev/null || true); case "$M" in hp|ent51) ;; *) M=hp ;; esac	# (|| true: set -e)
+		[ -x "$SWITCH" ] || { echo "not installed ($SWITCH missing)"; exit 1; }
+		"$SWITCH" "$M"
+	else
+		echo "no X-Fi (1102:0005 XtremeGamer or 1102:000b Titanium) in this PC - nothing to reload"; exit 1
+	fi ;;
 pipewire)
 	pw_install ;;
 pipewire-off)

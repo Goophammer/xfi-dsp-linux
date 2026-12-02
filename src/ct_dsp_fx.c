@@ -1,22 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Creative X-Fi 20K1 DSP Effects
- *
- * Loads Crystalizer/CMSS-3D/Reverb microcode into the 20K1 DSP cores.
- * Microcode extracted from CTEXFIFX.sys (Creative Windows driver).
- *
- * DSP memory map (ct20k1reg.h):
- *   DSPMICRO_START = 0x080000 (~200KB microcode region)
- *   DSP0IO_START   = 0x100000 (DSP0 I/O — Crystalizer)
- *   DSP1IO_START   = 0x102000 (DSP1 I/O — CMSS-3D)
- *   DSP2IO_START   = 0x104000 (DSP2 I/O — Reverb)
- *
- * Hardware access: indirect port I/O via io_base
- *   outl(reg,  io_base + 0x0)  <- address
- *   outl(data, io_base + 0x4)  <- data
+ * Creative X-Fi 20K1: the Windows mode's helpers (2026-11-27: the old separate-microcode effects and their routing,
+ * which never worked, are gone).
+ *   - the control setup that creates the Windows mode's effect controls and its playback / capture PCMs
+ *   - the transport buffers and device pages the DSP start uses (ct_winmode.c, ct_winplay.c, ct_winrec.c)
+ *   - /sys/kernel/xfi_dsp: reg_access (register read/write for debugging), regdump, transport_bufs, transport_mem
+ * Register access goes through cthw20k1.c's locked accessors (index/data port pair at io_base+0/+4).
  */
 
-#include <linux/firmware.h>
 #include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include <linux/io.h>
@@ -30,310 +21,14 @@
 #include "ctatc.h"
 #include "cthardware.h"
 #include "cthw20k1.h"
-#include "ctsrc.h"
-#include "ctamixer.h"
-#include "ctmixer.h"
 #include "ct_dsp_fx.h"
 #include "ct_winplay.h"
 #include "ct_winrec.h"
 #include "ct_winmode.h"
-
-/* Firmware filenames — install to /lib/firmware/ */
-#define FW_CRYSTALIZER	"creative/ct20k1_crystalizer.fw"
-#define FW_CMSS3D	"creative/ct20k1_cmss3d.fw"
-#define FW_REVERB	"creative/ct20k1_reverb.fw"
-
-/* DSP load addresses */
-#define DSPMICRO_START	0x080000U
-#define DSPMICRO_DSP1	0x090000U
-#define DSPMICRO_DSP2	0x0A0000U
-
-/* Effect enable/parameter registers (from Windows driver RE) */
-#define CRYST_ENABLE_REG	0x100D00U
-#define CRYST_INTENSITY_REG	0x100D04U
-#define CMSS3D_ENABLE_REG	0x102D00U
-#define CMSS3D_MODE_REG		0x102D04U
-#define REVERB_ENABLE_REG	0x104D00U
-#define REVERB_SIZE_REG		0x104D04U
-
-#define DSP_OUTPUT_RING_BASE	0x100U
-#define DSP_OUTPUT_RING_STRIDE	0x10U
-#define DSP_FX_OUTPUT_CHANNELS	2
-
-/*
- * Ring slots the route's SRCs read (lane 0).  Defaults are DSP output slots 0/1.  Writable at runtime for testing
- * the route with known-good sources, e.g. playback SRC7/SRC6 lane 0 (0x071/0x061) for an audible L/R swap;
- * takes effect when the Crystalizer Switch is next turned on.
- */
-static unsigned int dsp_route_ring[DSP_FX_OUTPUT_CHANNELS] = {
-	DSP_OUTPUT_RING_BASE,
-	DSP_OUTPUT_RING_BASE + DSP_OUTPUT_RING_STRIDE,
-};
-module_param_named(dsp_route_ring0, dsp_route_ring[0], uint, 0644);
-MODULE_PARM_DESC(dsp_route_ring0, "Ring slot read by the DSP route's left SRC (default 0x100)");
-module_param_named(dsp_route_ring1, dsp_route_ring[1], uint, 0644);
-MODULE_PARM_DESC(dsp_route_ring1, "Ring slot read by the DSP route's right SRC (default 0x110)");
-
-/* Distance between a source's conjugate lanes on the ring; 0 = 0x1000 / msr (lane 1 of 0x071 is 0x871 at msr 2). */
-static unsigned int dsp_route_lane_stride;
-module_param(dsp_route_lane_stride, uint, 0644);
-MODULE_PARM_DESC(dsp_route_lane_stride, "Ring distance between conjugate lanes of the route input (0 = 0x1000/msr)");
-
-/*
- * Sample-rate multiple for the route SRC itself. The route SRC reads the DSP's .output ring, which runs at the
- * captured DSP rate (Windows ran its DSP-output SRCs at msr 4 / RSR 2), NOT necessarily the Linux card's atc->msr.
- * A mismatch leaves the SRC reading the ring but not resampling (SRCCCR frozen, no audio). 0 = use atc->msr;
- * otherwise force this msr (try 4 to match a 192k DSP image).
- */
-static unsigned int dsp_route_msr;
-module_param(dsp_route_msr, uint, 0644);
-MODULE_PARM_DESC(dsp_route_msr, "Rate multiple for the route SRC (0 = card atc->msr; try 4 to match the DSP rate)");
-
-/*
- * dsp_route_direct=1: the route AMIXER reads the DSP .output ring slot DIRECTLY (no SRC). An SRC cannot read a DSP
- * .output ARC (CWA never advances); an AMIXER mixes a ring into the PCM SUM with no resampling. Use when the DSP
- * output is already at the card rate.
- */
-static unsigned int dsp_route_direct;
-module_param(dsp_route_direct, uint, 0644);
-MODULE_PARM_DESC(dsp_route_direct, "1 = route AMIXER reads the DSP .output ring directly (no SRC)");
-
-struct dsp_fx_output {
-	struct src *src;
-	struct srcimp *srcimp;
-	struct amixer *amixer;
-};
-
-struct ct_dsp_fx_priv {
-	/* loaded firmware */
-	const struct firmware *fw_cryst;
-	const struct firmware *fw_cmss3d;
-	const struct firmware *fw_reverb;
-
-	/* current state */
-	bool enabled[CT_NUM_EFFECTS];
-	int  cryst_intensity;	/* 0-100 */
-	int  cmss3d_mode;	/* ct_cmss3d_mode */
-	int  reverb_size;	/* 0-100 */
-	bool loaded;
-	struct dsp_fx_output output[DSP_FX_OUTPUT_CHANNELS];
-	bool output_routed;
-};
-
-/*
- * A tiny synthetic input resource lets SRCIMP map a ring slot.  At msr > 1 SRCIMP adds one SRCIMAP entry per
- * conjugate lane, like the driver's working ring-input SRCs; lane n of the source sits n * stride further on.
- */
-static void dsp_fx_input_master(struct rsc *rsc)
-{
-	rsc->conj = 0;
-}
-
-static void dsp_fx_input_next_conj(struct rsc *rsc)
-{
-	rsc->conj++;
-}
-
-static int dsp_fx_input_output_slot(const struct rsc *rsc)
-{
-	unsigned int stride = dsp_route_lane_stride ? dsp_route_lane_stride :
-			      0x1000U / (rsc->msr ? rsc->msr : 1);
-
-	return (rsc->idx + rsc->conj * stride) & 0xFFF;
-}
-
-static const struct rsc_ops dsp_fx_input_rsc_ops = {
-	.master = dsp_fx_input_master,
-	.next_conj = dsp_fx_input_next_conj,
-	.output_slot = dsp_fx_input_output_slot,
-};
-
-/*
- * Debug: capture the effected DSP output. When nonzero, atc_pcm_capture_prepare reads this DSP .output ARC
- * (0x120 = slot 2) via the ring rsc below, instead of the mixer front mix, so `arecord` records the effected audio.
- * The capture path's bus-master recording SRC provides the conversion clock the dsp_route SRC lacked (CWA frozen).
- */
-static unsigned int dsp_fx_capture_arc;
-module_param(dsp_fx_capture_arc, uint, 0644);
-MODULE_PARM_DESC(dsp_fx_capture_arc, "If set, capture reads this DSP .output ARC (0x120=slot2) - records effected audio");
-
-static struct rsc dsp_fx_cap_rsc[2];
-int ct_dsp_fx_capture_override(struct ct_atc *atc, struct rsc **p0, struct rsc **p1)
-{
-	if (!dsp_fx_capture_arc)
-		return 0;
-	memset(dsp_fx_cap_rsc, 0, sizeof(dsp_fx_cap_rsc));
-	dsp_fx_cap_rsc[0].idx = dsp_fx_capture_arc & 0xFFF;
-	dsp_fx_cap_rsc[0].msr = atc->msr;
-	dsp_fx_cap_rsc[0].ops = &dsp_fx_input_rsc_ops;
-	dsp_fx_cap_rsc[1].idx = dsp_fx_capture_arc & 0xFFF;
-	dsp_fx_cap_rsc[1].msr = atc->msr;
-	dsp_fx_cap_rsc[1].ops = &dsp_fx_input_rsc_ops;
-	*p0 = &dsp_fx_cap_rsc[0];
-	*p1 = &dsp_fx_cap_rsc[1];
-	return 1;
-}
-
-static void dsp_fx_unroute_outputs(struct ct_atc *atc,
-				   struct ct_dsp_fx_priv *priv)
-{
-	struct src_mgr *src_mgr = atc->rsc_mgrs[SRC];
-	struct srcimp_mgr *srcimp_mgr = atc->rsc_mgrs[SRCIMP];
-	struct amixer_mgr *amixer_mgr = atc->rsc_mgrs[AMIXER];
-	int i;
-
-	for (i = 0; i < DSP_FX_OUTPUT_CHANNELS; i++) {
-		struct dsp_fx_output *out = &priv->output[i];
-
-		if (out->amixer)
-			out->amixer->ops->setup(out->amixer, NULL, 0, NULL);
-		if (out->src) {
-			out->src->ops->set_state(out->src, SRC_STATE_OFF);
-			out->src->ops->commit_write(out->src);
-		}
-		if (out->srcimp) {
-			out->srcimp->ops->unmap(out->srcimp);
-			srcimp_mgr->put_srcimp(srcimp_mgr, out->srcimp);
-			out->srcimp = NULL;
-		}
-		if (out->amixer) {
-			amixer_mgr->put_amixer(amixer_mgr, out->amixer);
-			out->amixer = NULL;
-		}
-		if (out->src) {
-			src_mgr->put_src(src_mgr, out->src);
-			out->src = NULL;
-		}
-	}
-	priv->output_routed = false;
-}
-
-static int dsp_fx_route_outputs(struct ct_atc *atc,
-				struct ct_dsp_fx_priv *priv)
-{
-	struct src_mgr *src_mgr = atc->rsc_mgrs[SRC];
-	struct srcimp_mgr *srcimp_mgr = atc->rsc_mgrs[SRCIMP];
-	struct amixer_mgr *amixer_mgr = atc->rsc_mgrs[AMIXER];
-	int i, err;
-
-	if (atc->chip_type != ATC20K1)
-		return -ENODEV;
-	if (!atc->pcm || !atc->pcm[0] || !atc->pcm[1] ||
-	    !src_mgr || !srcimp_mgr || !amixer_mgr)
-		return -ENODEV;
-	if (priv->output_routed)
-		return 0;
-
-	for (i = 0; i < DSP_FX_OUTPUT_CHANNELS; i++) {
-		struct dsp_fx_output *out = &priv->output[i];
-		/*
-		 * Run at the card's rate multiple like every working ring-input SRC (S/PDIF, line, mic): the SRC gets
-		 * its conjugate at +0x80 (RSR = log2 msr), SRCIMP one entry per lane, and the AMIXER fills both lanes
-		 * of the SUM pair.  At msr=1 the route SRC never delivered audio.
-		 */
-		unsigned int route_msr = dsp_route_msr ? dsp_route_msr : atc->msr;
-		struct src_desc src_desc = {
-			.multi = 1,
-			.msr = route_msr,
-			.mode = ARCRW,
-		};
-		struct srcimp_desc srcimp_desc = { .msr = route_msr };
-		struct amixer_desc amixer_desc = { .msr = route_msr };
-		struct rsc ring_input = {
-			.idx = dsp_route_ring[i] & 0xFFF,
-			.msr = route_msr,
-			.ops = &dsp_fx_input_rsc_ops,
-		};
-
-		err = src_mgr->get_src(src_mgr, &src_desc, &out->src);
-		if (err)
-			goto error;
-
-		err = srcimp_mgr->get_srcimp(srcimp_mgr, &srcimp_desc,
-					     &out->srcimp);
-		if (err)
-			goto error;
-
-		err = amixer_mgr->get_amixer(amixer_mgr, &amixer_desc,
-					     &out->amixer);
-		if (err)
-			goto error;
-
-		/* SRCIMP's input ARC is the DSP output ring slot. */
-		err = out->srcimp->ops->map(out->srcimp, out->src, &ring_input);
-		if (err)
-			goto error;
-
-		/* Add the converted DSP channel to the front-left/right PCM SUM. */
-		out->amixer->ops->setup(out->amixer, &out->src->rsc,
-					INIT_VOL, atc->pcm[i]);
-
-		/*
-		 * dsp_route_direct=1: point the AMIXER's X input DIRECTLY at the DSP .output ring slot, bypassing the SRC
-		 * entirely. An SRC cannot read a DSP .output ARC (proven: CWA never advanced in any config), but an AMIXER
-		 * just mixes a ring slot into its SUM - no resampling, clocked by the PCM SUM/DAC that already works (the
-		 * dry playback proves that path). If the DSP output is already at the card rate, no SRC is needed. This
-		 * mixes the effected slot straight into the front PCM SUM -> DAC.
-		 */
-		if (dsp_route_direct) {
-			struct rsc direct_in = {
-				.idx = dsp_route_ring[i] & 0xFFF,
-				.msr = atc->msr,
-				.ops = &dsp_fx_input_rsc_ops,
-			};
-			out->amixer->ops->setup(out->amixer, &direct_in,
-						INIT_VOL, atc->pcm[i]);
-		}
-
-		/*
-		 * Select an interpolation ROM (ROM=1), matching the Windows DSP-output SRCs (SRC24/25, SRCCTL ROM=1).
-		 * The ARCRW default config leaves ROM=0, which reads the ring but performs no resampling - the SRC's
-		 * SRCCCR stays frozen (observed 0x100) and no samples reach the DAC. With ROM selected the SRC actually
-		 * converts the DSP .output ring to the card rate. (set_rom is the only convert-mode bit exposed through
-		 * src_rsc_ops; WR is handled by the ARCRW default.)
-		 */
-		out->src->ops->set_rom(out->src, 1);
-
-		/*
-		 * Make the first (master) route SRC the phase master, matching Windows' working DSP-output master SRC24
-		 * (SRCCTL 0xD25: PM=1, WR=0, ROM=1); its conjugate SRC25 (0x925) is PM=0. The ARCRW default leaves PM=0 on
-		 * both, so neither is a phase master and the conversion never advances (CWA frozen). Set PM=1 on the master
-		 * only; WR stays 0 (Windows' master has WR=0 - an earlier WR=1 attempt was a mis-decode).
-		 */
-		if (i == 0)
-			out->src->ops->set_pm(out->src, 1);
-
-		/*
-		 * Put the ARCRW (ring-input) SRC into RUN and arm it for the
-		 * synchronous start strobe.  get_src() already set this SRC's
-		 * per-channel enable bit in SRCENB, but a ring-input SRC only
-		 * begins converting once SRCENBS is pulsed by the manager-level
-		 * commit below.  This mirrors atc_pcm_capture_start(), which
-		 * starts its converting (ring) SRCs with exactly this sequence;
-		 * the PCM playback path drives its SRCs via bus-master/DMA
-		 * instead and so does not need it.  Omitting it left the SRC
-		 * configured and reading the ring, but never actually running,
-		 * so no signal reached the DAC.
-		 */
-		out->src->ops->set_state(out->src, SRC_STATE_RUN);
-		out->src->ops->commit_write(out->src);
-		src_mgr->src_enable_s(src_mgr, out->src);
-	}
-
-	/* Synchronously enable the bridge SRCs (pulses SRCENBS). */
-	src_mgr->commit_write(src_mgr);
-
-	dev_info(atc->card->dev, "X-Fi: DSP route on: rings 0x%03x/0x%03x, msr %u, SRC %d/%d\n",
-		 dsp_route_ring[0] & 0xFFF, dsp_route_ring[1] & 0xFFF, atc->msr,
-		 priv->output[0].src->rsc.ops->index(&priv->output[0].src->rsc),
-		 priv->output[1].src->rsc.ops->index(&priv->output[1].src->rsc));
-	priv->output_routed = true;
-	return 0;
-
-error:
-	dsp_fx_unroute_outputs(atc, priv);
-	return err;
-}
+#include "ct_wm20k2.h"
+#include "cthw20k2.h"
+#include "ct_w2play.h"
+#include "ct_w2rec.h"
 
 /* ------------------------------------------------------------------
  * Low-level hardware access through cthw20k1.c's locked accessors.
@@ -350,359 +45,15 @@ static inline u32 dsp_reg_read(struct hw *hw, u32 reg)
 	return ct20k1_reg_read(hw, reg);	/* takes reg_20k1_lock */
 }
 
-/* ------------------------------------------------------------------
- * Load a firmware blob word-by-word into DSP memory
- * ------------------------------------------------------------------ */
-static int dsp_load_blob(struct hw *hw, u32 base,
-			 const u8 *data, size_t size)
-{
-	size_t i;
-	u32 word;
-
-	if (!data || size == 0)
-		return -EINVAL;
-
-	/* Align down to 32-bit boundary */
-	size &= ~3UL;
-
-	for (i = 0; i < size; i += 4) {
-		word = get_unaligned_le32(data + i);
-		dsp_reg_write(hw, base + i, word);
-	}
-
-	return 0;
-}
-
-/* ------------------------------------------------------------------
- * Load all effect firmware files
- * Non-fatal: missing firmware just disables that effect
- * ------------------------------------------------------------------ */
-static void ct_dsp_load_effects(struct ct_atc *atc,
-				struct ct_dsp_fx_priv *priv)
-{
-	struct hw *hw = atc->hw;
-	struct device *dev = atc->card->dev;
-	int err;
-
-	/* Crystalizer → DSP0 */
-	err = firmware_request_nowarn(&priv->fw_cryst, FW_CRYSTALIZER, dev);
-	if (err) {
-		dev_dbg(dev, "X-Fi: Crystalizer fw not found, effect disabled\n");
-	} else {
-		err = dsp_load_blob(hw, DSPMICRO_START,
-				    priv->fw_cryst->data,
-				    priv->fw_cryst->size);
-		if (!err)
-			dev_info(dev, "X-Fi: Crystalizer DSP loaded (%zu B)\n",
-				 priv->fw_cryst->size);
-	}
-
-	/* CMSS-3D → DSP1 */
-	err = firmware_request_nowarn(&priv->fw_cmss3d, FW_CMSS3D, dev);
-	if (err) {
-		dev_dbg(dev, "X-Fi: CMSS-3D fw not found, effect disabled\n");
-	} else {
-		err = dsp_load_blob(hw, DSPMICRO_DSP1,
-				    priv->fw_cmss3d->data,
-				    priv->fw_cmss3d->size);
-		if (!err)
-			dev_info(dev, "X-Fi: CMSS-3D DSP loaded (%zu B)\n",
-				 priv->fw_cmss3d->size);
-	}
-
-	/* Reverb → DSP2 */
-	err = firmware_request_nowarn(&priv->fw_reverb, FW_REVERB, dev);
-	if (err) {
-		dev_dbg(dev, "X-Fi: Reverb fw not found, effect disabled\n");
-	} else {
-		err = dsp_load_blob(hw, DSPMICRO_DSP2,
-				    priv->fw_reverb->data,
-				    priv->fw_reverb->size);
-		if (!err)
-			dev_info(dev, "X-Fi: Reverb DSP loaded (%zu B)\n",
-				 priv->fw_reverb->size);
-	}
-
-	priv->loaded = true;
-}
-
-/* ------------------------------------------------------------------
- * Effect enable/parameter helpers (called from ALSA controls)
- * ------------------------------------------------------------------ */
-static int fx_set_enable(struct ct_atc *atc,
-			 enum ct_dsp_effect fx, bool on)
-{
-	struct ct_dsp_fx_priv *priv = atc->dsp_fx;
-	int err = 0;
-
-	if (!priv || !priv->loaded)
-		return -ENODEV;
-
-	switch (fx) {
-	case CT_EFFECT_CRYSTALIZER:
-	case CT_EFFECT_CMSS3D:
-	case CT_EFFECT_REVERB:
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	/* The DSP enable registers are still unknown.  For the Crystalizer
-	 * switch, stage the verified output bridge independently so the route
-	 * can be exercised with a known bypass image.
-	 */
-	mutex_lock(&atc->atc_mutex);
-	if (fx == CT_EFFECT_CRYSTALIZER && on && !priv->enabled[fx])
-		err = dsp_fx_route_outputs(atc, priv);
-	else if (fx == CT_EFFECT_CRYSTALIZER && !on && priv->enabled[fx])
-		dsp_fx_unroute_outputs(atc, priv);
-	if (!err)
-		priv->enabled[fx] = on;
-	mutex_unlock(&atc->atc_mutex);
-	if (err)
-		return err;
-	return 0;
-}
-
-void ct_dsp_fx_unroute(struct ct_atc *atc)
-{
-	struct ct_dsp_fx_priv *priv = atc->dsp_fx;
-
-	if (!priv)
-		return;
-	mutex_lock(&atc->atc_mutex);
-	if (priv->output_routed)
-		dsp_fx_unroute_outputs(atc, priv);
-	mutex_unlock(&atc->atc_mutex);
-}
-
-int ct_dsp_fx_resume(struct ct_atc *atc)
-{
-	struct ct_dsp_fx_priv *priv = atc->dsp_fx;
-	int err = 0;
-
-	if (!priv)
-		return 0;
-	mutex_lock(&atc->atc_mutex);
-	if (priv->enabled[CT_EFFECT_CRYSTALIZER])
-		err = dsp_fx_route_outputs(atc, priv);
-	mutex_unlock(&atc->atc_mutex);
-	return err;
-}
-
-static int fx_set_cryst_intensity(struct ct_atc *atc, int val)
-{
-	struct ct_dsp_fx_priv *priv = atc->dsp_fx;
-
-	if (!priv || !priv->loaded)
-		return -ENODEV;
-	val = clamp(val, 0, 100);
-	dsp_reg_write(atc->hw, CRYST_INTENSITY_REG,
-		      (u32)((val * 0x7FFFFFFFUL) / 100));
-	priv->cryst_intensity = val;
-	return 0;
-}
-
-static int fx_set_cmss3d_mode(struct ct_atc *atc, int mode)
-{
-	struct ct_dsp_fx_priv *priv = atc->dsp_fx;
-
-	if (!priv || !priv->loaded)
-		return -ENODEV;
-	dsp_reg_write(atc->hw, CMSS3D_MODE_REG, (u32)mode);
-	priv->cmss3d_mode = mode;
-	return 0;
-}
-
-static int fx_set_reverb_size(struct ct_atc *atc, int val)
-{
-	struct ct_dsp_fx_priv *priv = atc->dsp_fx;
-
-	if (!priv || !priv->loaded)
-		return -ENODEV;
-	val = clamp(val, 0, 100);
-	dsp_reg_write(atc->hw, REVERB_SIZE_REG,
-		      (u32)((val * 0x7FFFFFFFUL) / 100));
-	priv->reverb_size = val;
-	return 0;
-}
-
-/* ------------------------------------------------------------------
- * ALSA mixer controls
- * ------------------------------------------------------------------ */
-
-/* Generic boolean info shared by all switches */
-static int fx_sw_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *i)
-{
-	i->type = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
-	i->count = 1;
-	i->value.integer.min = 0;
-	i->value.integer.max = 1;
-	return 0;
-}
-
-/* Generic integer 0-100 info */
-static int fx_int_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *i)
-{
-	i->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
-	i->count = 1;
-	i->value.integer.min = 0;
-	i->value.integer.max = 100;
-	return 0;
-}
-
-/* --- Crystalizer Switch --- */
-static bool legacy_fx_controls;
-module_param(legacy_fx_controls, bool, 0444);
-MODULE_PARM_DESC(legacy_fx_controls, "show the old (non-working) Crystalizer/CMSS-3D/Reverb mixer controls");
-
-static int cryst_sw_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	struct ct_atc *atc = snd_kcontrol_chip(k);
-	struct ct_dsp_fx_priv *p = atc->dsp_fx;
-	v->value.integer.value[0] = p ? p->enabled[CT_EFFECT_CRYSTALIZER] : 0;
-	return 0;
-}
-static int cryst_sw_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	return fx_set_enable(snd_kcontrol_chip(k), CT_EFFECT_CRYSTALIZER,
-			     v->value.integer.value[0]);
-}
-static const struct snd_kcontrol_new cryst_sw = {
-	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-	.name  = "Crystalizer Switch",
-	.info  = fx_sw_info,
-	.get   = cryst_sw_get,
-	.put   = cryst_sw_put,
-};
-
-/* --- Crystalizer Intensity --- */
-static int cryst_int_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	struct ct_atc *atc = snd_kcontrol_chip(k);
-	struct ct_dsp_fx_priv *p = atc->dsp_fx;
-	v->value.integer.value[0] = p ? p->cryst_intensity : 0;
-	return 0;
-}
-static int cryst_int_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	return fx_set_cryst_intensity(snd_kcontrol_chip(k),
-				      v->value.integer.value[0]);
-}
-static const struct snd_kcontrol_new cryst_intensity = {
-	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-	.name  = "Crystalizer Intensity",
-	.info  = fx_int_info,
-	.get   = cryst_int_get,
-	.put   = cryst_int_put,
-};
-
-/* --- CMSS-3D Switch --- */
-static int cmss_sw_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	struct ct_atc *atc = snd_kcontrol_chip(k);
-	struct ct_dsp_fx_priv *p = atc->dsp_fx;
-	v->value.integer.value[0] = p ? p->enabled[CT_EFFECT_CMSS3D] : 0;
-	return 0;
-}
-static int cmss_sw_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	return fx_set_enable(snd_kcontrol_chip(k), CT_EFFECT_CMSS3D,
-			     v->value.integer.value[0]);
-}
-static const struct snd_kcontrol_new cmss_sw = {
-	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-	.name  = "CMSS-3D Switch",
-	.info  = fx_sw_info,
-	.get   = cmss_sw_get,
-	.put   = cmss_sw_put,
-};
-
-/* --- CMSS-3D Mode --- */
-static const char * const cmss_modes[] = {
-	"Headphone", "Virtual", "Surround"
-};
-static int cmss_mode_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *i)
-{
-	return snd_ctl_enum_info(i, 1, ARRAY_SIZE(cmss_modes), cmss_modes);
-}
-static int cmss_mode_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	struct ct_atc *atc = snd_kcontrol_chip(k);
-	struct ct_dsp_fx_priv *p = atc->dsp_fx;
-	v->value.enumerated.item[0] = p ? p->cmss3d_mode : 0;
-	return 0;
-}
-static int cmss_mode_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	return fx_set_cmss3d_mode(snd_kcontrol_chip(k),
-				  v->value.enumerated.item[0]);
-}
-static const struct snd_kcontrol_new cmss_mode = {
-	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-	.name  = "CMSS-3D Mode",
-	.info  = cmss_mode_info,
-	.get   = cmss_mode_get,
-	.put   = cmss_mode_put,
-};
-
-/* --- Reverb Switch --- */
-static int reverb_sw_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	struct ct_atc *atc = snd_kcontrol_chip(k);
-	struct ct_dsp_fx_priv *p = atc->dsp_fx;
-	v->value.integer.value[0] = p ? p->enabled[CT_EFFECT_REVERB] : 0;
-	return 0;
-}
-static int reverb_sw_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	return fx_set_enable(snd_kcontrol_chip(k), CT_EFFECT_REVERB,
-			     v->value.integer.value[0]);
-}
-static const struct snd_kcontrol_new reverb_sw = {
-	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-	.name  = "Reverb Switch",
-	.info  = fx_sw_info,
-	.get   = reverb_sw_get,
-	.put   = reverb_sw_put,
-};
-
-/* --- Reverb Room Size --- */
-static int reverb_size_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	struct ct_atc *atc = snd_kcontrol_chip(k);
-	struct ct_dsp_fx_priv *p = atc->dsp_fx;
-	v->value.integer.value[0] = p ? p->reverb_size : 0;
-	return 0;
-}
-static int reverb_size_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
-{
-	return fx_set_reverb_size(snd_kcontrol_chip(k),
-				  v->value.integer.value[0]);
-}
-static const struct snd_kcontrol_new reverb_size = {
-	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-	.name  = "Reverb Room Size",
-	.info  = fx_int_info,
-	.get   = reverb_size_get,
-	.put   = reverb_size_put,
-};
+static struct ct_atc *sysfs_atc;	/* the card that owns /sys/kernel/xfi_dsp and the DSP modes (ct_dsp_fx_sysfs_init) */
 
 int ct_dsp_fx_create_controls(struct ct_atc *atc)
 {
 	struct snd_card *card = atc->card;
 	int err;
 
-	/* the earlier effect emulation through the Linux routing (never worked; superseded by Windows mode, whose real
-	 * DSP controls come from ct_winmode.c's effects table) - only with legacy_fx_controls=1 */
-	if (legacy_fx_controls) {
-		err = snd_ctl_add(card, snd_ctl_new1(&cryst_sw,        atc)); if (err) return err;
-		err = snd_ctl_add(card, snd_ctl_new1(&cryst_intensity, atc)); if (err) return err;
-		err = snd_ctl_add(card, snd_ctl_new1(&cmss_sw,         atc)); if (err) return err;
-		err = snd_ctl_add(card, snd_ctl_new1(&cmss_mode,       atc)); if (err) return err;
-		err = snd_ctl_add(card, snd_ctl_new1(&reverb_sw,       atc)); if (err) return err;
-		err = snd_ctl_add(card, snd_ctl_new1(&reverb_size,     atc)); if (err) return err;
-	}
+	if (atc != sysfs_atc)
+		return 0;		/* a second X-Fi: plain driver only, no DSP-mode devices or controls (global state) */
 
 	err = ct_winmode_create_controls(atc);
 	if (err)
@@ -713,6 +64,17 @@ int ct_dsp_fx_create_controls(struct ct_atc *atc)
 	err = ct_winrec_create(atc);
 	if (err)
 		dev_warn(card->dev, "X-Fi: Windows-path capture PCM not created (%d)\n", err);
+	if (atc->chip_type == ATC20K2 && !ct_wm20k2_board_ok()) {
+		/* no DSP devices: PipeWire's 'X-Fi DSP' profile can't open, the card stays a plain sound card */
+		dev_info(card->dev, "X-Fi 20K2: board not qualified for the DSP mode - no DSP devices 6/7\n");
+		return 0;
+	}
+	err = ct_w2play_create(atc);			/* 20K2 only */
+	if (err)
+		dev_warn(card->dev, "X-Fi: 20K2 DSP playback PCM not created (%d)\n", err);
+	err = ct_w2rec_create(atc);			/* 20K2 only: device 7, the DSP's recording writer */
+	if (err)
+		dev_warn(card->dev, "X-Fi: 20K2 DSP capture PCM not created (%d)\n", err);
 
 	return 0;
 }
@@ -723,40 +85,12 @@ int ct_dsp_fx_create_controls(struct ct_atc *atc)
 
 int ct_dsp_fx_init(struct ct_atc *atc)
 {
-	struct ct_dsp_fx_priv *priv;
-
-	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
-	if (!priv)
-		return -ENOMEM;
-
-	priv->cryst_intensity = 50;
-	priv->cmss3d_mode     = CT_CMSS3D_HEADPHONE;
-	priv->reverb_size     = 30;
-
-	atc->dsp_fx = priv;
-
-	ct_dsp_load_effects(atc, priv);
-
-	ct_dsp_fx_sysfs_init(atc);
-	dev_info(atc->card->dev, "X-Fi: DSP effects subsystem initialized\n");
-	return 0;
+	return ct_dsp_fx_sysfs_init(atc);
 }
 
 void ct_dsp_fx_free(struct ct_atc *atc)
 {
-	struct ct_dsp_fx_priv *priv = atc->dsp_fx;
-
-	if (!priv)
-		return;
-
-	ct_dsp_fx_unroute(atc);
-
-	release_firmware(priv->fw_cryst);
-	release_firmware(priv->fw_cmss3d);
-	release_firmware(priv->fw_reverb);
-	ct_dsp_fx_sysfs_free();
-	kfree(priv);
-	atc->dsp_fx = NULL;
+	ct_dsp_fx_sysfs_free(atc);
 }
 
 /* ------------------------------------------------------------------
@@ -799,8 +133,28 @@ static ssize_t reg_access_store(struct kobject *kobj,
         if (!sysfs_atc)
                 return -ENODEV;
 
+        if (sysfs_atc->chip_type == ATC20K2) {
+                /*
+                 * 20K2 (2026-11-30, SVM measurement): ONLY the hp load's SVM parameter block - Creative's AGC Compressor:
+                 * postGain, gainOrUnity, attack, release, thresh, slope, bb1, aa2, rms, interp, xfade at 0x10115c..0x101184 -
+                 * and only while hp runs (in another load these words belong to something else). Nothing else of the chip.
+                 */
+                bool w = sscanf(buf, " w 0x%x 0x%x", &reg, &val) == 2;
+                int e;
+
+                if (!w && sscanf(buf, " r 0x%x", &reg) != 1)
+                        return -EINVAL;
+                e = ct_wm20k2_svm_word(reg, &val, w);	/* range, hp running, no load/suspend: one locked step */
+                if (e)
+                        return e;
+                sysfs_last_reg = reg;
+                sysfs_last_val = val;
+                if (reg_access_log)
+                        pr_info("xfi_dsp: 20K2 SVM %s 0x%08X = 0x%08X\n", w ? "write" : "read ", reg, val);
+                return count;
+        }
         if (sysfs_atc->chip_type != ATC20K1)
-                return -ENODEV;	/* accessors are 20K1-only */
+                return -ENODEV;	/* the general accessors are 20K1-only */
         hw = sysfs_atc->hw;
 
         if (sscanf(buf, " r 0x%x", &reg) == 1) {
@@ -1189,17 +543,22 @@ int ct_dsp_fx_sysfs_init(struct ct_atc *atc)
 {
         int err;
 
+        /* one card owns /sys/kernel/xfi_dsp and the DSP modes (Codex review 2026-11-29: a second X-Fi overwrote the
+         * owner here, its failed kobject_create_and_add then lost the first card's directory, and teardown released DMA
+         * buffers through the wrong PCI device). A second card keeps the plain driver. */
+        if (sysfs_atc) {
+                dev_info(atc->card->dev, "X-Fi: another X-Fi has the DSP interface (/sys/kernel/xfi_dsp) - this card runs the plain driver\n");
+                return 0;
+        }
         sysfs_atc = atc;
         xfi_kobj = kobject_create_and_add("xfi_dsp", kernel_kobj);
-        if (!xfi_kobj)
+        if (!xfi_kobj) {
+                sysfs_atc = NULL;
                 return -ENOMEM;
-
-        err = sysfs_create_file(xfi_kobj, &reg_access_attr.attr);
-        if (err) {
-                kobject_put(xfi_kobj);
-                xfi_kobj = NULL;
-                return err;
         }
+
+        if (atc->chip_type == ATC20K2 && ct_wm20k2_init(atc, xfi_kobj))
+                dev_warn(atc->card->dev, "X-Fi: 20K2 Windows-mode test (winmode20k2) not available\n");
         if (atc->chip_type == ATC20K1) {
                 xfer_bufs_alloc(atc);
                 if (sysfs_create_file(xfi_kobj, &transport_bufs_attr.attr))
@@ -1211,17 +570,31 @@ int ct_dsp_fx_sysfs_init(struct ct_atc *atc)
                 if (ct_winmode_init(atc, xfi_kobj))
                         dev_warn(atc->card->dev, "X-Fi: Windows mode (winmode) not available\n");
         }
+        /* reg_access last, after the chip's backend is set up (Codex recheck CA749EBF #1: a Titanium write before
+         * ct_wm20k2_init reached its lock uninitialised); removed first in ct_dsp_fx_sysfs_free */
+        err = sysfs_create_file(xfi_kobj, &reg_access_attr.attr);
+        if (err)
+                dev_warn(atc->card->dev, "X-Fi: reg_access sysfs file not created (%d)\n", err);
         return 0;
 }
 
-void ct_dsp_fx_sysfs_free(void)
+void ct_dsp_fx_sysfs_free(struct ct_atc *atc)
 {
+        if (!atc || atc != sysfs_atc)
+                return;			/* not the owner: nothing of ours belongs to this card */
         if (xfi_kobj) {
-                ct_winmode_free(xfi_kobj);
+                /* reg_access first: removing it waits for a write in progress, so none runs while the backend goes (Codex
+                 * recheck CA749EBF #1) */
+                sysfs_remove_file(xfi_kobj, &reg_access_attr.attr);
+                /* only the backend this card's chip initialized (Codex final B1, 2026-11-30: ct_winmode_free on a Titanium
+                 * locked wm.lock, which only ct_winmode_init sets up) */
+                if (atc->chip_type == ATC20K2)
+                        ct_wm20k2_free(xfi_kobj);
+                if (atc->chip_type == ATC20K1)
+                        ct_winmode_free(xfi_kobj);
                 sysfs_remove_file(xfi_kobj, &transport_mem_attr.attr);
                 sysfs_remove_bin_file(xfi_kobj, &regdump_attr);
                 sysfs_remove_file(xfi_kobj, &transport_bufs_attr.attr);
-                sysfs_remove_file(xfi_kobj, &reg_access_attr.attr);
                 kobject_put(xfi_kobj);
                 xfi_kobj = NULL;
         }
@@ -1235,7 +608,10 @@ void ct_dsp_fx_sysfs_free(void)
          * resumed at the old addresses when the next driver enabled the device (hundreds of IOMMU faults per reload since
          * 2026-10-28; with this + hw_card_start's transport off: 0-1). Suspected (not proven) to be what twice left the
          * playback converter running past its loop, silent until a power-off (2026-11-11, 2026-11-20). */
-        if (sysfs_atc && sysfs_atc->hw && sysfs_atc->hw->card_stop) {
+        /* 20K1 only (2026-11-27): on the 20K2 card_stop switches the PLL off, and without the reset of a suspend the
+         * next probe (rmmod + modprobe) finds a chip without clock - its register reads no longer complete, the PCIe
+         * switch stalls, the PC hangs (Titanium dev test, 23:16). The 20K2 path has no transport buffers to protect. */
+        if (sysfs_atc && sysfs_atc->chip_type == ATC20K1 && sysfs_atc->hw && sysfs_atc->hw->card_stop) {
                 sysfs_atc->hw->card_stop(sysfs_atc->hw);
                 usleep_range(2000, 3000);
         }

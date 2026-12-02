@@ -14,6 +14,7 @@
 
 #include "ctatc.h"
 #include "ct_winmode.h"
+#include "ct_wm20k2.h"
 #include "ct_dsp_fx.h"
 #include "ctpcm.h"
 #include "ctmixer.h"
@@ -671,11 +672,6 @@ static int atc_pcm_capture_prepare(struct ct_atc *atc, struct ct_atc_pcm *apcm)
 	mixer->get_output_ports(mixer, MIX_PCMO_FRONT,
 				&out_ports[0], &out_ports[1]);
 
-	/* Debug: optionally capture the effected DSP output (a DSP .output ARC) instead of the mixer front mix. The
-	 * capture path's bus-master recording SRC then supplies the conversion clock, so this records the effected
-	 * audio - unlike the standalone dsp_route SRC whose output was never clocked. */
-	ct_dsp_fx_capture_override(atc, &out_ports[0], &out_ports[1]);
-
 	multi = apcm->substream->runtime->channels;
 	if (1 == multi) {
 		mono = apcm->mono;
@@ -1190,9 +1186,6 @@ static int atc_release_resources(struct ct_atc *atc)
 	struct srcimp *srcimp = NULL;
 	struct ct_mixer *mixer = NULL;
 
-	/* DSP output AMIXERs target the PCM SUMs released below. */
-	ct_dsp_fx_unroute(atc);
-
 	/* disconnect internal mixer objects */
 	if (atc->mixer) {
 		mixer = atc->mixer;
@@ -1395,9 +1388,13 @@ static int atc_create_hw_devs(struct ct_atc *atc)
 	info.rsr = atc->rsr;
 	info.msr = atc->msr;
 	info.vm_pgt_phys = atc_get_ptp_phys(atc, 0);
+	if (atc->chip_type == ATC20K2)
+		dev_info(atc->card->dev, "20K2 probe: card_init ...\n");
 	err = hw->card_init(hw, &info);
 	if (err < 0)
 		return err;
+	if (atc->chip_type == ATC20K2)
+		dev_info(atc->card->dev, "20K2 probe: card_init done\n");
 
 	for (i = 0; i < NUM_RSCTYP; i++) {
 		if (!rsc_mgr_funcs[i].create)
@@ -1609,6 +1606,13 @@ static int atc_suspend(struct ct_atc *atc)
 {
 	struct hw *hw = atc->hw;
 
+	if (atc->chip_type == ATC20K2) {
+		/* before the power state: a refused suspend (a DSP command still running, Codex final B2) leaves the card as it was */
+		int err = ct_wm20k2_suspend(atc);	/* halt the 20K2 path (ours only) and lift its freeze */
+
+		if (err)
+			return err;
+	}
 	snd_power_change_state(atc->card, SNDRV_CTL_POWER_D3hot);
 
 	if (atc->chip_type == ATC20K1)
@@ -1650,11 +1654,6 @@ static int atc_resources_resume(struct ct_atc *atc)
 
 	mixer = atc->mixer;
 	mixer->resume(mixer);
-	err = ct_dsp_fx_resume(atc);
-	if (err < 0) {
-		atc_release_resources(atc);
-		return err;
-	}
 
 	return 0;
 }
@@ -1680,6 +1679,8 @@ static int atc_resume(struct ct_atc *atc)
 
 	if (atc->chip_type == ATC20K1)
 		ct_winmode_resume();	/* reload Windows mode if it ran before sleep */
+	else if (atc->chip_type == ATC20K2)
+		ct_wm20k2_resume(atc);
 
 	return 0;
 }
@@ -1786,23 +1787,33 @@ int ct_atc_create(struct snd_card *card, struct pci_dev *pci,
 	err = atc_create_hw_devs(atc);
 	if (err < 0)
 		goto error1;
+	if (atc->chip_type == ATC20K2)
+		dev_info(card->dev, "20K2 probe: hw init + resource managers done\n");
 
-	/* Load DSP effect firmware (Crystalizer, CMSS-3D, Reverb) */
+	/* Windows mode's helpers: /sys/kernel/xfi_dsp (ct_dsp_fx.c) */
 	ct_dsp_fx_init(atc);
+	if (atc->chip_type == ATC20K2)
+		dev_info(card->dev, "20K2 probe: xfi_dsp sysfs done\n");
 
 	err = ct_mixer_create(atc, (struct ct_mixer **)&atc->mixer);
 	if (err) {
 		dev_err(card->dev, "Failed to create mixer obj!!!\n");
 		goto error1;
 	}
+	if (atc->chip_type == ATC20K2)
+		dev_info(card->dev, "20K2 probe: mixer done\n");
 
 	/* Get resources */
 	err = atc_get_resources(atc);
 	if (err < 0)
 		goto error1;
+	if (atc->chip_type == ATC20K2)
+		dev_info(card->dev, "20K2 probe: resources done\n");
 
 	/* Build topology */
 	atc_connect_resources(atc);
+	if (atc->chip_type == ATC20K2)
+		dev_info(card->dev, "20K2 probe: topology done\n");
 
 	atc->timer = ct_timer_new(atc);
 	if (!atc->timer) {

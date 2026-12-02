@@ -5,12 +5,13 @@ on your PC from Creative's own files (step 1), so `firmware/*.bin` contains Crea
 
 Two modes; the tray app switches between them without a reboot:
 
-- `hp` (default, "HP - Headphones/stereo (7.1 downmix)" in the tray): headphones or stereo speakers, 7.1 input, CMSS-3D (for headphones or speakers), EAX rooms, voice effects
+- `hp` (default, "hp – Headphones/stereo (7.1 downmix)" in the tray): headphones or stereo speakers, 7.1 input, CMSS-3D (for headphones or speakers), EAX rooms, voice effects
 - `ent51`: 5.1 speakers with subwoofer (front on the green jack, rear on gray, center and subwoofer on orange), 5.1 input, EAX rooms, CMSS-3D Xpand/Surround
 
 ## 1. Put the Creative files in place
 
-You need two files from Creative's Windows driver, version 2.30.0012. You don't need Windows.
+You need two files from Creative's Windows driver, version 2.30.0012. You don't need Windows. **With an X-Fi Titanium you need
+this same XtremeGamer package**: the Titanium's firmware is built from it too (the Titanium's own driver package isn't needed).
 
 **Easiest:** download Creative's X-Fi driver installer, `SBXF_PCDRV_L11_2_30_0012.exe`, from [Creative's support site](https://support.creative.com/downloads/download.aspx?nDownloadId=100271),
 and drop it into the **`creative/`** folder. `./build.sh` (step 3) unpacks the two files from it and checks them; it doesn't run
@@ -57,6 +58,9 @@ This builds the driver and the firmware of both modes. Only one: name it, e.g. `
 
 ## 4. Try it (until the next reboot)
 
+**X-Fi Titanium: skip this step.** Trying without installing reloads the driver, and a Titanium needs a power cycle for that -
+install (step 5) and reboot; `sudo ./src/xfi_dsp_install.sh uninstall` takes it all away again.
+
 **This stops PipeWire and closes every program that has a sound device open** (music players, browsers with audio, voice chat),
 then loads our driver and starts PipeWire again. A reboot brings your normal driver back.
 
@@ -64,13 +68,20 @@ then loads our driver and starts PipeWire again. A reboot brings your normal dri
 ./src/xfi_test.sh
 ```
 That loads `hp`; for the other mode name it: `./src/xfi_test.sh ent51`. It asks for your password and
-takes about 10 seconds; then "X-Fi DSP" is the default output and "X-Fi DSP Mic" the default input. The effects are in
-`alsamixer -c XFi` ([all controls](docs/CONTROLS.md)), or in the tray app: `python3 src/xfi_tray.py`.
+takes about 10 seconds; then "X-Fi DSP" is the default output and "X-Fi DSP Mic" the default input. The tray app opens
+with it: its window first, then it stays as the X-Fi icon in the panel. It has all the effects (it needs PyQt6 from step 2); they are also in `alsamixer -c XFi` ([all controls](docs/CONTROLS.md)).
+Switching modes from the tray needs the permanent install: here run `./src/xfi_test.sh ent51` (or `hp`) instead.
 
-To clean up, then reboot (with a permanent install, do this after testing another mode: it puts your PipeWire layout back):
+To clean up (it also closes the test's tray app), then reboot (with a permanent install, do this after testing another
+mode: it puts your PipeWire layout back):
 ```bash
 ./src/xfi_test.sh off
 ```
+
+**If the PC freezes when the test starts:** this was reported once, on a board with an ASM1083 PCIe-to-PCI bridge while the
+distro's X-Fi driver was running ([issue #4](https://github.com/Goophammer/xfi-dsp-linux/issues/4)), and hasn't been
+reproduced here yet. Skip the test: install (step 5) and reboot. Our driver then loads at boot, and the switch from the distro's
+driver that froze never happens.
 
 ## 5. Install permanently
 
@@ -82,11 +93,19 @@ an autostart service that starts the DSP after boot. It starts in `hp`; for `ent
 `sudo`. With Secure Boot on, it also asks for the one-time password of step 2 if the key isn't enrolled yet.
 
 - **On Fedora/Nobara it can take several minutes** at "Executing post-transaction command" (the initramfs of every kernel is rebuilt). Let it finish.
-- Then **reboot**, or start it right away: `sudo /usr/local/sbin/xfi-dsp-mode hp`. `cat /sys/kernel/xfi_dsp/winmode` should say `running`.
-  If the output or mic isn't selected: `./src/xfi_profile.sh`.
+- Then **reboot**. On an XtremeGamer you can instead start it right away: `sudo /usr/local/sbin/xfi-dsp-mode hp`;
+  `cat /sys/kernel/xfi_dsp/winmode` should then say `running`. On an **X-Fi Titanium** the first install always needs the
+  reboot (its driver can only be replaced with a power cycle). For **later updates** `sudo ./src/xfi_dsp_install.sh reload`
+  does it without one: the PC sleeps in S3; press a key once the screen is dark, or it wakes by itself after about 15 seconds
+  (on a PC without S3 sleep it refuses - then reboot). If the output or mic isn't selected: `./src/xfi_profile.sh`.
+- **An X-Fi Titanium that isn't the tested board** ([README, Requirements](README.md#requirements)): the install asks
+  whether to try the DSP mode anyway. The default is no: the card then plays as a normal sound card.
 - **Without DKMS:** `sudo ./src/xfi_dsp_install.sh install-nodkms` installs for the running kernel only. After a kernel update run
   `./build.sh` and that again; until then your distro's X-Fi driver is used (`./src/xfi_profile.sh analog` switches PipeWire back).
-- **Uninstall:** `sudo ./src/xfi_dsp_install.sh uninstall`, then reboot.
+- **Uninstall:** `sudo ./src/xfi_dsp_install.sh uninstall`, then reboot. It removes everything of this project (driver,
+  firmware, services, tray, PipeWire parts) for both cards; `purge` instead of `uninstall` also removes the tray's settings.
+- **Titanium status:** `cat /sys/kernel/xfi_dsp/winmode20k2` should end in `stream on (ALSA device 6) (mode hp)`. The kernel log
+  (`journalctl -k | grep -i 'x-fi 20k2'`) names the board and whether its DSP mode is available.
 
 ### If the PC freezes
 
@@ -101,8 +120,9 @@ add **`modprobe.blacklist=snd_ctxfi`** at the end of the line starting with `lin
 
 Installed with step 5 and started at login: red bars while the DSP runs, grey when it doesn't. Click it for the effects, EQ,
 microphone, EAX and voice effects (`hp`); it **restores your settings after every boot**, which the driver alone doesn't do.
-**Mode** in its status box switches between `hp` and `ent51` (about 10 seconds of silence); the next boot starts that mode
-too, and each mode keeps its own settings. **Use system colors** in the icon's right-click menu switches to a dark blue look.
+**Mode** in its Output box switches between `hp` and `ent51` (about 10 seconds of silence); the next boot starts that mode
+too, and each mode keeps its own settings. **Use system colors** in the icon's right-click menu switches between your
+desktop's colors and the dark blue X-Fi look.
 
 ## Good to know
 
@@ -113,12 +133,17 @@ too, and each mode keeps its own settings. **Use system colors** in the icon's r
 - **`hp` shows a 7.1 output in PipeWire, also with headphones:** that's right, CMSS-3D makes stereo from it.
 - **Use the "X-Fi DSP" profile:** the normal driver's "Analog Stereo" profile is silent while the DSP runs ([profiles](docs/CONTROLS.md#pipewire-profiles)).
 - **X-Fi mic gone from the taskbar mixer?** `./src/xfi_profile.sh` brings it back (PipeWire drops it when something opens the device directly).
+- **No X-Fi icon in the panel?** The panel needs its tray area: on Xubuntu/XFCE the **Indicator Plugin** (or Status Tray
+  Plugin); add it with a right-click on the panel, Panel, Add New Items. Without it no app's tray icon shows, the network one
+  included.
 
 ## If something goes wrong
 
 - The build fails with compiler errors: your kernel is probably too old (tested: 7.0 to 7.3).
-- No sound, or `cat /sys/kernel/xfi_dsp/winmode` says `failed`: open an issue with which mode you used, `lspci -nnv -d 1102:` and
+- No sound, or the DSP status (`cat /sys/kernel/xfi_dsp/winmode*`) says it failed: open an issue with what the
+  [README's Help wanted](README.md#help-wanted) lists, at least the mode you used, `lspci -nnv -d 1102:`, that status and
   ```bash
-  sudo dmesg | grep -iE "ctxfi|windows mode|windows path|xfi"
+  sudo journalctl -k -b | grep -i ctxfi
   ```
-- To stop the DSP right away: `sudo ./src/dsp_halt.sh`; to get your normal driver back: reboot.
+- To stop the DSP right away: on an XtremeGamer `sudo ./src/dsp_halt.sh`, on an X-Fi Titanium
+  `echo halt | sudo tee /sys/kernel/xfi_dsp/winmode20k2`; to get your normal driver back: reboot.

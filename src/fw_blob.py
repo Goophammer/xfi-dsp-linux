@@ -191,9 +191,13 @@ def main():
     ctl_blobs = []
     cat = []
 
+    # whether any control refers to the catalog: decided once (Codex review 2026-11-29: the scan ran on every call -
+    # 2.7 billion checks for ent51, which has no '@' at all)
+    uses_cat = any(str(v).startswith('@')
+                   for c in mode.get('controls', []) for st in c.get('states', []) for _, v in st.get('writes', []))
+
     def entries():				# the catalog, only when a control refers to it
-        if not cat and any(str(v).startswith('@')
-                           for c in mode.get('controls', []) for st in c.get('states', []) for _, v in st.get('writes', [])):
+        if not cat and uses_cat:
             cat.append(fw_seq.open_seq(seq, root)[0])
         return cat[0] if cat else {}
     for c in mode.get('controls', []):

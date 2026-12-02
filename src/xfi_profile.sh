@@ -4,21 +4,75 @@
 # installed (xfi_dsp_install.sh pipewire / install).
 #   ./src/xfi_profile.sh            DSP output + DSP mic
 #   ./src/xfi_profile.sh analog     back to the normal analog profile
+# Exit 0: done and checked. 1: no X-Fi card offering the X-Fi DSP profile in PipeWire (the DSP driver not loaded, its
+# devices missing, or the PipeWire part not installed). 2: that profile exists but THIS card's own output and mic did not
+# appear, or could not be made the defaults - the DSP may run, the desktop has no X-Fi output (Codex recheck CA749EBF #2:
+# the old version took the first X-Fi endpoints anywhere, ignored failures and always exited 0).
 set -u
-CARD=$(pactl list cards 2>/dev/null | awk '/^Card #/{n=""} /Name: alsa_card/{n=$2}
-	/device.vendor.id = "0x1102"/{v=1} /device.product.id = "0x0005"/{if(v&&n){print n; exit}} /^Card #/{v=0}')
-[ -n "$CARD" ] || { echo "X-Fi not found in PipeWire (is the driver loaded? pactl list cards)"; exit 1; }
+export LC_ALL=C		# pactl's headings ('Card #', 'Name:', 'Default Sink:') untranslated (Codex recheck 0C0C71FE #3: German
+			# 'Standard-Ziel' gave a false exit 2)
+DSP=output:xfi-dsp+input:xfi-dsp-mic
+ANALOG=output:analog-stereo+input:analog-stereo
+WAIT=${XFI_PROFILE_WAIT:-5}		# seconds for the endpoints to appear after the profile switch
+
+# the X-Fi cards (vendor 1102, product 0005 XtremeGamer / 000b Titanium) as "<name> <1 if it offers the X-Fi DSP profile>"
+cards() {
+	pactl list cards 2>/dev/null | awk -v p="$DSP:" '
+		function out() { if (n != "" && v && x) print n, d }
+		/^Card #/ { out(); n = ""; v = x = d = 0 }
+		$1 == "Name:" && $2 ~ /^alsa_card/ { n = $2 }
+		/device.vendor.id = "0x1102"/ { v = 1 }
+		/device.product.id = "0x0005"|device.product.id = "0x000b"/ { x = 1 }
+		$1 == p { d = 1 }
+		END { out() }'
+}
+has() {		# has sinks|sources <name>
+	pactl list short "$1" 2>/dev/null | awk -v n="$2" '$2 == n { f = 1 } END { exit !f }'
+}
+wait_both() {	# both of the card's endpoints there within WAIT s
+	local i
+	for ((i = 0; i < WAIT * 4; i++)); do
+		has sinks "$SINK" && has sources "$SRC" && return 0
+		sleep 0.25
+	done
+	has sinks "$SINK" && has sources "$SRC"
+}
+default_is() {	# default_is Sink|Source <name>
+	[ "$(pactl info 2>/dev/null | sed -n "s/^Default $1: //p")" = "$2" ]
+}
+
 if [ "${1:-}" = analog ]; then
-	pactl set-card-profile "$CARD" output:analog-stereo+input:analog-stereo && echo "$CARD -> analog"; exit
+	CARD=$(cards | awk 'NR == 1 { print $1 }')
+	[ -n "$CARD" ] || { echo "X-Fi not found in PipeWire (is the driver loaded? pactl list cards)"; exit 1; }
+	pactl set-card-profile "$CARD" "$ANALOG" || { echo "$CARD: the analog profile could not be selected"; exit 2; }
+	echo "$CARD -> analog"
+	exit 0
 fi
-pactl set-card-profile "$CARD" output:xfi-dsp+input:xfi-dsp-mic ||
-	{ echo "profile not available - run ./src/xfi_dsp_install.sh pipewire first"; exit 1; }
-sleep 0.5
-# a source lost while something held the device does not come back from selecting the same profile: switch for real
-if ! pactl list short sources | grep -q xfi-dsp-mic; then
+CARD=$(cards | awk '$2 == 1 { print $1; exit }')
+if [ -z "$CARD" ]; then
+	if [ -n "$(cards)" ]; then
+		echo "the X-Fi is in PipeWire, but without the X-Fi DSP profile: the DSP isn't running, or the PipeWire part is missing" \
+		     "(./src/xfi_dsp_install.sh pipewire)"
+	else
+		echo "X-Fi not found in PipeWire (is the driver loaded? pactl list cards)"
+	fi
+	exit 1
+fi
+[ "$(cards | awk '$2 == 1' | wc -l)" -gt 1 ] && echo "(more than one X-Fi with the X-Fi DSP profile: using $CARD)"
+ID=${CARD#alsa_card.}
+SINK=alsa_output.$ID.xfi-dsp		# this card's own endpoints (the mapping names of xfi-dsp-profile.conf)
+SRC=alsa_input.$ID.xfi-dsp-mic
+pactl set-card-profile "$CARD" "$DSP" || { echo "$CARD: the X-Fi DSP profile could not be selected"; exit 2; }
+if ! wait_both; then
+	# a source lost while something held the device does not come back from selecting the same profile: switch for real
 	pactl set-card-profile "$CARD" off; sleep 1
-	pactl set-card-profile "$CARD" output:xfi-dsp+input:xfi-dsp-mic; sleep 1
+	pactl set-card-profile "$CARD" "$DSP" || { echo "$CARD: the X-Fi DSP profile could not be selected again"; exit 2; }
+	wait_both || {
+		echo "$CARD -> X-Fi DSP selected, but its output/mic did not appear within ${WAIT} s:" \
+		     "output $(has sinks "$SINK" && echo "$SINK" || echo missing), mic $(has sources "$SRC" && echo "$SRC" || echo missing)"
+		exit 2
+	}
 fi
-SINK=$(pactl list short sinks | awk '/xfi-dsp/{print $2; exit}'); SRC=$(pactl list short sources | awk '/xfi-dsp-mic/ && !/monitor/{print $2; exit}')
-[ -n "$SINK" ] && pactl set-default-sink "$SINK"; [ -n "$SRC" ] && pactl set-default-source "$SRC"
-echo "$CARD -> X-Fi DSP (output: ${SINK:-?}, mic: ${SRC:-?})"
+pactl set-default-sink "$SINK" && pactl set-default-source "$SRC" && default_is Sink "$SINK" && default_is Source "$SRC" ||
+	{ echo "$CARD -> X-Fi DSP, but making $SINK / $SRC the defaults failed"; exit 2; }
+echo "$CARD -> X-Fi DSP (output: $SINK, mic: $SRC)"

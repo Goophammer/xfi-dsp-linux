@@ -23,6 +23,7 @@
 #include "ctvmem.h"
 #include "cthardware.h"
 #include "ctresource.h"
+#include "ct_chlevel.h"
 
 enum CTALSADEVS {		/* Types of alsa devices */
 	FRONT,
@@ -131,7 +132,6 @@ struct ct_atc {
 	/* Don't touch! Used for internal object. */
 	void *rsc_mgrs[NUM_RSCTYP]; /* chip resource managers */
 	void *mixer;		/* internal mixer object */
-	void *dsp_fx;		/* DSP effects subsystem (Crystalizer, CMSS-3D, Reverb) */
 	struct hw *hw;		/* chip specific hardware access object */
 	void **daios;		/* digital audio io resources */
 	void **pcm;		/* SUMs for collecting all pcm stream */
@@ -139,6 +139,7 @@ struct ct_atc {
 	void **srcimps;		/* input mappers for SRCs */
 
 	struct ct_timer *timer;
+	struct ct_chlevel chlevel;	/* DSP playback: per-channel levels (ct_chlevel.c, both chips) */
 
 #ifdef CONFIG_PM_SLEEP
 	int (*suspend)(struct ct_atc *atc);

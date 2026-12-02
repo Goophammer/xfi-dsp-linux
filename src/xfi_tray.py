@@ -6,19 +6,26 @@ It reads the controls from the card, so it shows what the loaded mode has. Nothi
 
 Run as your normal user: python3 src/xfi_tray.py   (needs PyQt6, alsa-utils, pactl)
 """
+import array
+import faulthandler
+import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import wave
 
 import cmath
 import math
 
-from PyQt6.QtCore import QPointF, QProcess, QRectF, Qt, QTimer
-from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient
+from PyQt6.QtCore import QPointF, QProcess, QRectF, QSize, Qt, QTimer
+from PyQt6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+                         QRadialGradient)
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDial, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout,
                              QMenu, QPushButton, QRadioButton, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QInputDialog, QMessageBox)
 
@@ -34,16 +41,19 @@ WUH_LEVEL = 'DSP What U Hear Level Capture Volume'	# hp: before the recorder, 0.
 LEVEL_CTL = 'DSP Mic Capture Volume'	# the mic's level, also PipeWire's input volume
 BOOST_CTL = 'DSP Mic Boost Capture Volume'	# the input chip's gain, in dB
 MASTER_CTL = 'DSP Master Playback Volume'	# the taskbar volume
-UPMIX_CTL = 'Stereo Upmix'			# not a card control: xfi_upmix.sh (stereo -> 7.1 / 5.1 in PipeWire, gamehp / ent51); shown as
-UPMIX_AMOUNT = 'Stereo Upmix Amount'		# "Stereo Envelopment" (the names stay: they're the saved settings' keys)
-UPMIX_MODE = 'Stereo Upmix Mode'		# ent51 only: Xpand or Surround (xfi_upmix.sh mode); one slider for both
-SHOW_UPMIX = True		# False hides the switch (nothing restored then); xfi_upmix.sh works either way
+SVM_CTL = 'DSP SVM Playback Switch'
+SVM_STRENGTH = 'DSP SVM Strength Playback Volume'	# 0..100 %, 100 = Creative's SVM (driver ct_svm.h; 150 only via Scout Mode)
+MON_LEVEL = 'DSP Mic Monitor Playback Volume'	# 0..80 = -40..0 dB, Windows' Microphone playback slider (driver ct_micmon.h)
+SCOUT_SVM_WAS = 'Scout Mode: SVM before'	# settings.json: SVM's state when the tray switched Scout on (put back at Scout off)
+SVM_SCOUT = 'DSP SVM Scout Mode Playback Switch'	# strength 150 + a release as fast as the attack while SVM is on (ct_svm.h)
+# the Stereo Upmix (xfi_upmix.sh: stereo -> 7.1 / 5.1 in PipeWire, for gamehp and the old ent51) is gone since 2026-11-27:
+UPMIX_KEYS = ('Stereo Upmix', 'Stereo Upmix Amount', 'Stereo Upmix Mode')	# its settings keys, dropped when the settings are read
 EQ_CTL = 'DSP EQ Preset'
 BANK_CTL = 'DSP EQ Custom Bank'			# hidden (iface CARD): the EQ bank computed here, for Bass/Treble
 TONE_ENTRIES = ('Bass -', 'Bass +', 'Treble -', 'Treble +', 'Bass + Treble +')	# old fixed entries (in firmwares of
 # 2026-11-09 only), replaced by the Bass/Treble sliders: a saved one is converted
 EQ_SETTINGS = 'EQ'				# settings.json: the EQ page (custom bands, Bass, Treble, level)
-NOT_SAVED = (LEVEL_CTL, MASTER_CTL, UPMIX_AMOUNT, UPMIX_MODE,	# PipeWire / xfi_upmix.sh (per mode) remember these
+NOT_SAVED = (LEVEL_CTL, MASTER_CTL,				# PipeWire remembers this
              'DSP Voice Effect')				# always Off after a start: no surprise voice in a call
 PORTS = {'Mic': 'xfi-dsp-mic', 'What U Hear': 'xfi-dsp-wuh'}
 EAX_CTL = 'DSP EAX Preset'		# hp: console presets and EAX 2.0 rooms on music
@@ -63,7 +73,8 @@ VOICE_TIP = {VOICE_MON: 'With Mic Monitor on you hear yourself with the effect, 
              VOICE_REC: 'Recordings, calls and Discord get your voice with the effect only, not your plain voice'}
 EAX_TIP = {EAX_REC: 'Your voice is recorded with the room: calls and Discord hear it too.\n'
                     'The card has one reverb: with \'Apply to PC audio\' on, the echo of what the PC plays is recorded too,\n'
-                    'and you hear the echo of your voice. Untick \'Apply to PC audio\' to avoid both.',
+                    'and you hear the echo of your voice (X-Fi Titanium: only while a program records the mic).\n'
+                    'Untick \'Apply to PC audio\' to avoid both.',
            EAX_REC_LEVEL: 'How strong the room is in the recording (your voice itself does not change)'}
 EAX_RAW = 'DSP EAX Custom Room'	# hidden (iface CARD): the words of an edited room, computed here
 EAX_CUSTOM = 'eax_room'		# settings.json: {'custom': bool, 'base': preset, 'room': {...}}
@@ -72,6 +83,15 @@ BR_CTL = 'DSP Bass Redirection Playback Switch'		# speaker modes (ent51): the su
 XOVER_CTL = 'DSP Crossover Frequency'	# 10..200 Hz, one state per Hz
 SUBGAIN_CTL = 'DSP Subwoofer Gain Playback Switch'
 SUBLEVEL_CTL = 'DSP Subwoofer Level Playback Volume'
+# per-channel levels (driver ct_chlevel.c, 2026-11-30): what games and players send on each channel, before the DSP;
+# 0..72 = -30..+6 dB in 0.5 dB, 60 = 0 dB. In lane order = the mode's PipeWire channels (hp all eight, ent51 the first six)
+CH_CTLS = [('DSP Channel Front Left Playback Volume', 'Front Left'), ('DSP Channel Front Right Playback Volume', 'Front Right'),
+           ('DSP Channel Center Playback Volume', 'Center'), ('DSP Channel LFE Playback Volume', 'Subwoofer (LFE)'),
+           ('DSP Channel Rear Left Playback Volume', 'Rear Left'), ('DSP Channel Rear Right Playback Volume', 'Rear Right'),
+           ('DSP Channel Side Left Playback Volume', 'Side Left'), ('DSP Channel Side Right Playback Volume', 'Side Right')]
+CH_NAMES = [n for n, _ in CH_CTLS]
+CH_ZERO = 60
+CH_LFE = 'DSP Channel LFE Playback Volume'
 
 
 SWITCH = '/usr/local/sbin/xfi-dsp-mode'	# root helper (pkexec; polkit rule from the installer: no password)
@@ -81,8 +101,25 @@ SWITCH = '/usr/local/sbin/xfi-dsp-mode'	# root helper (pkexec; polkit rule from 
 MODES = [('hp', 'Headphones/stereo (7.1 downmix)'), ('ent51', 'Entertainment, 5.1 speakers')]
 
 
+WM2_STATE = '/sys/kernel/xfi_dsp/winmode20k2'	# X-Fi Titanium (20K2), dev stage (analysis/ti20k2/daily/xfi-ti-daily.sh)
+
+
+TI_SWITCH = '/var/lib/xfi-ti/xfi-ti-daily.sh'	# the Titanium's root helper (pkexec): 'mode hp|ent51' in the running driver
+TI_FW = {'hp': '/lib/firmware/ctxfi/xfi20k2-dsp-hp.bin', 'ent51': '/lib/firmware/ctxfi/xfi20k2-dsp-ent51.bin'}
+
+
+def titanium():
+    """the card is an X-Fi Titanium (20K2) with our dev driver. Its modes switch IN the running driver (xfi-ti-daily.sh mode,
+    2026-11-29) - never the 20K1 helper (xfi-dsp-mode), which reloads the driver: a 20K2 needs a power cycle for that"""
+    return os.path.exists(WM2_STATE)
+
+
 def installed_modes():
     """the modes the tray can switch to: their firmware installed by xfi_dsp_install.sh, and the helper"""
+    if titanium():			# the install's helper (xfi-dsp-mode, polkit: no password), else the dev setup's script
+        if not (os.access(SWITCH, os.X_OK) or os.access(TI_SWITCH, os.X_OK)) or not shutil.which('pkexec'):
+            return []
+        return [(m, d) for m, d in MODES if os.path.exists(TI_FW[m])]
     if not os.access(SWITCH, os.X_OK) or not shutil.which('pkexec'):
         return []
     return [(m, d) for m, d in MODES if os.path.exists(f'/lib/firmware/ctxfi/xfi20k1-dsp-{m}.bin')]
@@ -122,13 +159,13 @@ def loaded_mode(ctls):
 # Master is the knob below the tabs, Output sits next to it.
 LAYOUT = [
     ('Master', MASTER_CTL, 'Master Volume', None),
-    ('Output', 'DSP Auto Mute Speakers Playback Switch', 'Mute speakers when headphones are plugged in', None),
+    ('Output', 'DSP Auto Mute Speakers Playback Switch', 'Mute speakers with headphones in', None),
     ('Effects', CMSS_CTL, 'CMSS-3D', CMSS_LEVEL),
     ('Effects', CMSS_MODE, 'CMSS-3D mode', None),
     ('Effects', CMSS_TYPE, 'CMSS-3D for', None),
-    ('Effects', UPMIX_CTL, 'Stereo Envelopment', UPMIX_AMOUNT),
     ('Effects', 'DSP Crystalizer Playback Switch', 'Crystalizer', 'DSP Crystalizer Level Playback Volume'),
-    ('Effects', 'DSP SVM Playback Switch', 'SVM', None),
+    ('Effects', SVM_CTL, 'SVM', SVM_STRENGTH),
+    ('Effects', SVM_SCOUT, 'Scout Mode', None),
     ('Effects', 'DSP Bass Boost Playback Switch', 'Bass Boost', ('DSP Bass Boost Level Playback Volume',
                                                                  'DSP Bass Boost Cutoff Playback Volume')),
     ('Effects', BR_CTL, 'Bass Redirection', XOVER_CTL),
@@ -151,77 +188,123 @@ LAYOUT = [
     ('Voice', VOICE_REC, 'Apply to recording', None),
     ('EQ', EQ_CTL, 'Preset', 'DSP EQ Level Playback Volume'),
     ('Microphone', LEVEL_CTL, 'Mic Level', None),
+    ('Microphone', 'DSP Mic Jack', 'Mic jack', None),		# Titanium: rear or front-panel mic
     ('Microphone', BOOST_CTL, 'Mic Boost', None),
     ('Microphone', WUH_LEVEL, 'What U Hear level', None),
-    ('Microphone', 'DSP Mic Monitor Playback Switch', 'Mic Monitor', None),
+    ('Microphone', 'DSP Mic Monitor Playback Switch', 'Mic Monitor', MON_LEVEL),
     ('Microphone', 'DSP EAX Playback Volume', 'EAX', None),
     ('Microphone', 'DSP Mic Environment Playback Volume', 'Mic FX', None),
 ]
-TABS = ['Effects', 'EAX', 'EQ', 'Microphone', 'Voice']
-BESIDE = {UPMIX_CTL: 'DSP CMSS-3D Playback Switch', 'DSP EAX Mic Playback Switch': 'DSP EAX Audio Playback Switch', VOICE_REC: VOICE_MON}	# switches shown on the same row as another, to its right
+LAYOUT += [('Channels', n, l, None) for n, l in CH_CTLS]
+TABS = ['Effects', 'EAX', 'EQ', 'Channels', 'Microphone', 'Voice']
+# the controls that start a card on a tab page (an effect's switch, or a group's first control); the rest join the card above
+CARD_HEADS = {CMSS_CTL, 'DSP Crystalizer Playback Switch', 'DSP SVM Playback Switch', 'DSP Bass Boost Playback Switch', BR_CTL,
+              EAX_SWITCH, VOICE_CTL, 'DSP Mic Monitor Playback Switch', SOURCE_CTL}
+BESIDE = {'DSP EAX Mic Playback Switch': 'DSP EAX Audio Playback Switch', VOICE_REC: VOICE_MON}	# switches shown on the same row as another, to its right
 SUB_LABEL = {CMSS_LEVEL: 'Front', EAX_LEVEL: 'EAX level', EAX_REC_LEVEL: 'Recording level',
-             'DSP Bass Boost Cutoff Playback Volume': 'Cutoff', UPMIX_AMOUNT: 'Envelopment', XOVER_CTL: 'Crossover Frequency'}	# a control's sliders: 'Level' unless named here
+             'DSP Bass Boost Cutoff Playback Volume': 'Cutoff', XOVER_CTL: 'Crossover Frequency',
+             'DSP SVM Strength Playback Volume': 'Strength'}	# a control's sliders: 'Level' unless named here
 
 
 def subs(level):
     """the sliders that belong to a LAYOUT control: none, one, or a tuple"""
     return () if not level else (level,) if isinstance(level, str) else level
 
-# The X-Fi look: dark navy glass with glowing cyan edges (drawn by Qt, no images)
+# The X-Fi look, calmer since 2026-11-30 (user: the electric blue was 'a bit too harsh on the eyes'): deep slate, thin
+# low-contrast borders, a muted sky-blue accent, glow only on the active tab and the volume ring. ONE palette for the style
+# sheet (@role@ below) and the painted parts (knob, meters, header, CMSS-3D test, EQ curve) - analysis/tray/mockup.py 'soft'.
+XFI = dict(accent='#8cc8de', accent_lo='#3d7ea3', accent_mid='#6fb3cf', fill_hi='#79bdd8', text='#dde6ef', label='#b4c3d2',
+           muted='#7d90a4', dim='#5d6e80', edge='#2b3c51', ctl='#1a2535', ctl_edge='#34495f', hover='#4f6f8f', track='#263a52',
+           groove='#0d141e', groove_edge='#2a3d55', panel_a='#18222f', panel_b='#141d29', panel_c='#111925', win_a='#0e141d',
+           win_b='#131b26', tab_a='#18222f', tab_b='#151e2a', tab_on_a='#2b587a', tab_on_b='#224763', tab_text='#a7b9cb',
+           pill='#1b2737', pill_edge='#2f4458', menu='#18222f', knob_a='#f2f5f8', knob_b='#b3bec9', knob_c='#66737f',
+           knob_edge='#c3d4e2', led='#55d68c', amber='#e2ae55', coral='#d96a5f', meter='#5fb3cf', close_hover='#b3433a')
+
+
+def xc(role, alpha=None):
+    c = QColor(XFI[role])
+    if alpha is not None:
+        c.setAlpha(alpha)
+    return c
+
+
 STYLE = '''
-QWidget#Panel { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #050b1c, stop:1 #0a1630);
-    border: 1px solid #1c8fe8; }
-QLabel#Title { color: #6fe3ff; font-weight: bold; letter-spacing: 1px; }
-QPushButton { border: 1px solid #3fa9f5; border-radius: 6px; padding: 4px 10px; background: #0a2350; color: #d8f1ff; }
-QPushButton:hover { border-color: #6fe3ff; }
-QPushButton:checked { background: #1d8fe0; }
-QPushButton:disabled { color: #4d6a85; border-color: #1c5f9e; }
-QPushButton#Close { border: none; border-radius: 4px; color: #8fb8d8; font-size: 13pt; padding: 0px 8px; background: transparent; }
-QPushButton#Close:hover { color: #ffffff; background: #c4161c; }
-QWidget { color: #bfe6ff; font-size: 10pt; }
-QFrame#Glass { border: 2px solid #1c8fe8; border-radius: 12px;
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #0d2a5c, stop:0.5 #08193b, stop:1 #061230); }
-QLabel#PageTitle { color: #6fe3ff; font-size: 12pt; font-weight: bold; letter-spacing: 1px; }
-QLabel#Status { color: #8fb8d8; }
-QLabel#KnobValue { color: #6fe3ff; font-weight: bold; }
-QPushButton[tab="true"] { color: #9fd8ff; font-weight: bold; text-align: left; padding: 10px 14px; min-width: 120px;
-    border: 1px solid #2a6fb8; border-radius: 9px;
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #0f2d63, stop:1 #091b40); }
-QPushButton[tab="true"]:hover { border-color: #4fb8ff; }
-QPushButton[tab="true"]:checked { color: #ffffff; border: 2px solid #6fe3ff;
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1d9cf0, stop:1 #0b4f9a); }
-QCheckBox, QRadioButton { spacing: 8px; }
-QCheckBox::indicator, QRadioButton::indicator { width: 14px; height: 14px; border: 1px solid #3fa9f5; background: #061230; }
-QCheckBox::indicator { border-radius: 3px; }
-QRadioButton::indicator { border-radius: 8px; }
-QCheckBox::indicator:checked, QRadioButton::indicator:checked {
-    background: qradialgradient(cx:0.5, cy:0.5, radius:0.6, fx:0.5, fy:0.5, stop:0 #ffffff, stop:0.45 #6fe3ff, stop:1 #1c8fe8); }
-QCheckBox:disabled, QLabel:disabled { color: #4d6a85; }
-QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: #04102a; border: 1px solid #1c5f9e; }
-QSlider::sub-page:horizontal { border-radius: 3px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0b5fb0, stop:1 #4fd4ff); }
-QSlider::handle:horizontal { width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; border: 1px solid #9feaff;
-    background: qradialgradient(cx:0.4, cy:0.35, radius:0.7, fx:0.4, fy:0.35, stop:0 #ffffff, stop:0.5 #b8c8d8, stop:1 #6a7c90); }
-QSlider::handle:horizontal:disabled { border-color: #3a5470; }
-QSlider::groove:vertical { width: 6px; border-radius: 3px; background: #04102a; border: 1px solid #1c5f9e; }
-QSlider::add-page:vertical { border-radius: 3px; background: qlineargradient(x1:0, y1:1, x2:0, y2:0, stop:0 #0b5fb0, stop:1 #4fd4ff); }
-QSlider::handle:vertical { width: 16px; height: 16px; margin: 0 -6px; border-radius: 8px; border: 1px solid #9feaff;
-    background: qradialgradient(cx:0.4, cy:0.35, radius:0.7, fx:0.4, fy:0.35, stop:0 #ffffff, stop:0.5 #b8c8d8, stop:1 #6a7c90); }
-QComboBox { border: 1px solid #3fa9f5; border-radius: 6px; padding: 4px 8px; background: #0a2350; color: #d8f1ff; min-width: 160px; }
+QWidget#Panel { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @win_a@, stop:1 @win_b@); border: 1px solid @edge@; }
+QWidget { color: @text@; font-size: 10pt; }
+QPushButton { border: 1px solid @ctl_edge@; border-radius: 6px; padding: 4px 9px; background: @ctl@; color: @text@; }
+QPushButton:hover { border-color: @accent_mid@; }
+QPushButton:checked { background: @tab_on_a@; }
+QPushButton:disabled { color: @dim@; border-color: @edge@; }
+QPushButton#Close { border: none; border-radius: 4px; color: @muted@; font-size: 13pt; padding: 0px 8px; background: transparent; }
+QPushButton#Close:hover { color: #ffffff; background: @close_hover@; }
+QFrame#Glass { border: 1px solid @edge@; border-radius: 12px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @panel_a@, stop:0.5 @panel_b@, stop:1 @panel_c@); }
+QFrame#Card { border: 1px solid rgba(150, 180, 210, 34); border-radius: 10px; background: rgba(255, 255, 255, 7); }
+QLabel#PageTitle { color: @accent@; font-size: 13pt; font-weight: bold; letter-spacing: 1.5px; }
+QLabel#BoxTitle { color: @accent@; font-size: 11pt; font-weight: bold; letter-spacing: 1.5px; }
+QLabel#KnobTitle { color: @label@; font-weight: bold; letter-spacing: 1.2px; }
+QLabel#Status, QLabel#Hint { color: @muted@; }
+QLabel#Hint { font-size: 9pt; }
+QLabel#KnobValue { color: @accent@; font-weight: bold; }
+QLabel#Value { color: @accent@; font-weight: bold; background: @pill@; border: 1px solid @pill_edge@; border-radius: 10px;
+    padding: 1px 8px; }
+QLabel#Value:disabled { color: @dim@; border-color: @edge@; }
+QCheckBox#CardTitle { font-weight: bold; font-size: 10.5pt; }
+QPushButton[tab="true"] { color: @tab_text@; font-weight: bold; text-align: left; padding: 9px 12px; min-width: 128px;
+    border: 1px solid @edge@; border-radius: 9px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @tab_a@, stop:1 @tab_b@); }
+QPushButton[tab="true"]:hover { border-color: @hover@; }
+QPushButton[tab="true"]:checked { color: #ffffff; border: 1px solid @accent_mid@;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @tab_on_a@, stop:1 @tab_on_b@); }
+QCheckBox, QRadioButton { spacing: 9px; }
+QCheckBox::indicator { width: 38px; height: 20px; image: url(@TOFF@); }
+QCheckBox::indicator:checked { image: url(@TON@); }
+QCheckBox::indicator:disabled { image: url(@TOFFD@); }
+QCheckBox::indicator:checked:disabled { image: url(@TOND@); }
+QRadioButton::indicator { width: 14px; height: 14px; border: 1px solid @hover@; border-radius: 8px; background: @groove@; }
+QRadioButton::indicator:checked {
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.6, fx:0.5, fy:0.5, stop:0 #ffffff, stop:0.45 @accent@, stop:1 @accent_lo@); }
+QCheckBox:disabled, QLabel:disabled, QRadioButton:disabled { color: @dim@; }
+QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: @groove@; border: 1px solid @groove_edge@; }
+QSlider::sub-page:horizontal { border-radius: 3px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @accent_lo@, stop:1 @fill_hi@); }
+QSlider::sub-page:horizontal:disabled { background: @track@; }
+QSlider::handle:horizontal { width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; border: 1px solid @knob_edge@;
+    background: qradialgradient(cx:0.4, cy:0.35, radius:0.7, fx:0.4, fy:0.35, stop:0 #ffffff, stop:0.55 @knob_b@, stop:1 @knob_c@); }
+QSlider::handle:horizontal:disabled { border-color: @ctl_edge@; }
+QSlider::groove:vertical { width: 6px; border-radius: 3px; background: @groove@; border: 1px solid @groove_edge@; }
+QSlider::add-page:vertical { border-radius: 3px; background: qlineargradient(x1:0, y1:1, x2:0, y2:0, stop:0 @accent_lo@, stop:1 @fill_hi@); }
+QSlider::handle:vertical { width: 16px; height: 16px; margin: 0 -6px; border-radius: 8px; border: 1px solid @knob_edge@;
+    background: qradialgradient(cx:0.4, cy:0.35, radius:0.7, fx:0.4, fy:0.35, stop:0 #ffffff, stop:0.55 @knob_b@, stop:1 @knob_c@); }
+QComboBox { border: 1px solid @ctl_edge@; border-radius: 6px; padding: 4px 8px; background: @ctl@; color: @text@; min-width: 150px; }
+QComboBox:hover { border-color: @accent_mid@; }
+QComboBox:disabled { color: @dim@; border-color: @edge@; background: @panel_b@; }
 QComboBox::drop-down { border: none; width: 22px; }
 QComboBox::down-arrow { image: url(@ARROW@); width: 10px; height: 6px; }
-QComboBox QAbstractItemView { background: #0a1f4a; color: #d8f1ff; selection-background-color: #1d8fe0; border: 1px solid #3fa9f5; }
-QToolTip { background: #0a1f4a; color: #d8f1ff; border: 1px solid #3fa9f5; }
+QComboBox QAbstractItemView { background: @menu@; color: @text@; selection-background-color: @tab_on_a@; border: 1px solid @ctl_edge@; }
+QToolTip { background: @menu@; color: @text@; border: 1px solid @ctl_edge@; }
 '''
 
-# The default: the same layout in the desktop theme's own colours (accent = the theme's highlight); native checkboxes
-# and sliders. The tray menu's 'Use system colors' unticked = STYLE, the X-Fi look (settings.json "theme": "xfi").
+# The default: the same layout in the desktop theme's own colours (accent = the theme's highlight), its own sliders and the
+# switches drawn in its highlight colour. The tray menu's 'Use system colors' unticked = STYLE, the X-Fi look
+# (settings.json "theme": "xfi").
 STYLE_SYSTEM = '''
 QWidget#Panel { border: 1px solid palette(mid); }
 QFrame#Glass { border: 1px solid palette(mid); border-radius: 10px; background: palette(base); }
-QLabel#PageTitle { color: palette(highlight); font-size: 12pt; font-weight: bold; letter-spacing: 1px; }
-QLabel#Title { font-weight: bold; }
+QFrame#Card { border: 1px solid palette(midlight); border-radius: 10px; background: palette(alternate-base); }
+QLabel#PageTitle { color: palette(highlight); font-size: 13pt; font-weight: bold; letter-spacing: 1.5px; }
+QLabel#BoxTitle { color: palette(highlight); font-size: 11pt; font-weight: bold; letter-spacing: 1.5px; }
+QLabel#KnobTitle { font-weight: bold; letter-spacing: 1.2px; }
+QLabel#Hint { font-size: 9pt; }
 QLabel#KnobValue { color: palette(highlight); font-weight: bold; }
-QPushButton[tab="true"] { font-weight: bold; text-align: left; padding: 10px 14px; min-width: 120px;
+QLabel#Value { color: palette(highlight); font-weight: bold; border: 1px solid palette(mid); border-radius: 10px; padding: 1px 8px; }
+QLabel#Value:disabled { color: palette(mid); }	/* a locked slider's value greys with it, as in the X-Fi theme */
+QCheckBox#CardTitle { font-weight: bold; font-size: 10.5pt; }
+QCheckBox { spacing: 9px; }
+QCheckBox::indicator { width: 38px; height: 20px; image: url(@TOFF@); }
+QCheckBox::indicator:checked { image: url(@TON@); }
+QCheckBox::indicator:disabled { image: url(@TOFFD@); }
+QCheckBox::indicator:checked:disabled { image: url(@TOND@); }
+QPushButton[tab="true"] { font-weight: bold; text-align: left; padding: 9px 12px; min-width: 128px;
     border: 1px solid palette(mid); border-radius: 8px; background: palette(button); color: palette(button-text); }
 QPushButton[tab="true"]:hover { border-color: palette(highlight); }
 QPushButton[tab="true"]:checked { background: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }
@@ -248,7 +331,7 @@ class Knob(QDial):
         f = (self.value() - self.minimum()) / span if span else 0
         # the ring: dim track, lit part up to the level (270 degrees, from bottom left round to bottom right)
         pal = self.palette()
-        track, lit = (pal.mid().color(), pal.highlight().color()) if self.system else (QColor('#0f2a55'), QColor('#4fd4ff'))
+        track, lit = (pal.mid().color(), pal.highlight().color()) if self.system else (xc('track'), xc('fill_hi'))
         p.setPen(QPen(track, 5, cap=Qt.PenCapStyle.RoundCap))
         p.drawArc(r, -45 * 16, 270 * 16)
         p.setPen(QPen(lit if self.isEnabled() else track, 5, cap=Qt.PenCapStyle.RoundCap))
@@ -256,9 +339,9 @@ class Knob(QDial):
         # the metal cap
         k = r.adjusted(9, 9, -9, -9)
         g = QRadialGradient(QPointF(k.left() + k.width() * 0.35, k.top() + k.height() * 0.3), k.width() * 0.8)
-        g.setColorAt(0, QColor('#f4f8fc'))
-        g.setColorAt(0.55, QColor('#aab7c6'))
-        g.setColorAt(1, QColor('#56657a'))
+        g.setColorAt(0, xc('knob_a'))
+        g.setColorAt(0.55, xc('knob_b'))
+        g.setColorAt(1, xc('knob_c'))
         p.setPen(QPen(QColor('#1c2a3c'), 1.5))
         p.setBrush(g)
         p.drawEllipse(k)
@@ -266,27 +349,401 @@ class Knob(QDial):
         a = math.radians(225 - 270 * f)
         d = k.width() / 2 - 9
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(pal.highlight().color() if self.system else QColor('#1c8fe8'))
+        p.setBrush(pal.highlight().color() if self.system else xc('accent_lo'))
         p.drawEllipse(QPointF(c.x() + d * math.cos(a), c.y() - d * math.sin(a)), 4, 4)
         p.end()
 
 
-def arrow_file():
-    """the dropdown arrow as a small image (style sheets can only show arrows from files)"""
-    path = os.path.expanduser('~/.cache/xfi-dsp/arrow.png')
+def cache_file(name):
+    d = os.path.expanduser('~/.cache/xfi-dsp')
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, name)
+
+
+def arrow_file(color=None):
+    """the dropdown arrow as a small image (style sheets can only show arrows from files), in the theme's accent"""
+    color = color or XFI['accent']
+    path = cache_file(f'arrow-{color.lstrip("#")}.png')
     if not os.path.exists(path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
         pm = QPixmap(20, 12)
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor('#6fe3ff'))
+        p.setBrush(QColor(color))
         p.drawPolygon(QPolygonF([QPointF(1, 1), QPointF(19, 1), QPointF(10, 11)]))
         p.end()
         pm.save(path)
     return path
 
+
+def toggle_files(on_a, on_b, on_edge, off_bg, off_edge, knob_a='#ffffff', knob_b='#a9b6c3', knob_edge='#d6e2ec'):
+    """the on/off switch images for every QCheckBox (style sheets take indicators only from files): off, on, and both
+    disabled, each at 1x and @2x (Qt picks that on HiDPI screens); cached by their colours"""
+    key = hashlib.md5('|'.join((on_a, on_b, on_edge, off_bg, off_edge, knob_a, knob_b, knob_edge)).encode()).hexdigest()[:10]
+    paths = {}
+    for state in ('off', 'on', 'offd', 'ond'):
+        base = cache_file(f'toggle-{key}-{state}')
+        on = state.startswith('on')
+        for scale, suffix in ((1, ''), (2, '@2x')):
+            path = base + suffix + '.png'
+            if os.path.exists(path):
+                continue
+            pm = QPixmap(38 * scale, 20 * scale)
+            pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.scale(scale, scale)
+            if state.endswith('d'):
+                p.setOpacity(0.4)
+            r = QRectF(0.5, 0.5, 37, 19)
+            if on:
+                g = QLinearGradient(r.topLeft(), r.topRight())
+                g.setColorAt(0, QColor(on_a))
+                g.setColorAt(1, QColor(on_b))
+                p.setBrush(g)
+                p.setPen(QPen(QColor(on_edge), 1))
+            else:
+                p.setBrush(QColor(off_bg))
+                p.setPen(QPen(QColor(off_edge), 1))
+            p.drawRoundedRect(r, 9.5, 9.5)
+            c = QPointF(28 if on else 10, 10)
+            g = QRadialGradient(QPointF(c.x() - 2, c.y() - 3), 9)
+            g.setColorAt(0, QColor(knob_a))
+            g.setColorAt(1, QColor(knob_b))
+            p.setBrush(g)
+            p.setPen(QPen(QColor(knob_edge), 0.8))
+            p.drawEllipse(c, 7.5, 7.5)
+            p.end()
+            pm.save(path)
+        paths[state] = base + '.png'
+    return paths
+
+
+def tab_icon(name, off, on):
+    """a tab's icon, drawn (no image files): its colour when the tab is not chosen, and when it is"""
+    icon = QIcon()
+    for color, state in ((off, QIcon.State.Off), (on, QIcon.State.On)):
+        pm = QPixmap(48, 48)
+        pm.fill(Qt.GlobalColor.transparent)
+        pm.setDevicePixelRatio(2)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(12, 12)
+        p.scale(0.9, 0.9)
+        col = QColor(color)
+        p.setPen(QPen(col, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if name == 'Effects':				# sparkles
+            def star(x, y, r):
+                path = QPainterPath()
+                path.moveTo(x, y - r)
+                for k in range(4):
+                    a = math.pi / 2 * (k + 1)
+                    path.quadTo(x, y, x + r * math.sin(a), y - r * math.cos(a))
+                path.closeSubpath()
+                return path
+            p.setBrush(col)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawPath(star(-2, 1, 8))
+            p.drawPath(star(7, -6, 4))
+        elif name == 'EAX':				# a source in a room
+            p.setBrush(col)
+            p.drawEllipse(QPointF(-6, 0), 2.2, 2.2)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for r in (5, 9, 13):
+                p.drawArc(QRectF(-6 - r, -r, 2 * r, 2 * r), -50 * 16, 100 * 16)
+        elif name == 'EQ':				# three faders
+            for x, k in ((-6, 3), (0, -4), (6, 1)):
+                p.drawLine(QPointF(x, -8), QPointF(x, 8))
+                p.setBrush(col)
+                p.drawEllipse(QPointF(x, k), 2.4, 2.4)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+        elif name == 'Channels':			# a listener with speakers round
+            p.drawEllipse(QPointF(0, 0), 3.2, 3.2)
+            p.setBrush(col)
+            for a in (-150, -90, -30, 30, 90, 150):
+                r = math.radians(a - 90)
+                p.drawEllipse(QPointF(9 * math.cos(r), 9 * math.sin(r)), 1.7, 1.7)
+        elif name == 'Microphone':
+            p.drawRoundedRect(QRectF(-3.5, -9, 7, 11), 3.5, 3.5)
+            p.drawArc(QRectF(-7, -6, 14, 12), 200 * 16, 140 * 16)
+            p.drawLine(QPointF(0, 6), QPointF(0, 9))
+            p.drawLine(QPointF(-4, 9), QPointF(4, 9))
+        elif name == 'Voice':				# a waveform
+            path = QPainterPath()
+            path.moveTo(-9, 0)
+            for i, h in enumerate((2, 6, 9, 4, 7, 3, 1)):
+                path.lineTo(-9 + 3 * i, -h if i % 2 else h)
+            path.lineTo(9, 0)
+            p.drawPath(path)
+        p.end()
+        icon.addPixmap(pm, QIcon.Mode.Normal, state)
+    return icon
+
+
+
+# ---- the header and the output meter (2026-11-30) ----------------------------------------------------------------------
+MODE_BADGE = {'hp': 'HEADPHONES · 7.1', 'ent51': '5.1 SPEAKERS', 'gamehp': 'GAME · 7.1', 'ent': 'STEREO SPEAKERS'}
+CH_SHORT = {'front-left': 'FL', 'front-right': 'FR', 'front-center': 'C', 'lfe': 'LFE', 'rear-left': 'RL', 'rear-right': 'RR',
+            'side-left': 'SL', 'side-right': 'SR', 'left': 'L', 'right': 'R'}
+
+
+def card_model():
+    """the X-Fi's name for the header, from its PCI ids (the tested boards by name, others by the kernel's model code)"""
+    for d in sorted(os.listdir('/sys/bus/pci/devices')):
+        def rd(f):
+            try:
+                with open(f'/sys/bus/pci/devices/{d}/{f}') as fh:
+                    return int(fh.read().strip(), 16)
+            except (OSError, ValueError):
+                return -1
+        if rd('vendor') != 0x1102:
+            continue
+        dev, sub, rev = rd('device'), rd('subsystem_device'), rd('revision')
+        if dev == 0x000b:
+            if sub == 0x0043:
+                return {3: 'TITANIUM FATAL1TY CHAMPION', 4: 'TITANIUM FATAL1TY PROFESSIONAL'}.get(rev, 'TITANIUM FATAL1TY')
+            return 'TITANIUM'
+        if dev == 0x0005:
+            return 'XTREMEGAMER' if sub in (0x0029, 0x0031) else {0x0021: 'SB046X', 0x0022: 'SB055X', 0x002f: 'SB055X'}.get(sub, '')
+    return ''
+
+
+class Wordmark(QWidget):
+    """'X-Fi' and the card's name, at the top left"""
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.model = card_model()
+        self.word = QFont(self.font())
+        self.word.setPointSizeF(16)
+        self.word.setBold(True)
+        self.word.setItalic(True)
+        self.small = QFont(self.font())
+        self.small.setPointSizeF(8.5)
+        self.small.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2.2)
+        self.lead = QFontMetrics(self.word).horizontalAdvance('X-Fi') + 18
+        self.setFixedSize(self.lead + QFontMetrics(self.small).horizontalAdvance(self.model) + 12, 36)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        system = self.panel.system
+        pal = self.palette()
+        path = QPainterPath()
+        path.addText(QPointF(4, 26), self.word, 'X-Fi')
+        hi = pal.highlight().color() if system else xc('accent')
+        if not system:				# a faint glow, as the old look's, much softer
+            for w, a in ((6, 12), (3, 24)):
+                p.setPen(QPen(xc('fill_hi', a), w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.drawPath(path)
+        g = QLinearGradient(QPointF(0, 8), QPointF(0, 28))
+        g.setColorAt(0, pal.text().color() if system else QColor('#ffffff'))
+        g.setColorAt(1, hi)
+        p.fillPath(path, g)
+        p.setFont(self.small)
+        muted = QColor(pal.text().color()) if system else xc('muted')
+        if system:
+            muted.setAlpha(150)
+        p.setPen(muted)
+        p.drawText(QPointF(self.lead, 24), self.model)
+        p.end()
+
+
+class StatusBadge(QWidget):
+    """the running mode as a badge and the DSP's state as a light, at the top right"""
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.setFixedSize(250, 36)
+
+    def state(self):
+        pn = self.panel
+        if pn.switching:
+            return 'switching', 'amber'
+        if pn.ctls:
+            return 'running', 'led'
+        return {'loading': ('starting', 'amber'), 'failed': ('failed', 'coral')}.get(pn.state, ('off', 'dim'))
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pn, pal = self.panel, self.palette()
+        word, role = self.state()
+        led = xc(role)
+        f = QFont(self.font())
+        f.setPointSizeF(9)
+        p.setFont(f)
+        ww = p.fontMetrics().horizontalAdvance(word)
+        lx, ly = self.width() - ww - 14, 18
+        g = QRadialGradient(QPointF(lx, ly), 10)
+        g.setColorAt(0, QColor(led.red(), led.green(), led.blue(), 110))
+        g.setColorAt(1, QColor(led.red(), led.green(), led.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(g)
+        p.drawEllipse(QPointF(lx, ly), 10, 10)
+        p.setBrush(led)
+        p.drawEllipse(QPointF(lx, ly), 4.2, 4.2)
+        p.setPen(pal.text().color() if pn.system else led.lighter(130) if role != 'dim' else xc('muted'))
+        p.drawText(QPointF(lx + 10, ly + 4.5), word)
+        text = MODE_BADGE.get(pn.mode, (pn.mode or '').upper()) if (pn.ctls or pn.layout_key) and pn.mode else ''
+        if text:
+            f.setPointSizeF(8)
+            f.setBold(True)
+            f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.2)
+            p.setFont(f)
+            tw = p.fontMetrics().horizontalAdvance(text)
+            r = QRectF(lx - 18 - tw - 22, 7, tw + 22, 22)
+            hi = pal.highlight().color() if pn.system else xc('accent')
+            edge, fill = QColor(hi), QColor(hi)
+            edge.setAlpha(120)
+            fill.setAlpha(30)
+            p.setPen(QPen(edge, 1))
+            p.setBrush(fill)
+            p.drawRoundedRect(r, 11, 11)
+            p.setPen(hi)
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+        p.end()
+
+
+class MeterBank(QWidget):
+    """one segment meter per channel of the X-Fi DSP output, with peak markers: what the apps send, live (LevelMonitor)"""
+    SEGS, RANGE = 18, 54.0			# segments, dB shown
+
+    def __init__(self, panel, names):
+        super().__init__()
+        self.panel = panel
+        self.names = names
+        self.level = [-90.0] * len(names)
+        self.peak = [-90.0] * len(names)
+        self.setFixedSize(max(48, 19 * len(names) + 10), 122)
+        self.setToolTip("What each channel of the X-Fi output carries, live - with your channel levels, before the card's effects")
+
+    def set_levels(self, level, peak):
+        self.level, self.peak = level, peak
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        system = self.panel.system
+        lo = self.palette().highlight().color() if system else xc('meter')
+        mid, hi = xc('amber'), xc('coral')
+        h = self.height() - 18
+        sh = h / self.SEGS
+        f = QFont(self.font())
+        f.setPointSizeF(7.5)
+        f.setBold(True)
+        p.setFont(f)
+        for i, n in enumerate(self.names):
+            x = 5 + i * 19
+            lit = max(0, min(self.SEGS, round((self.level[i] + self.RANGE) / self.RANGE * self.SEGS)))
+            p.setPen(Qt.PenStyle.NoPen)
+            for k in range(self.SEGS):
+                c = QColor(hi if k >= self.SEGS - 2 else mid if k >= self.SEGS - 5 else lo)
+                c.setAlpha(255 if k < lit else (40 if system else 26))
+                p.setBrush(c)
+                p.drawRoundedRect(QRectF(x, h - (k + 1) * sh + 1, 10, sh - 2), 1.5, 1.5)
+            if self.peak[i] > -self.RANGE:
+                k = max(0, min(self.SEGS - 1, round((self.peak[i] + self.RANGE) / self.RANGE * self.SEGS) - 1))
+                p.setBrush(self.palette().text().color() if system else QColor('#e8eef4'))
+                p.drawRect(QRectF(x, h - (k + 1) * sh + 1, 10, 2))
+            p.setPen(self.palette().text().color() if system else xc('muted'))
+            p.drawText(QRectF(x - 9, h + 3, 28, 13), Qt.AlignmentFlag.AlignCenter, n)
+        p.end()
+
+
+class LevelMonitor:
+    """peak levels of what the apps send to the X-Fi DSP output, per channel, for the MeterBank - only while the panel is
+    open: parec on the output's monitor at a low rate (12 kHz, 16 bit: a few kB per tick)"""
+    RATE = 12000
+
+    def __init__(self, panel):
+        self.panel = panel
+        self.proc = None
+        self.ch = 0
+        self.buf = b''
+        self.timer = QTimer(panel, interval=50)
+        self.timer.timeout.connect(self.tick)
+
+    def start(self):
+        if self.proc is not None or not shutil.which('parec') or self.panel.bank is None:
+            return
+        sink, ch = xfi_sink(channels=True)
+        if not sink or ch < 1:
+            return
+        self.ch = ch
+        self.buf = b''
+        self.peaks = [0] * ch
+        self.level = [-90.0] * ch
+        self.peak = [-90.0] * ch
+        self.hold = [0] * ch
+        self.proc = QProcess(self.panel)
+        self.proc.readyReadStandardOutput.connect(self.read)
+        self.proc.finished.connect(self.ended)
+        args = ['--device=' + sink + '.monitor', '--format=s16le', f'--rate={self.RATE}', f'--channels={ch}', '--latency-msec=40',
+                '--raw', '--client-name=X-Fi DSP meter']
+        cmap = OUT_MAP.get(self.panel.mode or '')
+        if cmap and len(cmap.split(',')) == ch:	# the output's own order: without it parec asks for its default 8-channel
+            args.append('--channel-map=' + cmap)	# positions, which PipeWire mixes to silence (2026-11-30, measured)
+        self.proc.start('parec', args)
+        self.timer.start()
+
+    def ended(self, *_):
+        self.proc = None
+        self.timer.stop()
+
+    def stop(self):
+        p, self.proc = self.proc, None
+        self.timer.stop()
+        if p is not None:
+            p.blockSignals(True)
+            p.kill()
+            p.waitForFinished(500)
+            p.deleteLater()
+        bank = self.panel.bank
+        if bank is not None:
+            bank.set_levels([-90.0] * len(bank.names), [-90.0] * len(bank.names))
+
+    def read(self):
+        if self.proc is None:
+            return
+        data = self.buf + bytes(self.proc.readAllStandardOutput())
+        fb = 2 * self.ch
+        n = len(data) // fb * fb
+        self.buf = data[n:]
+        if not n:
+            return
+        a = array.array('h')
+        a.frombytes(data[:n])
+        for k in range(self.ch):
+            s = a[k::self.ch]
+            v = max(max(s), -min(s))
+            if v > self.peaks[k]:
+                self.peaks[k] = v
+
+    def tick(self):
+        bank = self.panel.bank
+        if bank is None:
+            return
+        for k in range(self.ch):
+            db = 20 * math.log10(self.peaks[k] / 32768) if self.peaks[k] else -90.0
+            self.peaks[k] = 0
+            if db > -90.0 and k < len(CH_NAMES):	# + this channel's level (the driver's ct_chlevel,
+                w = self.panel.widgets.get(CH_NAMES[k])			# after PipeWire: the monitor can't see it)
+                v = w.value() if w is not None else (self.panel.ctls.get(CH_NAMES[k]) or {}).get('value')
+                if v is not None:
+                    db += (v - CH_ZERO) / 2
+            self.level[k] = max(db, self.level[k] - 1.5)		# fast up, ~30 dB/s down
+            if db >= self.peak[k]:
+                self.peak[k], self.hold[k] = db, 30			# the peak mark holds 1.5 s, then falls
+            elif self.hold[k]:
+                self.hold[k] -= 1
+            else:
+                self.peak[k] -= 1.5
+        n = len(bank.names)
+        bank.set_levels((self.level + [-90.0] * n)[:n], (self.peak + [-90.0] * n)[:n])
 
 def glass():
     f = QFrame()
@@ -366,14 +823,18 @@ def run(*cmd):
         return None
 
 
+CTL_IFACE = {}		# name -> its iface as the driver registered it (parse_contents): write_control uses it
+
+
 def parse_contents(text):
-    """`amixer contents` -> {name: {'type', 'value', 'min', 'max', 'items'}}"""
+    """`amixer contents` -> {name: {'type', 'value', 'min', 'max', 'items'}}; also notes each control's iface"""
     out, cur = {}, None
     for line in text.splitlines():
-        m = re.match(r"numid=\d+,iface=\w+,name='(.*)'", line)
+        m = re.match(r"numid=\d+,iface=(\w+),name='(.*)'", line)
         if m:
             cur = {'type': None, 'value': None, 'min': 0, 'max': 0, 'items': [], 'count': 1}
-            out[m.group(1)] = cur
+            out[m.group(2)] = cur
+            CTL_IFACE[m.group(2)] = m.group(1)
         elif cur is None:
             continue
         elif line.startswith('  ; type='):
@@ -405,20 +866,26 @@ def xfi_sink(channels=False):
     return (None, 0) if channels else None
 
 
-def upmix_script():
-    """Stereo Upmix: next to this file (the package's src/), or installed"""
-    for p in (os.path.join(os.path.dirname(os.path.realpath(__file__)), 'xfi_upmix.sh'), '/usr/local/bin/xfi-upmix'):
-        if os.access(p, os.X_OK):
-            return p
-    return None
-
-
 WM_STATE = '/sys/kernel/xfi_dsp/winmode'	# the driver's own word: idle, loading, running, failed
 STATE_TEXT = {'loading': 'The X-Fi DSP is starting...',
-              'failed': 'The X-Fi DSP failed to start (journalctl -b -u xfi-dsp.service)'}
+              'failed': 'The X-Fi DSP failed to start (journalctl -b -u xfi-dsp.service, Titanium: -u xfi-ti-dev.service)'}
 
 
 def dsp_state():
+    if titanium():			# ct_wm20k2.c's message: '[running] ...' while loading, 'done: ...; stream on ...' when up
+        try:
+            t = open(WM2_STATE).read().strip()
+        except OSError:
+            return 'not loaded'
+        if t.startswith('[running]') or t.startswith('suspended'):
+            return 'loading'
+        if 'did NOT start' in t or 'FAILED' in t:	# loaded, but the playback converter does not run (2026-11-29)
+            return 'failed'
+        if t.startswith(('done:', 'stream on', 'tone')):
+            return 'running'
+        if any(w in t for w in ('ABORTED', 'FAILED', 'did NOT', 'not found', 'did not', 'damaged', 'bad opcode')):
+            return 'failed'
+        return 'idle'
     try:
         with open(WM_STATE) as f:
             return (f.read().split() or ['idle'])[0].rstrip(':')
@@ -428,21 +895,23 @@ def dsp_state():
 
 BASS_LEVEL = 'DSP Bass Boost Level Playback Volume'
 BASS_CUTOFF = 'DSP Bass Boost Cutoff Playback Volume'
+CRYST_LEVEL = 'DSP Crystalizer Level Playback Volume'	# 0..100 = Creative's steps, 101..150 ours (hp recipe; ent51: 0..95)
 MONITOR_CTL = 'DSP Mic Monitor Playback Switch'
 # the reverb on the voice sits after Mic Monitor: these do nothing unless it's on, so they only show then
 MONITOR_ONLY = ('DSP EAX Playback Volume', 'DSP Mic Environment Playback Volume')
 
 
 def value_text(name, v, c):
-    """what a slider's position means: Bass Boost in dB (3 dB + 0.5 dB per step), Mic Boost in dB, the rest in % of its range"""
+    """what a slider's position means: Bass Boost in dB (3 dB + 0.5 dB per step), Mic Boost in dB, SVM Strength (0..100) and the
+    Crystalizer Level (up to 150 in hp) in % (100 = Creative's top), the rest in % of its range"""
     if name == BASS_LEVEL:
         return f'{3 + v / 2:g} dB'
     if name == BASS_CUTOFF:
         return f'{v} Hz'
+    if name in (SVM_STRENGTH, CRYST_LEVEL):
+        return f'{v}%'
     if name == XOVER_CTL:
         return f'{10 + v} Hz'
-    if name == UPMIX_AMOUNT:
-        return f'{v}%'
     if name == BOOST_CTL:
         return f'+{v} dB'
     if name == EAX_LEVEL:		# fw states: 0 off, 1..81 = -40..0 dB, 82..100 = +0.3..+5.7 dB
@@ -457,6 +926,10 @@ def value_text(name, v, c):
         return f'{(v + 1) / 10:.1f} Hz'
     if name == WUH_LEVEL:
         return f'{(v - 60) / 2:g} dB'
+    if name == MON_LEVEL:
+        return '0 dB' if v == 80 else f'{(v - 80) / 2:g} dB'
+    if name in CH_NAMES:
+        return '0 dB' if v == CH_ZERO else f'{(v - CH_ZERO) / 2:+g} dB'
     if name in (EAX_REC_LEVEL, VOICE_LEVEL):		# fw states: 0 off, 1..100 = -37.5..+12 dB
         return 'Off' if v == 0 else f'{(v - 76) / 2:+g} dB' if v != 76 else '0 dB'
     span = c['max'] - c['min']
@@ -470,20 +943,6 @@ def read_controls():
     ctls = {k: v for k, v in parse_contents(r.stdout).items() if k.startswith('DSP ')}
     # Master in PipeWire's percent, as the taskbar shows it: below the DSP's -50 dB PipeWire goes on in software
     (sink, ch), c = xfi_sink(channels=True), ctls.get(MASTER_CTL)
-    # Stereo Upmix: when the X-Fi takes 8 channels in (gamehp: the card's CMSS-3D places them around your head) or 6
-    # (ent51: straight to the 5.1 speakers)
-    up = upmix_script() if SHOW_UPMIX else None
-    if up and sink and ch in (6, 8) and EAX_CTL not in ctls:		# not hp: the card spreads stereo itself (DSP Route Input)
-        r = run(up, 'status')
-        ctls[UPMIX_CTL] = {'type': 'BOOLEAN', 'value': bool(r and r.stdout.strip() == 'on'), 'min': 0, 'max': 0, 'items': []}
-        r = run(up, 'amount')
-        a = r.stdout.strip() if r and not r.returncode else ''
-        ctls[UPMIX_AMOUNT] = {'type': 'INTEGER', 'value': int(a) if a.isdigit() else 50, 'min': 0, 'max': 100,
-                              'items': []}	# 0..100 % as Windows' CMSS-3D slider (50 = the old 100 %)
-        if ch == 6:
-            r = run(up, 'mode')
-            ctls[UPMIX_MODE] = {'type': 'ENUMERATED', 'value': int(bool(r and r.stdout.strip() == 'surround')),
-                                'min': 0, 'max': 1, 'items': ['Xpand', 'Surround']}
     if sink and c:
         r = run('pactl', 'get-sink-volume', sink)
         m = re.search(r'(\d+)%', r.stdout) if r else None
@@ -584,19 +1043,20 @@ def apply_eq(e, force=False):
 
 
 def write_control(name, value):
-    if name in (UPMIX_CTL, UPMIX_AMOUNT, UPMIX_MODE):
-        up = upmix_script()
-        if up:
-            run(up, *(('on' if value else 'off',) if name == UPMIX_CTL else
-                      ('mode', 'surround' if value else 'xpand') if name == UPMIX_MODE else ('amount', str(value))))
-        return
     sink = xfi_sink() if name == MASTER_CTL else None
     if sink:
         run('pactl', 'set-sink-volume', sink, f'{value}%')
         return
     if isinstance(value, bool):
         value = 'on' if value else 'off'
-    run('amixer', '-q', '-c', CARD, 'cset', f'name={name}', str(value))
+    # by its iface: the voice effect controls are iface CARD since 2026-11-30 (out of alsamixer); amixer's default is MIXER
+    if name not in CTL_IFACE:			# not scanned yet: the names and ifaces alone (quick)
+        r = run('amixer', '-c', CARD, 'controls')
+        for line in (r.stdout.splitlines() if r else []):
+            m = re.match(r"numid=\d+,iface=(\w+),name='(.*)'", line)
+            if m:
+                CTL_IFACE[m.group(2)] = m.group(1)
+    run('amixer', '-q', '-c', CARD, 'cset', f'iface={CTL_IFACE.get(name, "MIXER")},name={name}', str(value))
 
 
 def nudge_level():
@@ -635,6 +1095,10 @@ def load_settings():
     m = s.get('modes') if isinstance(s, dict) else None
     if isinstance(m, dict) and 'enthp' in m and 'hp' not in m:	# hp was called enthp until 2026-11-25: its settings move along
         m['hp'] = m.pop('enthp')
+    for d in [s] + (list(m.values()) if isinstance(m, dict) else []):	# the Stereo Upmix is gone (2026-11-27)
+        if isinstance(d, dict):
+            for k in UPMIX_KEYS:
+                d.pop(k, None)
     return s
 
 
@@ -652,8 +1116,9 @@ def restore(ctls, saved):
     for name in order:
         if name in NOT_SAVED:
             continue			# remembered elsewhere (an old settings file may still have them)
-        if name in saved and name in ctls and ctls[name]['value'] != saved[name]:
-            write_control(name, saved[name])
+        want = saved.get(name, CH_ZERO if name in CH_NAMES else None)	# channel levels: 0 dB unless this mode has its own
+        if want is not None and name in ctls and ctls[name]['value'] != want:		# (the Titanium keeps them across a mode switch)
+            write_control(name, want)
 
 
 def make_icon(active):
@@ -691,6 +1156,97 @@ def heli_angle(t):
     circle of 26 m whose centre is 7 m in front)"""
     a = 2 * math.pi * 3 * t / 45 - math.pi / 6
     return math.degrees(math.atan2(26 * math.sin(a), 26 * math.cos(a) + 7))
+
+
+CH_TEST_S = 2.0		# s of noise per channel test
+
+
+def channel_noise(path, lanes, lane, lfe):
+    """CH_TEST_S of pink noise at -20 dBFS RMS on one lane of a lanes-channel WAV, faded in/out (no clicks); the LFE lane
+    gets it below ~120 Hz, as speaker setups test a subwoofer"""
+    n = int(48000 * CH_TEST_S)
+    rnd = random.Random(7 + lane)
+    b0 = b1 = b2 = lp = 0.0
+    x = []
+    for _ in range(n):
+        w = rnd.uniform(-1.0, 1.0)
+        b0 = 0.99765 * b0 + w * 0.0990460		# Paul Kellet's economy pink-noise filter
+        b1 = 0.96300 * b1 + w * 0.2965164
+        b2 = 0.57000 * b2 + w * 1.0526913
+        v = b0 + b1 + b2 + w * 0.1848
+        if lfe:
+            lp += 0.0156 * (v - lp)			# one pole at 120 Hz (1 - exp(-2 pi 120 / 48000))
+            v = lp
+        x.append(v)
+    k = 0.1 * 32767 / (math.sqrt(sum(v * v for v in x) / n) or 1.0)
+    fade = 960					# 20 ms
+    a = array.array('h', bytes(2 * n * lanes))
+    for i, v in enumerate(x):
+        f = min(1.0, i / fade, (n - 1 - i) / fade)
+        a[i * lanes + lane] = max(-32767, min(32767, int(v * k * f)))
+    w = wave.open(path, 'wb')
+    w.setnchannels(lanes)
+    w.setsampwidth(2)
+    w.setframerate(48000)
+    w.writeframes(a.tobytes())
+    w.close()
+
+
+class ChannelTest:
+    """the Channels tab's Test buttons: noise on one channel at a time through the X-Fi DSP output, so its level applies"""
+    def __init__(self, panel):
+        self.panel = panel
+        self.proc = None
+        self.name = None
+        self.dir = None
+
+    def toggle(self, name):
+        was = self.name
+        self.stop()
+        if was != name:
+            self.start(name)
+
+    def button(self, name):
+        return (getattr(self.panel, 'ch_buttons', None) or {}).get(name)
+
+    def start(self, name):
+        sink = xfi_sink()
+        cmap = OUT_MAP.get(self.panel.mode or '')
+        lanes = len(cmap.split(',')) if cmap else 0
+        lane = CH_NAMES.index(name)
+        b = self.button(name)
+        if not sink or lane >= lanes:
+            if b is not None:
+                b.setText('No output')
+                QTimer.singleShot(2000, lambda: self.label(name))
+            return
+        if self.dir is None:
+            self.dir = tempfile.mkdtemp(prefix='xfi-chtest-')
+        f = os.path.join(self.dir, f'{lanes}-{lane}.wav')
+        if not os.path.exists(f):
+            channel_noise(f, lanes, lane, name == CH_LFE)
+        self.proc = QProcess(self.panel)
+        self.proc.finished.connect(self.stop)
+        self.proc.errorOccurred.connect(self.stop)
+        self.name = name
+        self.label(name)
+        self.proc.start('paplay', ['--device=' + sink, '--channel-map=' + cmap, f])
+
+    def label(self, name):
+        b = self.button(name)
+        if b is not None:
+            b.setText('Stop' if name == self.name else 'Test')
+
+    def stop(self, *_):
+        p, self.proc = self.proc, None
+        n, self.name = self.name, None
+        if p is not None:
+            p.blockSignals(True)
+            p.kill()
+            p.waitForFinished(500)
+            p.deleteLater()
+        if n:
+            self.label(n)
 
 
 class CmssTest(QWidget):
@@ -750,7 +1306,7 @@ class CmssTest(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         pal = self.palette()
-        line, lit = (pal.mid().color(), pal.highlight().color()) if self.panel.system else (QColor('#1c5f9e'), QColor('#6fe3ff'))
+        line, lit = (pal.mid().color(), pal.highlight().color()) if self.panel.system else (QColor('#3a5068'), xc('accent'))
 
         def shade(w):
             """between the dim colour and the lit one"""
@@ -833,8 +1389,8 @@ class EqBands(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         pal = self.palette()
-        line = pal.highlight().color() if self.system else QColor('#4fd4ff')
-        grid = pal.mid().color() if self.system else QColor('#1c5f9e')
+        line = pal.highlight().color() if self.system else xc('fill_hi')
+        grid = pal.mid().color() if self.system else xc('groove_edge')
         faint = QColor(grid)
         faint.setAlpha(110)
         p.setPen(QPen(faint, 1, Qt.PenStyle.DashLine))
@@ -1488,11 +2044,14 @@ class Panel(QWidget):
         self.restored = False
         self.pw_checked = False
         self.pw_proc = None
+        self.notify = None		# the tray's message (Tray sets it): for failures the panel finds on its own
         self.switching = None		# the mode the tray is switching to (Tray.switch_mode)
         self.on_switch = None		# Tray.switch_mode, for the Mode box
         self.dimmed = False
         self.eax_open = False
         self.test = None		# the CMSS-3D test (headphone modes)
+        self.chtest = ChannelTest(self)	# the Channels tab's test noise
+        self.ch_buttons = {}
         self.pending = {}
         self.outer = QVBoxLayout(self)
         self.outer.setContentsMargins(12, 6, 12, 12)
@@ -1500,13 +2059,16 @@ class Panel(QWidget):
         self.titlebar = QWidget()
         tb = QHBoxLayout(self.titlebar)
         tb.setContentsMargins(4, 0, 0, 0)
-        t = QLabel('X-Fi DSP')
-        t.setObjectName('Title')
-        tb.addWidget(t)
+        self.bank = None			# the OUTPUT box's channel meter (build), fed by self.monitor while the panel shows
+        self.monitor = LevelMonitor(self)
+        self.word = Wordmark(self)		# 'X-Fi' + the card's name
+        tb.addWidget(self.word)
         tb.addStretch()
         self.tstate = QLabel()			# 'starting...' etc. while the panel is dimmed (same size as running)
         self.tstate.setObjectName('Status')
         tb.addWidget(self.tstate)
+        self.badge = StatusBadge(self)		# the running mode, and the DSP's state as a light
+        tb.addWidget(self.badge)
         x = QPushButton('\u2715')
         x.setObjectName('Close')
         x.setToolTip('Close (the tray icon stays)')
@@ -1552,7 +2114,20 @@ class Panel(QWidget):
     def apply_style(self, system):
         """the X-Fi look, or the same layout in the desktop theme's colours"""
         self.system = system
-        self.setStyleSheet(STYLE_SYSTEM if system else STYLE.replace('@ARROW@', arrow_file()))
+        if system:
+            pal = QApplication.palette()
+            hl, base, mid = pal.highlight().color(), pal.base().color(), pal.mid().color()
+            t = toggle_files(hl.darker(115).name(), hl.lighter(120).name(), hl.lighter(140).name(), base.name(), mid.name())
+            css = STYLE_SYSTEM
+        else:
+            t = toggle_files(XFI['accent_lo'], XFI['fill_hi'], XFI['knob_edge'], '#121b27', '#3a5068',
+                             XFI['knob_a'], XFI['knob_c'], XFI['knob_edge'])
+            css = STYLE.replace('@ARROW@', arrow_file())
+            for k, v in XFI.items():
+                css = css.replace(f'@{k}@', v)
+        for k, v in (('TOFF', t['off']), ('TON', t['on']), ('TOFFD', t['offd']), ('TOND', t['ond'])):
+            css = css.replace(f'@{k}@', v)
+        self.setStyleSheet(css)
 
     def set_theme(self, system):
         self.apply_style(system)
@@ -1577,11 +2152,24 @@ class Panel(QWidget):
 
     def fix_pipewire(self):
         """PipeWire set up for another mode (see pipewire_fits): set it up for this one, as a mode switch does"""
+        if titanium() and os.path.isdir('/var/lib/xfi-ti'):	# the dev setup: its PipeWire profile is xfi-ti-daily.sh's
+            return
         if pipewire_fits(self.mode) is not False or not os.access(f'{SHARE}/src/xfi_dsp_install.sh', os.X_OK):
             return
         self.pw_proc = QProcess()
+        self.pw_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.pw_proc.setWorkingDirectory(SHARE)
+        self.pw_proc.finished.connect(lambda code, _st, m=self.mode: self.pipewire_fixed(m, code))
         self.pw_proc.start('sh', ['-c', f'XFI_MODE={self.mode} ./src/xfi_dsp_install.sh pipewire && sleep 2 && ./src/xfi_profile.sh'])
+
+    def pipewire_fixed(self, mode, code):
+        """the repair's result: a failure is said (xfi_profile.sh exits nonzero when the X-Fi output did not come up -
+        Codex recheck CA749EBF #2; silent, it was no sound without a word)"""
+        out = bytes(self.pw_proc.readAll()).decode(errors='replace').strip() if self.pw_proc else ''
+        self.pw_proc = None
+        if code and self.notify:
+            last = out.splitlines()[-1] if out else f'exit code {code}'
+            self.notify(f'The PipeWire output for {mode} did not come up: {last}')
 
     def active(self):
         return self.state == 'running' and bool(self.ctls)
@@ -1595,7 +2183,8 @@ class Panel(QWidget):
         self.ctls = read_controls() if self.state == 'running' else {}
         if self.ctls and not self.restored:
             self.mode = loaded_mode(self.ctls)
-            self.saved = self.conf if self.mode == 'gamehp' else self.conf.setdefault('modes', {}).setdefault(self.mode, {})
+            key = ('ti-' if titanium() else '') + self.mode	# the Titanium's settings apart from the XtremeGamer's
+            self.saved = self.conf if self.mode == 'gamehp' else self.conf.setdefault('modes', {}).setdefault(key, {})
             self.convert_tone_entry()
             restore(self.ctls, self.saved)
             if BANK_CTL in self.ctls:
@@ -1611,9 +2200,6 @@ class Panel(QWidget):
             if not self.pw_checked:		# once, at the tray's start (login): a mode switch sets PipeWire up itself
                 self.pw_checked = True
                 self.fix_pipewire()
-        elif self.ctls and self.saved.get(UPMIX_CTL) and self.ctls.get(UPMIX_CTL, {}).get('value') is False:
-            write_control(UPMIX_CTL, True)		# it was on, but PipeWire restarted: bring it back
-            self.ctls = read_controls()
         elif not self.ctls:
             self.restored = False
         key = tuple(sorted(self.ctls))
@@ -1631,6 +2217,7 @@ class Panel(QWidget):
             '' if self.ctls else STATE_TEXT.get(self.state, 'The X-Fi DSP is not running')
         self.status.setText(text)
         self.status.setVisible(not self.ctls and not self.layout_key)	# no layout yet: the small window
+        self.badge.update()			# the mode badge and the state light
         self.tstate.setText(text if self.layout_key else '')
         if getattr(self, 'mode_box', None) is not None:
             self.mode_box.setEnabled(not self.switching)
@@ -1648,6 +2235,7 @@ class Panel(QWidget):
         self.dimmed = on
         if on:
             self.stop_test()
+            self.monitor.stop()
             fx = QGraphicsOpacityEffect(self.body)
             fx.setOpacity(0.35)
             self.body.setGraphicsEffect(fx)
@@ -1658,10 +2246,17 @@ class Panel(QWidget):
     def stop_test(self):
         if self.test is not None:
             self.test.stop()
+        self.chtest.stop()
 
     def hideEvent(self, e):
         self.stop_test()
+        self.monitor.stop()			# the meter only reads while it can be seen
         super().hideEvent(e)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self.ctls and not self.dimmed:
+            self.monitor.start()
 
     def pick_mode(self, m):
         if m and m != self.mode and self.on_switch:
@@ -1671,11 +2266,14 @@ class Panel(QWidget):
         if self.body is not None:
             self.outer.removeWidget(self.body)
             self.body.deleteLater()
+        self.monitor.stop()
+        self.bank = None
         self.widgets = {}
         self.eqpage = None
         self.editor = None		# EAX room editor (hp)
         self.stop_test()
         self.test = None
+        self.ch_buttons = {}		# Channels tab: control -> its Test button
         self.voice_pages = {}		# voice effects with computed settings (VOICE_SLIDERS)
         self.voice_last = None		# the preset last chosen or saved (the name offered for saving again)
         self.eax_edit = self.eax_save = self.eax_del = None
@@ -1703,40 +2301,53 @@ class Panel(QWidget):
         tabs = QVBoxLayout()
         tabs.setSpacing(8)
         self.stack = QStackedWidget()
-        self.stack.setMinimumWidth(440)		# height: the tallest page decides (the EQ page)
+        self.stack.setMinimumWidth(560)		# height: the tallest page decides (the EQ page); wide enough for the cards + CMSS-3D test
         group = QButtonGroup(self.body)
         shown = None
         for tab in TABS:
             items = [(n, l, lv) for t, n, l, lv in LAYOUT if t == tab and n in self.ctls]
             if tab == 'Microphone' and SOURCE_CTL in self.ctls:
                 items.append((SOURCE_CTL, None, None))
+            if tab == 'Channels':		# the driver has eight; the mode uses as many as its output has (hp 8, ent51 6)
+                items = items[:len(OUT_MAP.get(self.mode or '', 'left,right').split(','))]
             if not items:
                 continue
             if tab == 'EQ' and BANK_CTL in self.ctls and EQ_CTL in self.ctls:
                 page = self.eqpage = EqPage(self)	# graphic EQ, Bass, Treble, level: computed banks
+            elif tab == 'Channels':
+                page = self.channels_page(items)
             else:
                 page = QWidget()
                 g = QGridLayout(page)
                 g.setContentsMargins(4, 0, 4, 0)
-                g.setVerticalSpacing(12)
+                g.setVerticalSpacing(8)
                 g.setColumnStretch(1, 1)
-                g.setColumnMinimumWidth(1, 220)
                 t = QLabel(tab.upper())
                 t.setObjectName('PageTitle')
                 g.addWidget(t, 0, 0, 1, 2)
                 row = 1
+                cg = None			# the card the next controls go into: a new one at each effect's switch
                 for name, label, level in items:
-                    if BESIDE.get(name) not in [n for n, _, _ in items]:	# else its partner's row shows it
-                        row = self.add_control(g, row, name, label, level)
+                    if BESIDE.get(name) in [n for n, _, _ in items]:
+                        continue		# its partner's row shows it
+                    if cg is None or name in CARD_HEADS:
+                        card, cg = self.card()
+                        g.addWidget(card, row, 0, 1, 2)
+                        row += 1
+                        crow = 0
+                    crow = self.add_control(cg, crow, name, label, level)
+                    w = self.widgets.get(name)
+                    if name in CARD_HEADS and isinstance(w, QCheckBox):
+                        w.setObjectName('CardTitle')	# the effect's switch is the card's title
                 if tab == 'Effects' and CMSS_CTL in self.ctls and OUT_MAP.get(self.mode) == HELI_MAP:
                     self.test = CmssTest(self)
                     g.addWidget(self.test, 1, 2, max(1, row - 1), 1, Qt.AlignmentFlag.AlignTop)
                 if tab == 'Voice':
                     self.voice_pages = {fx: VoiceSliders(self, fx) for fx in VOICE_SLIDERS if voice_control(fx) in self.ctls}
-                    for w in self.voice_pages.values():
-                        g.addWidget(w, row, 0, 1, 2)
+                    for w in self.voice_pages.values():		# in the effect's card, under its controls
+                        cg.addWidget(w, crow, 0, 1, 2)
                         w.hide()
-                        row += 1
+                        crow += 1
                 if tab == 'EAX' and EAX_RAW in self.ctls:
                     self.editor = EaxEditor(self)
                     g.addWidget(self.editor, row, 0, 1, 2)
@@ -1747,6 +2358,10 @@ class Panel(QWidget):
             b = QPushButton(tab)
             b.setCheckable(True)
             b.setProperty('tab', True)
+            pal = self.palette()
+            b.setIcon(tab_icon(tab, pal.buttonText().color().name() if self.system else XFI['tab_text'],
+                               pal.highlightedText().color().name() if self.system else '#ffffff'))
+            b.setIconSize(QSize(20, 20))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _, i=idx, n=tab: self.pick(i, n))
             group.addButton(b)
@@ -1764,15 +2379,18 @@ class Panel(QWidget):
         bottom = QHBoxLayout()
         bottom.setSpacing(10)
         info = glass()
-        ih = QVBoxLayout(info)
-        ih.setContentsMargins(14, 10, 14, 10)
-        t = QLabel('STATUS')
-        t.setObjectName('PageTitle')
+        io = QHBoxLayout(info)
+        io.setContentsMargins(16, 12, 14, 10)
+        io.setSpacing(14)
+        ih = QVBoxLayout()			# the mode and the output switches; the channel meter to their right
+        ih.setSpacing(8)
+        io.addLayout(ih, 1)
+        t = QLabel('OUTPUT')
+        t.setObjectName('BoxTitle')
         ih.addWidget(t)
         mode = self.mode or ''
         modes = installed_modes()
-        if modes and mode:
-            ih.addWidget(QLabel('DSP running'))
+        if modes and mode:			# (without installed modes the header's badge shows the mode)
             mh = QHBoxLayout()
             mh.addWidget(QLabel('Mode'))
             cb = QComboBox()
@@ -1783,12 +2401,9 @@ class Panel(QWidget):
             cb.setCurrentIndex(cb.findData(mode))
             cb.setToolTip('Switch the X-Fi to another mode (about 10 s without sound); the next boot starts it too')
             cb.activated.connect(lambda i, cb=cb: self.pick_mode(cb.itemData(i)))
-            mh.addWidget(cb)
-            mh.addStretch()
+            mh.addWidget(cb, 1)
             ih.addLayout(mh)
             self.mode_box = cb
-        else:
-            ih.addWidget(QLabel('DSP running' + (f' \u00b7 mode {mode}' if mode else '')))
         ih.addStretch()
         og = QGridLayout()
         og.setColumnStretch(1, 1)
@@ -1797,6 +2412,8 @@ class Panel(QWidget):
             if t == 'Output' and n in self.ctls:
                 row = self.add_control(og, row, n, l, lv)
         ih.addLayout(og)
+        self.bank = MeterBank(self, [CH_SHORT.get(c, '?') for c in OUT_MAP.get(mode, 'left,right').split(',')])
+        io.addWidget(self.bank, 0, Qt.AlignmentFlag.AlignBottom)
         bottom.addWidget(info, 1)
         c = self.ctls.get(MASTER_CTL)
         if c:
@@ -1804,7 +2421,9 @@ class Panel(QWidget):
             kv = QVBoxLayout(knob)
             kv.setContentsMargins(14, 8, 14, 8)
             kv.setSpacing(2)
-            kv.addWidget(QLabel('Master Volume'), 0, Qt.AlignmentFlag.AlignHCenter)
+            kt = QLabel('MASTER')
+            kt.setObjectName('KnobTitle')
+            kv.addWidget(kt, 0, Qt.AlignmentFlag.AlignHCenter)
             d = Knob(self.system)
             d.setRange(c['min'], c['max'])
             lab = QLabel()
@@ -1817,6 +2436,21 @@ class Panel(QWidget):
             bottom.addWidget(knob)
         v.addLayout(bottom)
         self.adjustSize()
+        if self.isVisible() and self.ctls and not self.dimmed:
+            self.monitor.start()		# the meter of this layout (the channel count may have changed)
+
+    def card(self):
+        """a rounded box on a tab page: one effect's switch and its controls (CARD_HEADS)"""
+        f = QFrame()
+        f.setObjectName('Card')
+        g = QGridLayout(f)
+        g.setContentsMargins(12, 9, 12, 10)
+        g.setHorizontalSpacing(12)
+        g.setVerticalSpacing(9)
+        g.setColumnMinimumWidth(0, 104)
+        g.setColumnMinimumWidth(1, 200)
+        g.setColumnStretch(1, 1)
+        return f, g
 
     def fit(self):
         """the window to its contents, also smaller (a block was hidden: the room editor, a voice effect's settings). Called 50 ms after the change:
@@ -1860,24 +2494,9 @@ class Panel(QWidget):
             for n in pair:
                 g.addWidget(self.switch(n, next(l for _, m, l, _ in LAYOUT if m == n)), row, 1)
             row += 1
-            if name == UPMIX_CTL and UPMIX_MODE in self.ctls:
-                g.addWidget(QLabel('Mode'), row, 0)
-                box = QHBoxLayout()
-                box.setSpacing(18)
-                self.widgets[UPMIX_MODE] = []
-                for i, item in enumerate(self.ctls[UPMIX_MODE]['items']):
-                    b = QRadioButton(item)
-                    b.setToolTip('Xpand: the rears are added, fronts and center stay' if i == 0 else
-                                 'Surround: the slider moves the whole sound from the front to the back')
-                    b.clicked.connect(lambda _, v=i: self.change(UPMIX_MODE, v))
-                    box.addWidget(b)
-                    self.widgets[UPMIX_MODE].append(b)
-                box.addStretch()
-                g.addLayout(box, row, 1)
-                row += 1
             for lv in subs(level) + tuple(x for n in pair for _, m, _, l in LAYOUT if m == n for x in subs(l)):
                 if lv in self.ctls:
-                    self.labels[lv] = QLabel('Xpand' if lv == UPMIX_AMOUNT and self.speakers_upmix() else SUB_LABEL.get(lv, 'Level'))
+                    self.labels[lv] = QLabel(SUB_LABEL.get(lv, 'Level'))
                     g.addWidget(self.labels[lv], row, 0)
                     g.addWidget(self.slider(lv, self.ctls[lv]), row, 1)
                     row += 1
@@ -1948,27 +2567,42 @@ class Panel(QWidget):
         g.addWidget(self.slider(name, c), row, 1)
         return row + 1
 
-    def speakers_upmix(self):
-        """the upmix goes straight to speakers (ent51: no card CMSS-3D): shown as CMSS-3D with Xpand, as on Windows"""
-        return UPMIX_CTL in self.ctls and 'DSP CMSS-3D Playback Switch' not in self.ctls
+    def channels_page(self, items):
+        """per-channel levels (driver ct_chlevel.c): a slider per channel of the mode, a test noise each, all back to 0 dB"""
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(4, 0, 4, 0)
+        outer.setSpacing(8)
+        t = QLabel('CHANNELS')
+        t.setObjectName('PageTitle')
+        outer.addWidget(t)
+        note = QLabel('How loud each channel of a game or movie plays, before CMSS-3D - the meter below shows them live. '
+                      'Stereo music only uses Front Left and Front Right.')
+        note.setObjectName('Hint')
+        note.setWordWrap(True)
+        outer.addWidget(note)
+        card, g = self.card()
+        outer.addWidget(card)
+        outer.addStretch()
+        row = 0
+        for name, label, _ in items:
+            self.labels[name] = QLabel(label)
+            g.addWidget(self.labels[name], row, 0)
+            g.addWidget(self.slider(name, self.ctls[name]), row, 1)
+            b = QPushButton('Test')
+            b.setToolTip(f'Noise on {label} only ({CH_TEST_S:g} s), at this channel\'s level')
+            b.clicked.connect(lambda _, n=name: self.chtest.toggle(n))
+            g.addWidget(b, row, 2)
+            self.ch_buttons[name] = b
+            row += 1
+        reset = QPushButton('All to 0 dB')
+        reset.setToolTip('Every channel back to its normal level')
+        reset.clicked.connect(lambda: [self.change(n, CH_ZERO) for n, _, _ in items if self.widgets[n].value() != CH_ZERO])
+        g.addWidget(reset, row, 0, 1, 2, Qt.AlignmentFlag.AlignLeft)
+        return page
 
     def switch(self, name, label):
-        if name == UPMIX_CTL and self.speakers_upmix():
-            w = QCheckBox('CMSS-3D')
-            w.setToolTip('Software, not the X-Fi: done on your PC in PipeWire, before the sound reaches the card (on Windows,\n'
-                         'Creative does this in software too). Spreads stereo music and videos to all 5.1 speakers, like\n'
-                         'Windows\' CMSS-3D: Xpand keeps fronts and center and fades the music into the rears,\n'
-                         'Surround moves the whole sound from the front to the back.\n'
-                         'Surround games and movies keep their own channels.')
-            w.toggled.connect(lambda val, n=name: self.change(n, val))
-            self.widgets[name] = w
-            return w
         w = QCheckBox(label)
-        if name == UPMIX_CTL:
-            w.setToolTip('Software, not the X-Fi: done on your PC in PipeWire, before the sound reaches the card (on Windows,\n'
-                         'Creative does this in software too). Spreads stereo music and videos to 7.1 (center from what both\n'
-                         'sides share, rear and side from what differs), so CMSS-3D can place it around you.\n'
-                         'Surround games keep their own 7.1. With CMSS-3D off it works as a stereo widener.')
         w.toggled.connect(lambda val, n=name: self.change(n, val))
         self.widgets[name] = w
         return w
@@ -1981,8 +2615,12 @@ class Panel(QWidget):
         s = QSlider(Qt.Orientation.Horizontal)
         s.setRange(c['min'], c['max'])
         lab = QLabel()
-        lab.setMinimumWidth(lab.fontMetrics().horizontalAdvance('Surround') + 4)		# the longest value: all sliders the same length
-        lab.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        lab.setMinimumWidth(lab.fontMetrics().horizontalAdvance('Surround') + 18)	# the longest value: all sliders the same length
+        if name != CMSS_LEVEL:
+            lab.setObjectName('Value')			# a pill (the CMSS-3D slider's end label stays plain text)
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        else:
+            lab.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         s.valueChanged.connect(lambda v, n=name, cc=c, l=lab: (n != CMSS_LEVEL and l.setText(value_text(n, v, cc)), self.change(n, v)))
         h.addWidget(s, 1)
         h.addWidget(lab)
@@ -2014,9 +2652,6 @@ class Panel(QWidget):
             w.blockSignals(False)
             if name in self.values:
                 self.values[name].setText(value_text(name, w.value(), c))
-        m = self.ctls.get(UPMIX_MODE)
-        if m and UPMIX_AMOUNT in self.labels:		# the slider is named after the mode
-            self.labels[UPMIX_AMOUNT].setText(m['items'][m['value']])
         mon = self.ctls.get(MONITOR_CTL)
         show = bool(mon and mon['value'])
         changed = False
@@ -2042,6 +2677,22 @@ class Panel(QWidget):
                 fx.setOpacity(1.0 if on else 0.4)
         if self.test is not None:
             self.test.update()
+        # Scout Mode never looks disabled: switching it on switches SVM on too. While both are on, SVM's own switch is locked
+        # (greyed: Scout off first) and Strength is not used (locked). Scout on with SVM off (set elsewhere, e.g. alsamixer):
+        # SVM stays usable, so it can't get stuck (2026-11-30, user: Scout looked greyed out but could be toggled)
+        svm, sc = self.ctls.get(SVM_CTL), self.ctls.get(SVM_SCOUT)
+        if svm and sc and svm['value'] is not None and sc['value'] is not None:
+            w = self.widgets.get(SVM_SCOUT)
+            if w is not None:
+                w.setToolTip('SVM at 150 % with the fastest recovery: after gunfire or an explosion, quiet sounds such as\n'
+                             'footsteps come back at once instead of after 2 to 5 seconds. For games: music pumps with it.\n'
+                             'Switching it on also switches SVM on.')
+            lock = bool(sc['value'] and svm['value'])
+            w = self.widgets.get(SVM_CTL)
+            if w is not None:
+                w.setEnabled(not lock)
+                w.setToolTip('Scout Mode is on and keeps SVM on: switch Scout Mode off first' if lock else '')
+            self.row_state(SVM_STRENGTH, not sc['value'], 'Scout Mode is on: SVM runs at 150 % with the fastest recovery' if sc['value'] else '')
         # CMSS-3D off: its Level does nothing, so it is locked
         sw, w = self.ctls.get('DSP CMSS-3D Playback Switch'), self.widgets.get(CMSS_LEVEL)
         if sw and w is not None and sw['value'] is not None:
@@ -2091,16 +2742,27 @@ class Panel(QWidget):
                     w.setEnabled(on)
             if self.eax_del is not None:
                 self.eax_del.setEnabled(on and self.eax_user() is not None)
-        src, lvl = self.ctls.get(SOURCE_CTL), self.widgets.get(LEVEL_CTL)
-        if src and lvl:		# What U Hear has its own level: the taskbar slider, in software
+        # the recording source decides which mic rows do something - the whole row dims, name and value too (2026-11-30, user:
+        # with What U Hear the mic rows still looked bright and could be moved)
+        src = self.ctls.get(SOURCE_CTL)
+        if src and src['value'] is not None:
             mic = src['items'][src['value']] == 'Mic'
-            lvl.setEnabled(mic)
-            lvl.setToolTip('' if mic else 'What U Hear: use the taskbar input volume')
-        wl = self.widgets.get(WUH_LEVEL)
-        if src and wl:
-            wuh = src['items'][src['value']] != 'Mic'
-            wl.setEnabled(wuh)
-            wl.setToolTip('What U Hear, before it is recorded: effects can make the mix louder than full scale, which the recording\ncuts off (clipping). Turn it down if it distorts.' if wuh else 'Only for What U Hear')
+            used = mic or bool((self.ctls.get(MONITOR_CTL) or {}).get('value'))	# the mic still plays through Mic Monitor
+            self.row_state(LEVEL_CTL, mic, '' if mic else 'What U Hear: use the taskbar input volume')	# its own level: the taskbar's
+            self.row_state(WUH_LEVEL, not mic, 'Only for What U Hear' if mic else
+                           'What U Hear, before it is recorded: effects can make the mix louder than full scale, which the recording\n'
+                           'cuts off (clipping). Turn it down if it distorts.')
+            for name in (BOOST_CTL, 'DSP Mic Jack'):
+                self.row_state(name, used, '' if used else 'The mic is not used: Record from is What U Hear and Mic Monitor is off')
+
+    def row_state(self, name, on, tip=''):
+        """a control's whole row usable or dimmed: its name, its slider or box, and its value"""
+        for w in (self.labels.get(name), self.rows.get(name), self.widgets.get(name)):
+            if w is not None and not isinstance(w, list):
+                w.setEnabled(on)
+        w = self.widgets.get(name)
+        if w is not None and not isinstance(w, list):
+            w.setToolTip(tip)
 
     def change(self, name, value):
         if name == CMSS_LEVEL and self.cmss_surround():	# one slider, the mode's own control (the other stays at 0 = what 'on' writes)
@@ -2116,6 +2778,15 @@ class Panel(QWidget):
             self.pending[CMSS_LEVEL] = 0 if surround else round(pct * x['max'])
         else:
             self.pending[name] = value
+            sw = self.ctls.get(SVM_CTL)
+            if name == SVM_SCOUT and sw:	# Scout Mode is SVM at its strongest: on switches SVM on, off puts SVM back
+                svm_now = bool(self.pending.get(SVM_CTL, sw['value']))	# (user 2026-11-30: as it was before Scout)
+                if value:
+                    self.saved[SCOUT_SVM_WAS] = svm_now	# kept in the settings: Scout may stay on across reboots
+                    if not svm_now:
+                        self.pending[SVM_CTL] = True
+                elif self.saved.pop(SCOUT_SVM_WAS, True) is False:	# SVM was off before (SVM is locked meanwhile)
+                    self.pending[SVM_CTL] = False
         self.debounce.start()
 
     # the XP-based 5.1 mode's CMSS-3D: Xpand and Surround have a level control each, shown as one slider
@@ -2452,6 +3123,7 @@ class Tray:
         self.app = app
         self.panel = Panel()
         self.panel.on_switch = self.switch_mode
+        self.panel.notify = lambda text: self.tray.showMessage('X-Fi DSP', text, make_icon(False), 10000)
         self.tray = QSystemTrayIcon(make_icon(self.panel.active()))
         self.tray.setToolTip('X-Fi DSP')
         self.menu = QMenu()
@@ -2498,7 +3170,8 @@ class Tray:
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.finished.connect(lambda code, _status, m=m: self.mode_done(m, code))
         self.proc.errorOccurred.connect(lambda err, m=m: self.mode_failed(m, err))
-        self.proc.start('pkexec', [SWITCH, m])
+        ti_dev = titanium() and not os.access(SWITCH, os.X_OK)
+        self.proc.start('pkexec', [TI_SWITCH, 'mode', m] if ti_dev else [SWITCH, m])
         self.panel.switching = m
         self.panel.refresh()
         self.tray.setToolTip(f'X-Fi DSP: switching to {m}')
@@ -2520,7 +3193,11 @@ class Tray:
         out = bytes(self.proc.readAll()).decode(errors='replace').strip()
         self.proc = None
         self.panel.switching = None
-        if code:
+        if code == 2:			# the helper: the mode runs, saving it or the PipeWire setup failed
+            lines = [l for l in out.splitlines() if l and not l.startswith('==')]
+            why = next((l for l in lines if 'failed' in l or 'could not' in l), lines[-1] if lines else '')
+            self.tray.showMessage('X-Fi DSP', f'Switched to {m}, but: {why}', make_icon(True), 8000)
+        elif code:
             last = out.splitlines()[-1] if out else ('cancelled' if code in (126, 127) else f'exit code {code}')
             self.tray.showMessage('X-Fi DSP', f'Could not switch to {m}: {last}', make_icon(False), 8000)
         self.last = None			# the icon and tooltip again
@@ -2550,10 +3227,15 @@ class Tray:
 
 
 def main():
+    # a crash (segfault, abort) writes the Python stack to stderr - the test's log - instead of nothing (2026-12-01: a
+    # tray started by xfi_test.sh was gone with only a Qt warning in its log)
+    faulthandler.enable()
     app = QApplication(sys.argv)
     app.setApplicationName('xfi-tray')
     app.setQuitOnLastWindowClosed(False)
     tray = Tray(app)		# keep the reference: without it the icon is gone at once
+    if '--show' in sys.argv[1:]:	# (2026-12-01) xfi_test.sh: the window opens too - only an icon was easy to miss
+        QTimer.singleShot(300, tray.show)
     sys.exit(app.exec())
 
 

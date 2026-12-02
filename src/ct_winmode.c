@@ -39,6 +39,8 @@
 #include "ctatc.h"
 #include "cthw20k1.h"
 #include "ct_dsp_fx.h"
+#include "ct_svm.h"
+#include "ct_micmon.h"
 #include "ct_winmode.h"
 #include "ct_winplay.h"
 
@@ -295,9 +297,8 @@ static DECLARE_DELAYED_WORK(wm_jack_work, wm_jack_fn);
  * stops (sleep, unload). Our own controls all start with "DSP ". snd_ctl_activate_id() takes the controls lock
  * itself, so the ids are collected first.
  */
-static void wm_legacy_controls(bool active)
+void ct_legacy_controls(struct snd_card *card, bool active)
 {
-	struct snd_card *card = wm.atc ? wm.atc->card : NULL;
 	struct snd_ctl_elem_id *ids;
 	struct snd_kcontrol *kctl;
 	unsigned int n = 0, max = 0;
@@ -317,6 +318,51 @@ static void wm_legacy_controls(bool active)
 	for (unsigned int i = 0; i < n; i++)
 		snd_ctl_activate_id(card, &ids[i], active);
 	kfree(ids);
+}
+
+static void wm_legacy_controls(bool active)
+{
+	ct_legacy_controls(wm.atc ? wm.atc->card : NULL, active);
+}
+
+/*
+ * Firmware controls kept out of alsamixer (iface CARD; alsactl still stores them, the driver still applies them; user
+ * 2026-11-30: 'clutter'): the chosen EAX preset's modulation depth and rate - the presets set them, the tray's room editor
+ * has its own - and every voice effect control ("DSP Voice ...": the tray's Voice tab, which writes them by their iface)
+ */
+/*
+ * Every op a control state may carry (Codex recheck 01ED0EB1 'deferred effect writes': only RAW states were checked, the
+ * others reached the writes unchecked). Writes, word-aligned, only into the windows the shipped images' controls use
+ * (analysis/tools/fw_ctl_windows.py on both modes of both chips, 2026-12-01): DSP X/Y memory + program 0x000000-0x0bffff,
+ * GP 0x100000-0x11ffff, MIXER + PARAM (20K1 0x140000-0x15bfff, 20K2 0x130000-0x14bfff), COEF (20K1 0x198000-0x19bfff, 20K2
+ * 0x188000-0x18bfff) - never the converters, audio I/O, PLL, transport or the card RAM controller. Pauses (ent51's Bass
+ * Redirection; each use clamps them to 1 s). DSP task entries (voice effects, CMSS-3D Type): program word addresses, 1..0xffff.
+ */
+bool ct_fw_ctl_op_ok(u32 w0, bool chip_20k2)
+{
+	u32 a = w0 & 0x0FFFFFFF;
+
+	switch (w0 >> 28) {
+	case OP_WRITE:
+		if (a & 3)
+			return false;
+		if (a < 0x0C0000 || (a >= 0x100000 && a < 0x120000))
+			return true;
+		return chip_20k2 ? (a >= 0x130000 && a < 0x14C000) || (a >= 0x188000 && a < 0x18C000) :
+				   (a >= 0x140000 && a < 0x15C000) || (a >= 0x198000 && a < 0x19C000);
+	case OP_DELAY:
+		return true;
+	case OP_TASK:
+		return a && a < 0x10000;
+	default:
+		return false;
+	}
+}
+
+bool ct_fw_ctl_hidden(const char *name)
+{
+	return !strcmp(name, "DSP EAX Mod Depth Playback Volume") || !strcmp(name, "DSP EAX Mod Rate Playback Volume") ||
+	       !strncmp(name, "DSP Voice ", 10);
 }
 
 static bool wm_ctl_has_restore(struct wm_ctl *c)
@@ -1083,6 +1129,105 @@ void ct_winmode_surround(bool on)
 	schedule_work(&wm_surround_work);
 }
 
+/* ---- SVM Strength (ct_svm.h; ct_w2fx.c svm_*): wm_svm_lock keeps the switch's writes and the strength's apart */
+static u32 wm_svm_pg;				/* the firmware's postGain address, 0: its SVM is not the measured one */
+static unsigned int wm_svm_want = CT_SVM_STRENGTH_DEF;
+static bool wm_svm_scout;			/* Scout Mode: strength 150 + the fast release (ct_svm.h) */
+static DEFINE_MUTEX(wm_svm_lock);
+
+static void wm_svm_check(const struct wm_ctl *c)	/* at the parse */
+{
+	wm_svm_pg = c->n_states == 2 && !strcmp(c->st[1].label, "on") && !c->st[0].restore && !c->st[1].restore ?
+		    ct_svm_fit(c->st[1].ops, c->st[1].n) : 0;
+}
+
+static void wm_svm_strength_write(void)		/* wm_svm_lock, SVM on: release and slope first, the make-up gain last */
+{
+	u32 pg, sl, rl;
+
+	ct_svm_state(READ_ONCE(wm_svm_want), READ_ONCE(wm_svm_scout), &pg, &sl, &rl);
+	wr(wm_svm_pg + CT_SVM_RELEASE_OFF, rl);
+	wr(wm_svm_pg + CT_SVM_SLOPE_OFF, sl);
+	wr(wm_svm_pg, pg);
+}
+
+/* the switch: Creative's states, 'on' with the strength's (or Scout's) release and slope first (gainOrUnity is still 0) and
+ * make-up gain in place of the state's last write (its second write, postGain muted while the filters change, stays); 'off'
+ * puts Creative's release back */
+static void wm_svm_apply(const struct wm_ctl *c)
+{
+	const struct wm_state_ops *st = &c->st[c->want];
+	u32 pg, sl, rl;
+
+	if (!c->want || !wm_svm_pg) {
+		wm_state_write(c, c->want);
+		if (wm_svm_pg) {
+			ct_svm_state(0, false, &pg, &sl, &rl);
+			wr(wm_svm_pg + CT_SVM_RELEASE_OFF, rl);
+		}
+		return;
+	}
+	ct_svm_state(READ_ONCE(wm_svm_want), READ_ONCE(wm_svm_scout), &pg, &sl, &rl);
+	wr(wm_svm_pg + CT_SVM_RELEASE_OFF, rl);
+	wr(wm_svm_pg + CT_SVM_SLOPE_OFF, sl);
+	for (u32 k = 0; k < st->n; k++)
+		if ((st->ops[2 * k] >> 28) == OP_WRITE)
+			wr(st->ops[2 * k] & 0x0FFFFFFF, k == st->n - 1 ? pg : st->ops[2 * k + 1]);
+}
+
+/* ---- Mic Monitor level (ct_micmon.h; ct_w2fx.c mm_*): wm_mm_lock keeps the switch's writes and the level's apart ---- */
+static struct ct_micmon wm_mm_map;		/* the firmware's monitor params */
+static bool wm_mm_fit;				/* its Mic Monitor is the known one: the level works */
+static unsigned int wm_mm_want = CT_MICMON_ZERO;
+static u32 wm_mm_at;				/* the target last written (8.24), 0 = off */
+static DEFINE_MUTEX(wm_mm_lock);
+
+static void wm_mm_check(const struct wm_ctl *c)	/* at the parse (the start leaves the monitor off) */
+{
+	wm_mm_fit = c->n_states == 2 && !strcmp(c->st[1].label, "on") && !c->st[0].restore && !c->st[1].restore &&
+		    ct_micmon_fit(c->st[1].ops, c->st[1].n, &wm_mm_map);
+	wm_mm_at = 0;
+}
+
+/* the switch (wm_mm_lock): Creative's states at 0 dB; 'on' at another level = Creative's start (0) ramping to that level */
+static void wm_mm_apply(const struct wm_ctl *c)
+{
+	const struct wm_state_ops *st = &c->st[c->want];
+	u32 g = ct_micmon_gain(READ_ONCE(wm_mm_want));
+
+	if (!wm_mm_fit || !c->want || g == ct_micmon_gain(CT_MICMON_ZERO)) {
+		for (u32 k = 0; k < st->n; k++)
+			if ((st->ops[2 * k] >> 28) == OP_WRITE)
+				wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
+		wm_mm_at = c->want ? ct_micmon_gain(CT_MICMON_ZERO) : 0;
+		return;
+	}
+	for (int ch = 0; ch < 2; ch++) {
+		wr(wm_mm_map.tgt[ch], 0);
+		wr(wm_mm_map.step[ch], 0);
+		wr(wm_mm_map.cur[ch], 0);
+		wr(wm_mm_map.tgt[ch], g);
+		wr(wm_mm_map.step[ch], ct_micmon_on_step(g));
+	}
+	wm_mm_at = g;
+}
+
+static void wm_mm_level_write(void)		/* wm_mm_lock, monitor on: Windows' slider step (freeze, then ramp) */
+{
+	u32 g = ct_micmon_gain(READ_ONCE(wm_mm_want));
+
+	if (g == wm_mm_at)
+		return;
+	for (int ch = 0; ch < 2; ch++) {
+		wr(wm_mm_map.tgt[ch], wm_mm_at);
+		wr(wm_mm_map.step[ch], 0);
+		wr(wm_mm_map.cur[ch], wm_mm_at);
+		wr(wm_mm_map.tgt[ch], g);
+		wr(wm_mm_map.step[ch], ct_micmon_step(wm_mm_at, g));
+	}
+	wm_mm_at = g;
+}
+
 static void wm_ctl_apply(struct wm_ctl *c)
 {
 	struct wm_state_ops *st = &c->st[c->want];
@@ -1090,6 +1235,12 @@ static void wm_ctl_apply(struct wm_ctl *c)
 
 	if (!strcmp(c->name, WM_SPK)) {
 		wm_spk_apply(c);
+		return;
+	}
+	if (!strcmp(c->name, CT_SVM_SWITCH)) {
+		mutex_lock(&wm_svm_lock);
+		wm_svm_apply(c);
+		mutex_unlock(&wm_svm_lock);
 		return;
 	}
 	if (!strncmp(c->name, WM_VOICE_PRE, strlen(WM_VOICE_PRE))) {
@@ -1204,9 +1355,15 @@ static void wm_ctl_apply(struct wm_ctl *c)
 		mutex_unlock(&wm_bass_lock);
 		return;
 	}
-	for (u32 k = 0; k < st->n; k++)
-		if ((st->ops[2 * k] >> 28) == OP_WRITE)
-			wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
+	if (!strcmp(c->name, WM_MONITOR)) {		/* (its level) */
+		mutex_lock(&wm_mm_lock);
+		wm_mm_apply(c);
+		mutex_unlock(&wm_mm_lock);
+	} else {
+		for (u32 k = 0; k < st->n; k++)
+			if ((st->ops[2 * k] >> 28) == OP_WRITE)
+				wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
+	}
 	/* EAX on: the level is the one chosen while it was off */
 	if (!strcmp(c->name, WM_EAX_SWITCH) && c->want) {
 		struct wm_ctl *l = wm_find_ctl(WM_EAX_LEVEL);
@@ -1256,6 +1413,11 @@ static void wm_apply_effects(void)
 	for (unsigned int i = 0; i < wm_n_ctls; i++)
 		if (wm_ctls[i].raw ? wm_ctls[i].raw_set : wm_ctls[i].want != wm_ctls[i].def)
 			wm_ctls[i].raw ? wm_raw_apply(&wm_ctls[i]) : wm_ctl_apply(&wm_ctls[i]);
+	if (wm_svm_pg && wm_ctl_on(CT_SVM_SWITCH) && (READ_ONCE(wm_svm_want) != CT_SVM_STRENGTH_DEF || READ_ONCE(wm_svm_scout))) {
+		mutex_lock(&wm_svm_lock);		/* SVM on from the start (the trace's start state): strength / Scout */
+		wm_svm_strength_write();
+		mutex_unlock(&wm_svm_lock);
+	}
 	if (wm_find_ctl(WM_EAX_REC))
 		wm_eax_route();
 	if (wm_find_ctl(WM_VOICE))
@@ -1753,6 +1915,7 @@ int ct_winmode_init(struct ct_atc *atc, struct kobject *kobj)
  * resume load Windows mode again (the controls keep the user's settings; wm_apply_effects re-applies them).
  */
 static bool wm_resume_pending;
+static bool wm_mic_boost_added, wm_bass_cutoff_added, wm_svm_added, wm_scout_added, wm_mm_added;	/* defined with their controls below */
 
 void ct_winmode_suspend(void)
 {
@@ -1803,10 +1966,33 @@ void ct_winmode_resume(void)
 	wm_start();
 }
 
+/* every control's allocations, then the table and what points into it (also a parse that failed half-way) */
+static void wm_free_ctls(void)
+{
+	for (unsigned int i = 0; i < WM_MAX_CTL; i++) {
+		if (wm_ctls[i].st)
+			for (u32 k = 0; k < wm_ctls[i].n_states; k++)
+				kfree(wm_ctls[i].st[k].ops);
+		kfree(wm_ctls[i].st);
+		kfree(wm_ctls[i].snap);
+		kfree(wm_ctls[i].raw_val);
+	}
+	memset(wm_ctls, 0, sizeof(wm_ctls));
+	wm_n_ctls = 0;
+	wm_master = -1;
+	wm_sub = -1;
+	wm_bass_calc = false;
+	wm_svm_pg = 0;
+	wm_mm_fit = false;
+}
+
 void ct_winmode_free(struct kobject *kobj)
 {
 	struct task_struct *t;
 
+	/* no new command first (Codex final B1): removing the file waits for a store in progress and refuses new ones, so no
+	 * worker starts after the one stopped below */
+	sysfs_remove_file(kobj, &winmode_attr.attr);
 	mutex_lock(&wm.lock);
 	t = wm.thread;
 	if (t)
@@ -1829,15 +2015,14 @@ void ct_winmode_free(struct kobject *kobj)
 		wm_halt_dsp();
 		dev_info(wm.atc->card->dev, "X-Fi Windows mode: DSP halted on unload\n");
 	}
-	sysfs_remove_file(kobj, &winmode_attr.attr);
-	/* the controls themselves go with the card; their op lists are ours */
-	for (unsigned int i = 0; i < wm_n_ctls; i++) {
-		for (u32 k = 0; k < wm_ctls[i].n_states; k++)
-			kfree(wm_ctls[i].st[k].ops);
-		kfree(wm_ctls[i].st);
-		kfree(wm_ctls[i].snap);
-		kfree(wm_ctls[i].raw_val);
-	}
+	/* the controls themselves go with the card; their op lists are ours. Reset everything tied to them, so that a
+	 * rebind of the card with the module loaded parses and registers them again (Codex review 2026-11-29: the count
+	 * stayed and the next start used freed state) */
+	wm_free_ctls();
+	wm_auto_mute_added = wm_mic_boost_added = wm_bass_cutoff_added = wm_svm_added = wm_scout_added = wm_mm_added = false;
+	/* the binding is over: nothing may use this card (a later 20K1 binding sets them again in ct_winmode_init) */
+	wm.state = WM_IDLE;
+	wm.atc = NULL;
 }
 
 /* ---- ALSA controls (from the firmware) ---------------------------------------------------------------------- */
@@ -2008,10 +2193,28 @@ static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 }
 
 /* copy the firmware's controls (they outlive the firmware buffer); only once - their layout is the firmware's */
+static int wm_parse_controls_all(const u8 *d, size_t size, size_t off, u32 count, unsigned int *n);
+
+/* the table is published (wm_n_ctls) only when every control parsed: a truncated or failed parse leaves none (Codex review
+ * 2026-11-29: the count grew per control, so the next start took a half table as valid) */
 static int wm_parse_controls(const u8 *d, size_t size, size_t off, u32 count)
 {
+	unsigned int n = 0;
+	int e;
+
 	if (wm_n_ctls)
 		return 0;
+	e = wm_parse_controls_all(d, size, off, count, &n);
+	if (e) {
+		wm_free_ctls();
+		return e;
+	}
+	wm_n_ctls = n;
+	return 0;
+}
+
+static int wm_parse_controls_all(const u8 *d, size_t size, size_t off, u32 count, unsigned int *n)
+{
 	for (u32 i = 0; i < count && i < WM_MAX_CTL; i++) {
 		struct wm_ctl *c = &wm_ctls[i];
 
@@ -2051,6 +2254,9 @@ static int wm_parse_controls(const u8 *d, size_t size, size_t off, u32 count)
 				return -ENOMEM;
 			for (u32 j = 0; j < 2 * st->n; j++)
 				st->ops[j] = le32_to_cpu((__force __le32)st->ops[j]);
+			for (u32 j = 0; j < st->n; j++)
+				if (!ct_fw_ctl_op_ok(st->ops[2 * j], false))
+					return -EINVAL;		/* (every state, not only RAW: Codex recheck 01ED0EB1) */
 			off += 8 * st->n;
 		}
 		if (c->raw) {
@@ -2070,9 +2276,13 @@ static int wm_parse_controls(const u8 *d, size_t size, size_t off, u32 count)
 			for (u32 j = 0; j < st->n; j++)
 				c->raw_val[j] = st->ops[2 * j + 1];
 		}
-		wm_n_ctls = i + 1;
+		*n = i + 1;
 		if (!strcmp(c->name, WM_BASS_LEVEL))
 			wm_bass_check(c);
+		if (!strcmp(c->name, CT_SVM_SWITCH))
+			wm_svm_check(c);
+		if (!strcmp(c->name, WM_MONITOR))
+			wm_mm_check(c);
 		if (!strcmp(c->name, WM_SUB_NAME) && c->slider)
 			wm_sub = i;
 		if (!strcmp(c->name, WM_MASTER_NAME) && c->slider) {
@@ -2156,7 +2366,6 @@ static const struct snd_kcontrol_new wm_mic_boost_ctl = {
 	.put = wm_mic_boost_put,
 	.tlv = { .p = wm_mic_boost_tlv },
 };
-static bool wm_mic_boost_added;
 
 /* "DSP Bass Boost Cutoff": in Hz, computed (wm_bass_words); steps like a Windows drag while Bass Boost is on */
 static int wm_bass_cutoff_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
@@ -2199,13 +2408,139 @@ static const struct snd_kcontrol_new wm_bass_cutoff_ctl = {
 	.get = wm_bass_cutoff_get,
 	.put = wm_bass_cutoff_put,
 };
-static bool wm_bass_cutoff_added;
+
+/* "DSP SVM Strength" (ct_svm.h): 0..150 %, at once while SVM is on, else with its next 'on' */
+static int wm_svm_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	ui->count = 1;
+	ui->value.integer.min = 0;
+	ui->value.integer.max = CT_SVM_STRENGTH_MAX;
+	return 0;
+}
+
+static int wm_svm_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(wm_svm_want);
+	return 0;
+}
+
+static int wm_svm_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	long s = uv->value.integer.value[0];
+	int r = 0;
+
+	if (s < 0)
+		return -EINVAL;
+	s = min_t(long, s, CT_SVM_STRENGTH_MAX);	/* a saved 101..150 (the slider went to 150 until 2026-12-01): 100 */
+	mutex_lock(&wm_svm_lock);
+	if (s != wm_svm_want) {
+		WRITE_ONCE(wm_svm_want, s);
+		if (wm_svm_pg && READ_ONCE(wm.state) == WM_RUNNING && !READ_ONCE(wm_gone) && wm_ctl_on(CT_SVM_SWITCH))
+			wm_svm_strength_write();
+		r = 1;
+	}
+	mutex_unlock(&wm_svm_lock);
+	return r;
+}
+
+static const struct snd_kcontrol_new wm_svm_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = CT_SVM_STRENGTH,
+	.info = wm_svm_info,
+	.get = wm_svm_get,
+	.put = wm_svm_put,
+};
+
+/* "DSP SVM Scout Mode" (ct_svm.h): strength 150 + the fast release while SVM is on; registered with the strength */
+static int wm_scout_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(wm_svm_scout);
+	return 0;
+}
+
+static int wm_scout_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	bool s = !!uv->value.integer.value[0];
+	int r = 0;
+
+	mutex_lock(&wm_svm_lock);
+	if (s != wm_svm_scout) {
+		WRITE_ONCE(wm_svm_scout, s);
+		if (wm_svm_pg && READ_ONCE(wm.state) == WM_RUNNING && !READ_ONCE(wm_gone) && wm_ctl_on(CT_SVM_SWITCH))
+			wm_svm_strength_write();
+		r = 1;
+	}
+	mutex_unlock(&wm_svm_lock);
+	return r;
+}
+
+static const struct snd_kcontrol_new wm_scout_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = CT_SVM_SCOUT,
+	.info = snd_ctl_boolean_mono_info,
+	.get = wm_scout_get,
+	.put = wm_scout_put,
+};
+
+/* "DSP Mic Monitor Playback Volume" (ct_micmon.h): -40..0 dB as Windows' slider, at once while the monitor is on, else with
+ * its next 'on' */
+static const DECLARE_TLV_DB_SCALE(wm_mm_tlv, CT_MICMON_TLV_MIN, 50, 0);
+
+static int wm_mm_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	ui->count = 1;
+	ui->value.integer.min = 0;
+	ui->value.integer.max = CT_MICMON_MAX;
+	return 0;
+}
+
+static int wm_mm_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(wm_mm_want);
+	return 0;
+}
+
+static int wm_mm_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	long v = uv->value.integer.value[0];
+	int r = 0;
+
+	if (v < 0 || v > CT_MICMON_MAX)
+		return -EINVAL;
+	mutex_lock(&wm_mm_lock);
+	if (v != wm_mm_want) {
+		WRITE_ONCE(wm_mm_want, v);
+		if (wm_mm_fit && READ_ONCE(wm.state) == WM_RUNNING && !READ_ONCE(wm_gone) && wm_ctl_on(WM_MONITOR))
+			wm_mm_level_write();
+		r = 1;
+	}
+	mutex_unlock(&wm_mm_lock);
+	return r;
+}
+
+static const struct snd_kcontrol_new wm_mm_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+	.name = CT_MICMON_LEVEL,
+	.info = wm_mm_info,
+	.get = wm_mm_get,
+	.put = wm_mm_put,
+	.tlv = { .p = wm_mm_tlv },
+};
 
 static void wm_register_controls(void)
 {
 	if (!wm_bass_cutoff_added && wm_bass_calc &&
 	    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_bass_cutoff_ctl, wm.atc)))
 		wm_bass_cutoff_added = true;
+	if (!wm_svm_added && wm_svm_pg && !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_svm_ctl, wm.atc)))
+		wm_svm_added = true;
+	if (!wm_scout_added && wm_svm_pg && !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_scout_ctl, wm.atc)))
+		wm_scout_added = true;
+	if (!wm_mm_added && wm_mm_fit && !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_mm_ctl, wm.atc)))
+		wm_mm_added = true;
 	if (!wm_mic_boost_added && wm.atc->hw->model == CTSB073X &&
 	    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_mic_boost_ctl, wm.atc)))
 		wm_mic_boost_added = true;
@@ -2215,7 +2550,8 @@ static void wm_register_controls(void)
 	for (unsigned int i = 0; i < wm_n_ctls; i++) {
 		struct wm_ctl *c = &wm_ctls[i];
 		struct snd_kcontrol_new kn = {
-			.iface = c->raw ? SNDRV_CTL_ELEM_IFACE_CARD : SNDRV_CTL_ELEM_IFACE_MIXER,	/* RAW: not in alsamixer */
+			.iface = c->raw || ct_fw_ctl_hidden(c->name) ? SNDRV_CTL_ELEM_IFACE_CARD :
+				 SNDRV_CTL_ELEM_IFACE_MIXER,	/* RAW and the hidden ones: not in alsamixer */
 			.name = c->name,
 			.info = wm_ctl_info,
 			.get = wm_ctl_get,

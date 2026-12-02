@@ -12,6 +12,8 @@
  */
 
 #include <linux/types.h>
+#include <linux/mutex.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/pci.h>
 #include <linux/io.h>
@@ -34,6 +36,11 @@ struct hw20k2 {
 
 static u32 hw_read_20kx(struct hw *hw, u32 reg);
 static void hw_write_20kx(struct hw *hw, u32 reg, u32 data);
+/* Windows-mode write freeze (ct20k2_set_freeze, see hw_write_20kx) */
+static struct hw *hw_frozen20k2;	/* the card whose own writes are dropped (one per Windows mode; Codex B2: it was a global
+					 * flag, so a second Titanium's plain driver was frozen too) */
+static struct task_struct *hw20k2_owner;	/* while frozen: the one task whose driver-path writes still go through */
+static DEFINE_MUTEX(hw20k2_owner_lock);
 
 /*
  * Type definition block.
@@ -1182,6 +1189,12 @@ static int hw_daio_init(struct hw *hw, const struct daio_conf *info)
 		hw_write_20kx(hw, AUDIO_IO_MCLK, 0x21212121);
 		hw_write_20kx(hw, AUDIO_IO_TX_BLRCLK, 0x21212121);
 		hw_write_20kx(hw, AUDIO_IO_RX_BLRCLK, 0);
+	} else if (4 == info->msr) {
+		/* Titanium SB0880 etc. at 4x (2026-11-28): Windows' 2.17 values from the XP trace - MCLK all at 96k code,
+		 * TX ports A/B at 192 kHz (RT 2), C/D at 96 kHz (RT 1). Needed for the 20K2 Windows-mode test (4x firmware). */
+		hw_write_20kx(hw, AUDIO_IO_MCLK, 0x11111111);
+		hw_write_20kx(hw, AUDIO_IO_TX_BLRCLK, 0x11112121);
+		hw_write_20kx(hw, AUDIO_IO_RX_BLRCLK, 0);
 	} else {
 		dev_alert(hw->card->dev,
 			  "ERROR!!! Invalid sampling rate!!!\n");
@@ -1220,7 +1233,13 @@ static int hw_daio_init(struct hw *hw, const struct daio_conf *info)
 			/* Again, loop is over 4 channels not 5. */
 			/* Next 5 channels are I2S (SB0960) */
 			data = 0x11;
-			hw_write_20kx(hw, AUDIO_IO_RX_CTL+(0x40*i), data);
+			/* SB0880 at 4x (2026-11-28): Windows 2.17 sets the I2S RECEIVERS for 4 lanes too - RX 4 = 0x2011, RX 5-7 =
+			 * 0x3011 (XP trace 22:12, 0x1b5510/5550/5590/55d0); with 0x11 the 20K2 Windows-mode mic recorded full-scale
+			 * noise (framing mismatch) */
+			if (4 == info->msr && hw->model == CTSB0880)
+				hw_write_20kx(hw, AUDIO_IO_RX_CTL+(0x40*i), i == 4 ? 0x2011 : 0x3011);
+			else
+				hw_write_20kx(hw, AUDIO_IO_RX_CTL+(0x40*i), data);
 			if (2 == info->msr) {
 				/* Four channels per sample period */
 				data |= 0x1000;
@@ -1820,6 +1839,50 @@ static void hw_wm8775_input_select(struct hw *hw, u8 input, s8 gain_in_db)
 				MAKE_WM8775_DATA(gain));
 }
 
+/*
+ * Mic Boost on the 20K2 (2026-11-28, ct_w2fx.c "DSP Mic Boost Capture Volume"): the WM8775's two gain registers only
+ * (R14/R15 = 0xcf + 2 * dB, as Windows: 0xcf at its start, 0xf7 at +20 dB), the input mux stays (front-panel selection is
+ * R21's). Works while Windows mode freezes the driver: this task is let through for its I2C writes.
+ */
+void ct20k2_mic_boost(struct hw *hw, unsigned int db)
+{
+	u32 gain = min(db, 24u) * MIC_BOOST_STEPS_PER_DB + MIC_BOOST_0DB;
+
+	mutex_lock(&hw20k2_owner_lock);
+	WRITE_ONCE(hw20k2_owner, current);
+	hw20k2_i2c_write(hw, MAKE_WM8775_ADDR(WM8775_AADCL, gain), MAKE_WM8775_DATA(gain));
+	hw20k2_i2c_write(hw, MAKE_WM8775_ADDR(WM8775_AADCR, gain), MAKE_WM8775_DATA(gain));
+	WRITE_ONCE(hw20k2_owner, NULL);
+	mutex_unlock(&hw20k2_owner_lock);
+}
+
+/*
+ * SB0880 jacks (2026-11-28, XP 2.17 jack trace 23:17; Windows polls GPIO_DATA once a second):
+ *   input 13  front-panel headphones, LOW = plugged      input 8  front-panel mic, LOW = plugged (Windows does nothing)
+ *   input 7   rear mic/line jack, HIGH = plugged (Windows: WM8775 R21 0x10x when plugged, 0x1cx when empty)
+ *   output 11 the speakers (rear outputs) ON - with "Auto mute speakers" on, Windows clears it while the headphones are in and
+ *             sets it on unplug; with the toggle off it leaves it set
+ *   output 12 set by Windows on every headphone plug (toggle on or off), cleared on unplug; the plain init leaves it set
+ *             (GPIO_DATA 0xfb8f on Linux), so the front panel works - left alone.
+ */
+u32 ct20k2_gpio_data(struct hw *hw)
+{
+	return hw_read_20kx(hw, GPIO_DATA);
+}
+
+void ct20k2_speakers(struct hw *hw, bool on)
+{
+	u32 data;
+
+	mutex_lock(&hw20k2_owner_lock);
+	WRITE_ONCE(hw20k2_owner, current);
+	data = hw_read_20kx(hw, GPIO_DATA);
+	if (data != 0xFFFFFFFF && !!(data & (1 << 11)) != on)
+		hw_write_20kx(hw, GPIO_DATA, on ? data | (1 << 11) : data & ~(1u << 11));
+	WRITE_ONCE(hw20k2_owner, NULL);
+	mutex_unlock(&hw20k2_owner_lock);
+}
+
 static int hw_adc_input_select(struct hw *hw, enum ADCSRC type)
 {
 	u32 data;
@@ -2254,8 +2317,26 @@ static u32 hw_read_20kx(struct hw *hw, u32 reg)
 	return readl(hw->mem_base + reg);
 }
 
+/*
+ * Windows mode on the 20K2 (ct_wm20k2.c, 2026-11-28) owns the chip while its DSP program runs: the driver's own writes
+ * (mixer/SRC/DAIO commits, timer, IRQ acks) are dropped, as ct20k1_set_freeze does on the 20K1 - its mixer commits land in
+ * the replayed mixer program. Without it a constant high tone stayed on the speakers after a test until reboot (14:38; an
+ * IO_PAGE_FAULT each time WirePlumber came back = PipeWire using the normal devices). ct20k2_reg_write still writes.
+ */
+
+void ct20k2_set_freeze(struct hw *hw, bool on)
+{
+	if (on)
+		WRITE_ONCE(hw_frozen20k2, hw);
+	else if (READ_ONCE(hw_frozen20k2) == hw)
+		WRITE_ONCE(hw_frozen20k2, NULL);
+}
+
 static void hw_write_20kx(struct hw *hw, u32 reg, u32 data)
 {
+	/* frozen: only the owner task's own I2C/GPIO helpers - and never from an interrupt that happens to run in its context */
+	if (READ_ONCE(hw_frozen20k2) == hw && (READ_ONCE(hw20k2_owner) != current || in_interrupt()))
+		return;
 	writel(data, hw->mem_base + reg);
 }
 
@@ -2389,4 +2470,15 @@ int destroy_20k2_hw_obj(struct hw *hw)
 
 	kfree(hw);
 	return 0;
+}
+
+/* raw register access for the 20K2 Windows-mode test (ct_wm20k2.c, 2026-11-27): BAR2, as Windows' ha20x22k.sys uses it */
+u32 ct20k2_reg_read(struct hw *hw, u32 reg)
+{
+	return hw_read_20kx(hw, reg);
+}
+
+void ct20k2_reg_write(struct hw *hw, u32 reg, u32 data)
+{
+	writel(data, hw->mem_base + reg);	/* not frozen: Windows mode's own writes */
 }

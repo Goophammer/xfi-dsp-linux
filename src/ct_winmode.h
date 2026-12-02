@@ -7,6 +7,7 @@
 
 struct ct_atc;
 struct kobject;
+struct snd_card;
 
 int ct_winmode_init(struct ct_atc *atc, struct kobject *kobj);
 void ct_winmode_free(struct kobject *kobj);
@@ -33,5 +34,14 @@ bool ct_winmode_route_input(void);
 void ct_winmode_surround(bool on);
 /* the card stopped answering (reads all ones, e.g. the card moved in its slot): stop touching it; any context */
 void ct_winmode_card_gone(void);
+
+/* both cards (ct_winmode.c, ct_w2fx.c): the original driver's mixer controls (all not named "DSP ...") inactive while a
+ * DSP runs - alsamixer greys them - and active again when it stops */
+void ct_legacy_controls(struct snd_card *card, bool active);
+/* a firmware control registered as iface CARD, not in alsamixer (RAW ones are anyway) */
+bool ct_fw_ctl_hidden(const char *name);
+/* one op of a firmware control's state (w0 = op << 28 | address): a write inside the windows the shipped images' controls use
+ * (per chip), a pause, or a DSP task entry - anything else makes the control table invalid */
+bool ct_fw_ctl_op_ok(u32 w0, bool chip_20k2);
 
 #endif /* CT_WINMODE_H */
