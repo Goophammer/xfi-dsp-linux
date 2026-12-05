@@ -573,13 +573,50 @@ static bool wm_raw_addr_ok(u32 a)
 	return !(a & 3) && ((a >= WM_PT_LO && a < WM_PT_HI) || (a >= WM_BASS_LO && a < WM_BASS_HI) || (a >= 0x100000 && a < 0x108000 && (a & 0x1FFF) >= 0x1000));	/* XGP/YGP, never a core's control registers */
 }
 
-static bool wm_voice_setting(const struct wm_ctl *c);
+/*
+ * The voice CHAIN (2026-12-02, as ct_w2fx.c; analysis/voice_chain/: chain_recipe.py, RESEARCH.md): up to 4 voice effects in a row.
+ * Position 1 reads the mic, each later one the previous one's output (two spare data words), the last writes where the single
+ * effect does. The recipe links every effect per position ("DSP Voice Route Mid 1..3" = feeding the next, "End 2..4" = the
+ * last; a chain of one = WM_VOICE's states); a position's data sit at position 1's areas + wm_chain_delta (the settings
+ * controls' writes are moved there, wm_chain_addr). Effects as WM_VOICE's states; wm_chain_at[0] = wm_voice_at.
+ */
+#define WM_CHAIN_MAX	4
+#define WM_VOICE_CHAIN	"DSP Voice Chain"
+static const int wm_chain_delta[WM_CHAIN_MAX] = { 0, 0x40, -0x40, -0x7C };	/* chain_recipe.py DELTA */
+static unsigned int wm_chain_at[WM_CHAIN_MAX];	/* the effects running now (0 = end of the chain) */
+static unsigned int wm_chain_want[WM_CHAIN_MAX];	/* "DSP Voice Chain" (wm_chain_want[0] = WM_VOICE's want) */
+static bool wm_chain_ok;			/* this firmware has the six position variants (wm_chain_check) */
+static bool wm_chain_added;			/* "DSP Voice Chain" registered */
+static bool wm_voice_ok = true;		/* the tasks running are the ones listed for wm_chain_at (wm_voice_set) */
+static struct snd_kcontrol *wm_chain_kctl, *wm_voice_kctl;	/* "DSP Voice Chain", "DSP Voice Effect" (notifications) */
+static DEFINE_MUTEX(wm_voice_lock);		/* an effect / chain change (ALSA puts of different controls run side by side) */
+
+/* a setting's address at chain position k: position 1's data areas (chain_recipe.py FOOT: XGP 0x540+25, YGP 0x740+14,
+ * inparms 0x760+15) moved by the position's offset; anything else (delay-line taps, outparms, code) stays */
+static u32 wm_chain_addr(u32 a, int k)
+{
+	u32 i;
+
+	if (k <= 0 || k >= WM_CHAIN_MAX || a < 0x100000 || a >= 0x102000)
+		return a;
+	i = (a - 0x100000) / 4;
+	if ((i >= 0x540 && i < 0x559) || (i >= 0x740 && i < 0x74E) || (i >= 0x760 && i < 0x76F))
+		return a + 4 * wm_chain_delta[k];
+	return a;
+}
+
+static int wm_voice_place(const struct wm_ctl *c);
 static void wm_raw_apply(struct wm_ctl *c)
 {
-	if (!strncmp(c->name, WM_VOICE_PRE, strlen(WM_VOICE_PRE)) && !wm_voice_setting(c))
-		return;				/* a voice effect's settings: kept, written when it is loaded */
+	int k = 0;
+
+	if (!strncmp(c->name, WM_VOICE_PRE, strlen(WM_VOICE_PRE))) {
+		k = wm_voice_place(c);
+		if (k < 0)
+			return;			/* a voice effect's settings: kept, written when it is loaded */
+	}
 	for (u32 j = 0; j < c->st[0].n; j++) {
-		u32 a = c->st[0].ops[2 * j] & 0x0FFFFFFF;
+		u32 a = wm_chain_addr(c->st[0].ops[2 * j] & 0x0FFFFFFF, k);	/* (its chain position's data) */
 
 		if (a >= WM_BASS_LO && a < WM_BASS_HI) {	/* a delay word: the section's memory is zeroed with it */
 			u32 mem = 0x148000 + ((a >> 12) & 3) * 0x2000 + 2 * (a & 0xFFF);
@@ -904,16 +941,24 @@ static void wm_eax_route(void)
  * "DSP Voice <label> ..." controls are that effect's settings: written while it runs and when it is loaded.
  */
 static u32 wm_mbox;				/* the command box of the DSP kernel that comes next (it has 4, used in turn) */
-static u32 wm_voice_at, wm_voice_task;		/* the effect loaded, and the task that runs in its place (0 = none) */
+static u32 wm_voice_at;				/* the chain's first effect (WM_VOICE's state), 0 = none */
+#define WM_VOICE_TASKS	9
+static u32 wm_voice_task[WM_VOICE_TASKS], wm_voice_n;	/* the tasks of the voice state(s) running now, in order (2026-12-02) */
 static int wm_voice_rt[5];
 enum { WM_VR_INPUT, WM_VR_DRY, WM_VR_FEED, WM_VR_REC, WM_VR_MON };
 
 #define WM_TASK_ADD	3
 #define WM_TASK_REMOVE	5
+/* one DSP kernel command at a time (Codex recheck 6BB1BEFD #3: the voice chain and CMSS-3D Type's swap could take the same box
+ * from ALSA writes running side by side): the box's choice, the command and its answer under one lock */
+static DEFINE_MUTEX(wm_task_lock);
+
 static int wm_task(u32 pc, u32 cmd)
 {
-	u32 b = 0x144C + 0x10 * wm_mbox, s = 0;
+	u32 b, s = 0;
 
+	mutex_lock(&wm_task_lock);
+	b = 0x144C + 0x10 * wm_mbox;
 	wm_mbox = (wm_mbox + 1) & 3;
 	wr(b, pc);
 	wr(b + 4, cmd);
@@ -926,6 +971,7 @@ static int wm_task(u32 pc, u32 cmd)
 			break;
 	}
 	wr(b + 12, 0);
+	mutex_unlock(&wm_task_lock);
 	if (s == 2)
 		return 0;
 	dev_warn(wm.atc->card->dev, "X-Fi Windows mode: the DSP did not answer task command %u for %#x (%#x)\n", cmd, pc, s);
@@ -940,26 +986,65 @@ static u32 wm_voice_pc(const struct wm_ctl *c, u32 state)
 	return 0;
 }
 
-/* a setting of the effect that is loaded now */
-static bool wm_voice_setting(const struct wm_ctl *c)
+/* a state's task entries in order (at most WM_VOICE_TASKS; more: 0) */
+static u32 wm_voice_pcs(const struct wm_ctl *c, u32 state, u32 *pc)
+{
+	u32 n = 0;
+
+	for (u32 k = 0; k < c->st[state].n; k++)
+		if ((c->st[state].ops[2 * k] >> 28) == OP_TASK) {
+			if (n == WM_VOICE_TASKS)
+				return 0;
+			pc[n++] = c->st[state].ops[2 * k] & 0x0FFFFFFF;
+		}
+	return n;
+}
+
+/* the chain position (0..3) of the running effect whose setting c is ("DSP Voice <label> ..."); -1: none of them */
+static int wm_voice_place(const struct wm_ctl *c)
 {
 	const struct wm_ctl *v = wm_find_ctl(WM_VOICE);
 	size_t n = strlen(WM_VOICE_PRE), l;
 
-	if (!v || !wm_voice_at || strncmp(c->name, WM_VOICE_PRE, n))
-		return false;
-	l = strlen(v->st[wm_voice_at].label);
-	return !strncmp(c->name + n, v->st[wm_voice_at].label, l) && (c->name[n + l] == ' ' || !c->name[n + l]);
+	if (!v || strncmp(c->name, WM_VOICE_PRE, n))
+		return -1;
+	for (int k = 0; k < WM_CHAIN_MAX; k++) {
+		unsigned int e = wm_chain_at[k];
+
+		if (!e || e >= v->n_states)
+			break;
+		l = strlen(v->st[e].label);
+		if (!strncmp(c->name + n, v->st[e].label, l) && (c->name[n + l] == ' ' || !c->name[n + l]))
+			return k;
+	}
+	return -1;
 }
+
+/* a setting of an effect that runs now */
+static bool wm_voice_setting(const struct wm_ctl *c)
+{
+	return wm_voice_place(c) >= 0;
+}
+
+/* a voice setting control's state at its effect's chain position */
+static void wm_voice_setting_write(const struct wm_ctl *c, int k)
+{
+	const struct wm_state_ops *st = &c->st[c->want];
+
+	for (u32 j = 0; j < st->n; j++)
+		if ((st->ops[2 * j] >> 28) == OP_WRITE)
+			wr(wm_chain_addr(st->ops[2 * j] & 0x0FFFFFFF, k), st->ops[2 * j + 1]);
+}
+
+static void wm_voice_mon_level(void);		/* after the Mic Monitor level, whose gain it uses */
 
 static void wm_voice_level(void)
 {
-	const struct wm_ctl *l = wm_find_ctl(WM_VOICE_LEVEL), *r = wm_find_ctl(WM_VOICE_ROUTE "Level");
+	const struct wm_ctl *l = wm_find_ctl(WM_VOICE_LEVEL);
 
 	if (l && wm_voice_rt[WM_VR_REC] == 1)	/* else the recording's share stays down */
 		wm_state_write(l, l->want);
-	if (l && r && l->want < r->n_states && wm_voice_rt[WM_VR_MON] == 1)
-		wm_state_write(r, l->want);
+	wm_voice_mon_level();
 }
 
 /* the mic into the effect, its output to the headphones instead of the plain monitor, to the reverb and to the recording */
@@ -967,7 +1052,7 @@ static void wm_voice_route(void)
 {
 	static const char * const name[] = { WM_VOICE_ROUTE "Input", WM_VOICE_ROUTE "Dry", WM_VOICE_ROUTE "Feed",
 					     WM_VOICE_ROUTE "Recording", WM_VOICE_ROUTE "Monitor" };
-	bool on = wm_voice_at && wm_voice_task;
+	bool on = wm_voice_at && wm_voice_n;
 	bool mon = on && wm_ctl_on(WM_VOICE_MON) && wm_ctl_on(WM_MONITOR);
 	bool rec = on && wm_ctl_on(WM_VOICE_REC);
 	int want[5] = { on, !mon, mon || rec, rec, mon };
@@ -990,41 +1075,170 @@ static void wm_voice_route(void)
 	}
 }
 
-static void wm_voice_apply(struct wm_ctl *c)
+static unsigned int wm_chain_len(const unsigned int *e)
 {
-	const struct wm_ctl *off = wm_find_ctl(WM_VOICE_ROUTE "Monitor");
-	u32 pc = wm_voice_pc(c, c->want);
+	unsigned int n = 0;
 
-	if (c->want == wm_voice_at && wm_voice_task)
-		return;
+	while (n < WM_CHAIN_MAX && e[n])
+		n++;
+	return n;
+}
+
+/*
+ * wm_voice_lock held: the chain e[0..n-1] of WM_VOICE's states (n = 0: no effect = its 'Off', Creative's Chorus task; n = 1: its
+ * own states). The returns silent, the running tasks out (last added first), every position's code and data written (nothing
+ * runs there now), each effect's settings at its position, the tasks in (in chain order), the routes. 0, or an error (as
+ * ct_w2fx.c voice_set, Codex rechecks 6BB1BEFD #1 and 8CF6887C #1): ANY failed task command makes the state unknown (a command
+ * without its answer may have been carried out) - every listed task tried out (wm_voice_drop), an ADD without answer listed
+ * too, NO effect routed, wm_chain_want and WM_VOICE's want = none, wm_voice_ok false (no shortcut, the same request retries;
+ * a reload of the mode clears it all); -EIO
+ */
+/* every listed task out, last added first; the ones whose removal fails stay listed, in order. Returns how many stayed */
+static unsigned int wm_voice_drop(void)
+{
+	u32 kept[WM_VOICE_TASKS];
+	unsigned int n = 0;
+
+	for (unsigned int i = wm_voice_n; i-- > 0; )
+		if (wm_task(wm_voice_task[i], WM_TASK_REMOVE))
+			kept[n++] = wm_voice_task[i];
+	for (unsigned int i = 0; i < n; i++)
+		wm_voice_task[i] = kept[n - 1 - i];
+	wm_voice_n = n;
+	return n;
+}
+
+static int wm_voice_set(const unsigned int *e, unsigned int n)
+{
+	static const char * const var[2][WM_CHAIN_MAX] = {	/* [last][position] */
+		{ WM_VOICE_ROUTE "Mid 1", WM_VOICE_ROUTE "Mid 2", WM_VOICE_ROUTE "Mid 3", NULL },
+		{ NULL, WM_VOICE_ROUTE "End 2", WM_VOICE_ROUTE "End 3", WM_VOICE_ROUTE "End 4" } };
+	struct wm_ctl *v = wm_find_ctl(WM_VOICE);
+	const struct wm_ctl *off = wm_find_ctl(WM_VOICE_ROUTE "Monitor"), *pos[WM_CHAIN_MAX];
+	unsigned int st[WM_CHAIN_MAX], np = 0, k;
+	u32 pc[WM_VOICE_TASKS];
+
+	if (!v || n > WM_CHAIN_MAX || (n > 1 && !wm_chain_ok))
+		return -EINVAL;
+	if (wm_voice_ok && wm_voice_n && wm_chain_len(wm_chain_at) == n && !memcmp(wm_chain_at, e, n * sizeof(*e)))
+		return 0;			/* this chain runs */
+	for (k = 0; k < max(n, 1u); k++) {
+		pos[k] = n <= 1 ? v : wm_find_ctl(var[k == n - 1][k]);
+		st[k] = n ? e[k] : 0;
+		if (!pos[k] || st[k] >= pos[k]->n_states)
+			return -EINVAL;
+	}
+	for (k = 0; k < max(n, 1u); k++) {	/* every state's task(s), in chain order */
+		u32 t[WM_VOICE_TASKS], m = wm_voice_pcs(pos[k], st[k], t);
+
+		if (!m || np + m > WM_VOICE_TASKS)
+			return -EINVAL;		/* (a damaged table: nothing touched) */
+		memcpy(pc + np, t, m * sizeof(*t));
+		np += m;
+	}
 	if (off) {				/* the returns, silent meanwhile */
 		wm_state_write(off, 0);
 		wm_voice_rt[WM_VR_MON] = 0;
 		msleep(50);
 	}
-	if (wm_voice_task) {
-		if (wm_task(wm_voice_task, WM_TASK_REMOVE)) {
-			c->want = wm_voice_at;		/* nothing changed */
-			wm_voice_route();
-			return;
-		}
-		wm_voice_task = 0;
-		msleep(20);
+	if (wm_voice_drop())			/* the running ones out */
+		goto broken;
+	msleep(20);
+	for (k = 0; k < max(n, 1u); k++)
+		wm_state_write(pos[k], st[k]);	/* code and data */
+	memset(wm_chain_at, 0, sizeof(wm_chain_at));
+	for (k = 0; k < n; k++)
+		wm_chain_at[k] = e[k];
+	wm_voice_at = wm_chain_at[0];
+	for (unsigned int i = 0; i < wm_n_ctls; i++) {	/* the settings, each at its effect's position */
+		int p = wm_voice_place(&wm_ctls[i]);
+
+		if (p < 0)
+			continue;
+		if (wm_ctls[i].raw)
+			wm_raw_apply(&wm_ctls[i]);
+		else
+			wm_voice_setting_write(&wm_ctls[i], p);
 	}
-	wm_state_write(c, c->want);		/* code and data; nothing runs there now */
-	wm_voice_at = c->want;
-	for (unsigned int i = 0; i < wm_n_ctls; i++)
-		if (wm_voice_setting(&wm_ctls[i])) {
-			if (wm_ctls[i].raw)
-				wm_raw_apply(&wm_ctls[i]);
-			else
-				wm_state_write(&wm_ctls[i], wm_ctls[i].want);
+	for (k = 0; k < np; k++) {
+		int err = wm_task(pc[k], WM_TASK_ADD);
+
+		wm_voice_task[wm_voice_n++] = pc[k];	/* (no answer: maybe in - listed, so that it is taken out) */
+		if (err) {
+			wm_voice_drop();		/* not all in: the added ones out again */
+			goto broken;
 		}
-	if (pc && !wm_task(pc, WM_TASK_ADD))
-		wm_voice_task = pc;
-	else
-		c->want = wm_voice_at = 0;	/* no task in the place: no effect, the next choice tries again */
+	}
+	wm_voice_ok = true;
 	wm_voice_route();
+	return 0;
+broken:
+	if (wm_voice_n)
+		pr_warn("X-Fi Windows mode: voice change failed, %u task(s) still run (no effect routed; the next change retries)\n",
+			wm_voice_n);
+	else
+		pr_warn("X-Fi Windows mode: voice change failed (no effect routed; the next change retries)\n");
+	memset(wm_chain_at, 0, sizeof(wm_chain_at));
+	memset(wm_chain_want, 0, sizeof(wm_chain_want));
+	v->want = wm_voice_at = 0;
+	wm_voice_ok = false;
+	wm_voice_route();
+	return -EIO;
+}
+
+/* "DSP Voice Effect": a chain of one (or none) - the start's restore (errors: the state is the one wm_voice_set left) */
+static void wm_voice_apply(struct wm_ctl *c)
+{
+	unsigned int e = c->want;
+
+	mutex_lock(&wm_voice_lock);
+	wm_voice_set(&e, e ? 1 : 0);
+	mutex_unlock(&wm_voice_lock);
+}
+
+/* a write of "DSP Voice Effect" (wm_ctl_put; wm_voice_lock held): e alone, checked (Codex recheck 8CF6887C #2). 0 or an error.
+ * Its value and wm_chain_want are committed here, only when it ran (or without a DSP: the next start applies it) - a refusal
+ * before the card was touched (-EINVAL) leaves both as they were, a failure on the card (-EIO) leaves what runs (Codex recheck
+ * A432851F). *note: the chain changed */
+static int wm_voice_single(unsigned int e, bool live, bool *note)
+{
+	struct wm_ctl *v = wm_find_ctl(WM_VOICE);
+	unsigned int old[WM_CHAIN_MAX];
+	int err = 0;
+
+	memcpy(old, wm_chain_want, sizeof(old));
+	if (live)
+		err = wm_voice_set(&e, e ? 1 : 0);	/* (-EIO leaves wm_chain_want and WM_VOICE's want at what runs) */
+	if (!err) {
+		memset(wm_chain_want, 0, sizeof(wm_chain_want));
+		wm_chain_want[0] = e;
+		if (v)
+			v->want = e;
+	}
+	*note = memcmp(old, wm_chain_want, sizeof(old)) != 0;
+	return err;
+}
+
+/* the chain's variants are in this firmware: the six controls with WM_VOICE's states */
+static void wm_chain_check(void)
+{
+	static const char * const var[] = { WM_VOICE_ROUTE "Mid 1", WM_VOICE_ROUTE "Mid 2", WM_VOICE_ROUTE "Mid 3",
+					    WM_VOICE_ROUTE "End 2", WM_VOICE_ROUTE "End 3", WM_VOICE_ROUTE "End 4" };
+	const struct wm_ctl *v = wm_find_ctl(WM_VOICE);
+
+	wm_chain_ok = false;
+	if (!v)
+		return;
+	for (unsigned int i = 0; i < ARRAY_SIZE(var); i++) {
+		const struct wm_ctl *c = wm_find_ctl(var[i]);
+
+		if (!c || c->n_states != v->n_states)
+			return;
+		for (u32 s = 0; s < c->n_states; s++)
+			if (strcmp(c->st[s].label, v->st[s].label))
+				return;
+	}
+	wm_chain_ok = true;
 }
 
 /*
@@ -1228,6 +1442,32 @@ static void wm_mm_level_write(void)		/* wm_mm_lock, monitor on: Windows' slider 
 	wm_mm_at = g;
 }
 
+/*
+ * The voice effect's return to the headphones (Mic Monitor): the Voice tab's Level x the Mic Monitor level (2026-12-02, as
+ * ct_w2fx.c voice_mon_level: with an effect on Mic Monitor the Mic Monitor Level slider did nothing - the plain monitor it scales
+ * is off then). The route level's states jump the returns' params (target and current: scaled; the slope words as they are).
+ */
+static void wm_voice_mon_level(void)
+{
+	const struct wm_ctl *l = wm_find_ctl(WM_VOICE_LEVEL), *r = wm_find_ctl(WM_VOICE_ROUTE "Level");
+	const u32 one = ct_micmon_gain(CT_MICMON_ZERO);
+	u32 g = wm_mm_fit ? ct_micmon_gain(READ_ONCE(wm_mm_want)) : one;
+	const struct wm_state_ops *st;
+
+	if (!l || !r || l->want >= r->n_states || wm_voice_rt[WM_VR_MON] != 1)
+		return;
+	st = &r->st[l->want];
+	for (u32 k = 0; k < st->n; k++) {
+		u32 a = st->ops[2 * k] & 0x0FFFFFFF, v = st->ops[2 * k + 1];
+
+		if ((st->ops[2 * k] >> 28) != OP_WRITE)
+			continue;
+		if (g != one && ((a >= WM_PT_LO && a < WM_PT_HI) || (a >= WM_PT_LO - 0x4000 && a < WM_PT_HI - 0x4000)))
+			v = (u32)div_u64((u64)v * g, one);
+		wr(a, v);
+	}
+}
+
 static void wm_ctl_apply(struct wm_ctl *c)
 {
 	struct wm_state_ops *st = &c->st[c->want];
@@ -1251,7 +1491,7 @@ static void wm_ctl_apply(struct wm_ctl *c)
 		else if (!strcmp(c->name, WM_VOICE_MON) || !strcmp(c->name, WM_VOICE_REC))
 			wm_voice_route();
 		else if (wm_voice_setting(c))
-			wm_state_write(c, c->want);
+			wm_voice_setting_write(c, wm_voice_place(c));
 		return;
 	}
 
@@ -1403,7 +1643,12 @@ static void wm_apply_effects(void)
 		static const int rt[5] = { 0, 1, 0, 0, 1 };	/* the start's routing: Chorus' returns are open (it is silent) */
 
 		wm_voice_at = 0;
-		wm_voice_task = v ? wm_voice_pc(v, 0) : 0;
+		wm_voice_n = v ? wm_voice_pcs(v, 0, wm_voice_task) : 0;
+		memset(wm_chain_at, 0, sizeof(wm_chain_at));
+		wm_voice_ok = true;			/* the load's own state: Creative's Chorus task */
+		wm_chain_check();			/* this firmware's chain variants */
+		if (!wm_chain_ok)			/* (another firmware: its first effect alone) */
+			memset(wm_chain_want + 1, 0, sizeof(wm_chain_want) - sizeof(*wm_chain_want));
 		wm_voice_fed = false;
 		memcpy(wm_voice_rt, rt, sizeof(rt));
 	}
@@ -1413,6 +1658,11 @@ static void wm_apply_effects(void)
 	for (unsigned int i = 0; i < wm_n_ctls; i++)
 		if (wm_ctls[i].raw ? wm_ctls[i].raw_set : wm_ctls[i].want != wm_ctls[i].def)
 			wm_ctls[i].raw ? wm_raw_apply(&wm_ctls[i]) : wm_ctl_apply(&wm_ctls[i]);
+	if (wm_chain_ok && wm_chain_len(wm_chain_want) > 1) {	/* the chain chosen before: the loop put its first effect alone */
+		mutex_lock(&wm_voice_lock);
+		wm_voice_set(wm_chain_want, wm_chain_len(wm_chain_want));
+		mutex_unlock(&wm_voice_lock);
+	}
 	if (wm_svm_pg && wm_ctl_on(CT_SVM_SWITCH) && (READ_ONCE(wm_svm_want) != CT_SVM_STRENGTH_DEF || READ_ONCE(wm_svm_scout))) {
 		mutex_lock(&wm_svm_lock);		/* SVM on from the start (the trace's start state): strength / Scout */
 		wm_svm_strength_write();
@@ -2020,6 +2270,10 @@ void ct_winmode_free(struct kobject *kobj)
 	 * stayed and the next start used freed state) */
 	wm_free_ctls();
 	wm_auto_mute_added = wm_mic_boost_added = wm_bass_cutoff_added = wm_svm_added = wm_scout_added = wm_mm_added = false;
+	wm_chain_added = false;
+	wm_chain_kctl = wm_voice_kctl = NULL;
+	memset(wm_chain_want, 0, sizeof(wm_chain_want));
+	memset(wm_chain_at, 0, sizeof(wm_chain_at));
 	/* the binding is over: nothing may use this card (a later 20K1 binding sets them again in ct_winmode_init) */
 	wm.state = WM_IDLE;
 	wm.atc = NULL;
@@ -2137,6 +2391,7 @@ static void wm_eax_sync(const struct wm_ctl *p)
 static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct wm_ctl *c = &wm_ctls[kc->private_value];
+	bool chain_note = false;
 	long iv;
 
 	if (c->raw)
@@ -2163,8 +2418,21 @@ static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			}
 		if (v == c->want && !raw_on)
 			return 0;
-	} else if (v == c->want && strcmp(c->name, WM_EAX_PRESET)) {	/* an EAX preset chosen again puts its modulation back */
+	} else if (v == c->want && strcmp(c->name, WM_EAX_PRESET) &&	/* an EAX preset chosen again puts its modulation back */
+		   (strcmp(c->name, WM_VOICE) || (wm_chain_len(wm_chain_want) <= 1 && wm_voice_ok))) {
+		/* (the voice effect: its value = a chain's first - a chain of more, or a failed change, is a change; Codex
+		 * recheck 6BB1BEFD #2) */
 		return 0;
+	}
+	if (!strcmp(c->name, WM_VOICE)) {		/* a single effect (or none): the chain is that one, checked */
+		int err;
+
+		mutex_lock(&wm_voice_lock);
+		err = wm_voice_single(v, READ_ONCE(wm.state) == WM_RUNNING && !READ_ONCE(wm_gone), &chain_note);	/* (commits c->want) */
+		mutex_unlock(&wm_voice_lock);
+		if (chain_note && wm_chain_kctl)
+			snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_chain_kctl->id);
+		return err ? err : 1;
 	}
 	c->want = v;
 	if (!strcmp(c->name, WM_EAX_PRESET))
@@ -2189,6 +2457,8 @@ static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 				if (!strcmp(wm_ctls[i].name, "DSP Mic Capture Volume"))
 					wm_ctl_apply(&wm_ctls[i]);
 	}
+	if (chain_note && wm_chain_kctl)
+		snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_chain_kctl->id);
 	return 1;
 }
 
@@ -2512,8 +2782,10 @@ static int wm_mm_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	mutex_lock(&wm_mm_lock);
 	if (v != wm_mm_want) {
 		WRITE_ONCE(wm_mm_want, v);
-		if (wm_mm_fit && READ_ONCE(wm.state) == WM_RUNNING && !READ_ONCE(wm_gone) && wm_ctl_on(WM_MONITOR))
+		if (wm_mm_fit && READ_ONCE(wm.state) == WM_RUNNING && !READ_ONCE(wm_gone) && wm_ctl_on(WM_MONITOR)) {
 			wm_mm_level_write();
+			wm_voice_mon_level();		/* a voice effect on Mic Monitor follows it too */
+		}
 		r = 1;
 	}
 	mutex_unlock(&wm_mm_lock);
@@ -2530,8 +2802,104 @@ static const struct snd_kcontrol_new wm_mm_ctl = {
 	.tlv = { .p = wm_mm_tlv },
 };
 
+/* ---- "DSP Voice Chain" (2026-12-02, as ct_w2fx.c): the voice effects in a row - 4 integers, WM_VOICE's states, 0 = end;
+ * hidden (CARD), the tray's chain row writes it. A chain of one is "DSP Voice Effect" (kept in step both ways). Each effect
+ * once, at most one of Pitch/Chorus/Flanger (the Chorus' one delay line), no gaps; more than one only with this firmware's
+ * variants (wm_chain_ok). 4 is the cap: 8 heavy extra effects broke all audio on the Titanium (same DSP program). */
+
+static bool wm_chain_delay(const char *label)
+{
+	return !strcmp(label, "Pitch") || !strcmp(label, "Chorus") || !strcmp(label, "Flanger");
+}
+
+static int wm_chain_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	const struct wm_ctl *v = wm_find_ctl(WM_VOICE);
+
+	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	ui->count = WM_CHAIN_MAX;
+	ui->value.integer.min = 0;
+	ui->value.integer.max = v && v->n_states ? v->n_states - 1 : 0;
+	return 0;
+}
+
+static int wm_chain_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	mutex_lock(&wm_voice_lock);
+	for (int k = 0; k < WM_CHAIN_MAX; k++)
+		uv->value.integer.value[k] = wm_chain_want[k];
+	mutex_unlock(&wm_voice_lock);
+	return 0;
+}
+
+static int wm_chain_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	unsigned int e[WM_CHAIN_MAX] = { 0 }, n, delay = 0, first;
+	struct wm_ctl *v = wm_find_ctl(WM_VOICE);
+	bool note = false, running;
+	int r = 1;
+
+	if (!v)
+		return -EINVAL;
+	for (int k = 0; k < WM_CHAIN_MAX; k++) {
+		long x = uv->value.integer.value[k];
+
+		if (x < 0 || x >= (long)v->n_states)
+			return -EINVAL;
+		e[k] = x;
+	}
+	for (n = 0; n < WM_CHAIN_MAX && e[n]; n++) {
+		for (unsigned int j = 0; j < n; j++)
+			if (e[j] == e[n])
+				return -EINVAL;		/* each effect once */
+		if (wm_chain_delay(v->st[e[n]].label) && delay++)
+			return -EINVAL;			/* one delay line */
+	}
+	for (unsigned int k = n; k < WM_CHAIN_MAX; k++)
+		if (e[k])
+			return -EINVAL;			/* no gaps */
+	if (n > 1 && !wm_chain_ok)
+		return -EINVAL;
+	mutex_lock(&wm_voice_lock);
+	running = READ_ONCE(wm.state) == WM_RUNNING && !READ_ONCE(wm_gone);
+	if (!memcmp(e, wm_chain_want, sizeof(e)) && (wm_voice_ok || !running)) {
+		r = 0;			/* (after a failed change the same request tries again) */
+		goto out;
+	}
+	first = v->want;
+	r = running ? wm_voice_set(e, n) : 0;	/* an error leaves wm_chain_want and WM_VOICE's want at what runs */
+	if (!r) {			/* (no DSP: the next start applies it) */
+		memcpy(wm_chain_want, e, sizeof(e));
+		v->want = e[0];
+		r = 1;
+	}
+	note = v->want != first;
+out:
+	mutex_unlock(&wm_voice_lock);
+	if (note && wm_voice_kctl)
+		snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_voice_kctl->id);
+	return r;
+}
+
+static const struct snd_kcontrol_new wm_chain_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+	.name = WM_VOICE_CHAIN,
+	.info = wm_chain_info,
+	.get = wm_chain_get,
+	.put = wm_chain_put,
+};
+
 static void wm_register_controls(void)
 {
+	wm_chain_check();
+	if (!wm_chain_added && wm_chain_ok) {
+		struct snd_kcontrol *k = snd_ctl_new1(&wm_chain_ctl, wm.atc);
+
+		if (k && !snd_ctl_add(wm.atc->card, k)) {	/* (snd_ctl_add frees it on failure) */
+			wm_chain_kctl = k;
+			wm_chain_added = true;
+		}
+	}
 	if (!wm_bass_cutoff_added && wm_bass_calc &&
 	    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_bass_cutoff_ctl, wm.atc)))
 		wm_bass_cutoff_added = true;
@@ -2558,16 +2926,21 @@ static void wm_register_controls(void)
 			.put = wm_ctl_put,
 			.private_value = i,
 		};
+		struct snd_kcontrol *k;
 		int err;
 
 		if (c->registered || (int)i == wm_master || !strncmp(c->name, WM_VOICE_ROUTE, strlen(WM_VOICE_ROUTE)) ||
 		    !strcmp(c->name, WM_ROUTE_IN))
 			continue;
-		err = snd_ctl_add(wm.atc->card, snd_ctl_new1(&kn, wm.atc));
-		if (err)
+		k = snd_ctl_new1(&kn, wm.atc);
+		err = k ? snd_ctl_add(wm.atc->card, k) : -ENOMEM;
+		if (err) {
 			dev_warn(wm.atc->card->dev, "X-Fi Windows mode: control '%s' not created (%d)\n", c->name, err);
-		else
+		} else {
 			c->registered = true;
+			if (!strcmp(c->name, WM_VOICE))
+				wm_voice_kctl = k;	/* (the chain notifies it) */
+		}
 	}
 }
 

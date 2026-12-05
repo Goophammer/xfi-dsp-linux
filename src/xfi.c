@@ -122,6 +122,18 @@ static void ct_card_remove(struct pci_dev *pci)
 	snd_card_free(pci_get_drvdata(pci));
 }
 
+/* power-off and reboot: the card's DSP and bus mastering stopped (a running XtremeGamer DSP kept the PC from powering off,
+ * 2026-12-04; ctatc.c ct_atc_shutdown) */
+static void ct_card_shutdown(struct pci_dev *pci)
+{
+	struct snd_card *card = pci_get_drvdata(pci);
+
+	if (!card)
+		return;
+	ct_atc_shutdown(card->private_data);
+	pci_clear_master(pci);		/* no DMA while the board powers off */
+}
+
 #ifdef CONFIG_PM_SLEEP
 static int ct_card_suspend(struct device *dev)
 {
@@ -150,6 +162,7 @@ static struct pci_driver ct_driver = {
 	.id_table = ct_pci_dev_ids,
 	.probe = ct_card_probe,
 	.remove = ct_card_remove,
+	.shutdown = ct_card_shutdown,
 	.driver = {
 		.pm = CT_CARD_PM_OPS,
 	},

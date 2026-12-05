@@ -71,7 +71,7 @@ CONF=/etc/modprobe.d/xfi-dsp.conf		# old autostart (winmode_autostart=1, before 
 SVC=/etc/systemd/system/xfi-dsp.service
 DEPMODC=/etc/depmod.d/xfi-dsp.conf
 ANYBOARD=/etc/modprobe.d/xfi-dsp-anyboard.conf	# w2_force_board=1: the DSP mode tried on an unqualified SB0880 (asked at install)
-DKMS_VER=2026.12.01.3	# + the X-Fi Titanium (20K2), hp surround detection on the Titanium; 11.30: per-channel levels, .2: 4 GB VMEM fix + board gate (0043 rev 03/04), .3: Titanium Bass Boost Cutoff + EAX switches, .4: EAX voice feed only while recording, .5: Codex final review fixes, .6: Titanium reg_access for the SVM block (measurement), .7: SVM Strength (both cards), .8: Crystalizer Level 0-150 % (hp firmware), .9: SVM Scout Mode (both cards) + reload sets PipeWire up for its mode, .10: Mic Monitor level (both cards), .11: Scout release as fast as the attack, .12: stock controls greyed on the Titanium, EAX Mod + Voice controls hidden, .13: Codex recheck CA749EBF fixes (reg_access lock + lifetime, profile check), .14: opt-in DSP mode on other SB0880 boards (w2_force_board), .15: Codex recheck 0C0C71FE fixes, .16: a refused load keeps the running mode's status; 12.01: Codex recheck 01ED0EB1 fixes, .2: its follow-up (control writes checked, DSP Master required, safe-unload marker), .3: SVM Strength slider 0-100 (150 only via Scout)
+DKMS_VER=2026.12.04.3	# + the X-Fi Titanium (20K2), hp surround detection on the Titanium; 11.30: per-channel levels, .2: 4 GB VMEM fix + board gate (0043 rev 03/04), .3: Titanium Bass Boost Cutoff + EAX switches, .4: EAX voice feed only while recording, .5: Codex final review fixes, .6: Titanium reg_access for the SVM block (measurement), .7: SVM Strength (both cards), .8: Crystalizer Level 0-150 % (hp firmware), .9: SVM Scout Mode (both cards) + reload sets PipeWire up for its mode, .10: Mic Monitor level (both cards), .11: Scout release as fast as the attack, .12: stock controls greyed on the Titanium, EAX Mod + Voice controls hidden, .13: Codex recheck CA749EBF fixes (reg_access lock + lifetime, profile check), .14: opt-in DSP mode on other SB0880 boards (w2_force_board), .15: Codex recheck 0C0C71FE fixes, .16: a refused load keeps the running mode's status; 12.01: Codex recheck 01ED0EB1 fixes, .2: its follow-up (control writes checked, DSP Master required, safe-unload marker), .3: SVM Strength slider 0-100 (150 only via Scout); 12.04: Titanium rear mic + front-jack mute + Mic Jack Auto + Line-In, voice chain (both cards), Mic Monitor Level x voice, autostart voice Off, tray 5.1 speaker test, mode switch no longer restarts pipewire-pulse (PulseAudio apps keep playing); .2: Codex recheck BF99D36F mode switch (upmix only on X-Fi streams + restore, tray C locale), Titanium switch stops WirePlumber during the DSP load (silent DSP), read-only silent20k2 diagnostic; .3: Codex recheck CAA6C108 (Titanium switch refused while the X-Fi's devices are open), ent51 Crystalizer Level 0-100 (was 0-95: 5 missing steps), shutdown hook (DSP + 20K1 card stopped at power-off: the XtremeGamer PC did not power off)
 AUTO=/usr/local/sbin/xfi-dsp-autostart
 TRAY=/usr/local/bin/xfi-tray
 UPMIX=/usr/local/bin/xfi-upmix		# the old PipeWire Stereo Upmix (gone 2026-11-27): removed from older installs
@@ -128,26 +128,132 @@ DKMSEOF
 as_user() { if [ "$(id -u)" = 0 ]; then sudo -u "$U" "$@"; else "$@"; fi; }
 # pw_restart [units]: by default only WirePlumber, which reads the profile set when it sets up the card; apps stay
 # connected to PipeWire and are moved back to the card. Restarting pipewire or pipewire-pulse cuts every app off the
-# sound server, and some crash or quit (Elisa, Steam, 2026-11-24): pw_install adds pipewire-pulse only when the ent51
-# upmix setting changes (it reads it at start), pipewire only to drop the old pre-2026-10-30 node file.
+# sound server, and some crash or quit (Elisa, Steam, 2026-11-24; VLC silent, 2026-12-04): pw_install adds pipewire and
+# pipewire-pulse only to drop the old pre-2026-10-30 node file. (Until 2026-12-04 it also restarted pipewire-pulse when the
+# ent51 upmix file came or went - that is, at every hp <-> ent51 switch; see upmix_live.)
 pw_restart() {
 	local units=${1:-wireplumber}
 	# shellcheck disable=SC2086
 	as_user env XDG_RUNTIME_DIR=/run/user/$(id -u "$U") systemctl --user restart $units 2>/dev/null ||
 		echo "(restart it yourself: systemctl --user restart $units)"
 }
+# upmix_live off|restore: PipeWire's upmix on the streams already playing ON THE X-FI (pw-cli set-param on a playing stream
+# takes effect at once - measured 2026-12-04 on the X-Fi output, analysis/tools/upmix_realsink_test.py). Streams on other
+# outputs are never touched (Codex recheck BF99D36F mode switch #1: the first version switched every output stream).
+#   off (entering ent51, after the WirePlumber restart): waits for the X-Fi output to be back (up to 10 s; on the XtremeGamer
+#     the old one is gone before pw_install runs, so 'linked to the X-Fi' only exists afterwards), takes the output streams
+#     linked to it whose upmix is on, switches it off and notes them (node id + object.serial) in
+#     /run/user/<uid>/xfi-dsp-upmix-off. Nothing plays -> returns at once.
+#   restore (any other mode, and pw_remove): switches it on again on the noted streams that still exist (same serial), then
+#     forgets them - only what 'off' changed.
+# Best effort, never fails the caller: the upmix file covers new native streams, and with PipeWire's own defaults (1.6.11:
+# method none, lfe-cutoff 0) there is nothing audible to change anyway.
+upmix_live() {
+	local rt
+	rt=/run/user/$(id -u "$U")
+	command -v python3 >/dev/null && command -v pw-dump >/dev/null && command -v pw-cli >/dev/null || return 0
+	as_user env XDG_RUNTIME_DIR="$rt" python3 - "$1" "$rt/xfi-dsp-upmix-off" <<'PY' >/dev/null 2>&1 || true
+import json, os, subprocess, sys, time
+what, state = sys.argv[1], sys.argv[2]
+
+
+def dump():
+    try:
+        return json.loads(subprocess.run(['pw-dump'], capture_output=True, text=True, timeout=10).stdout or '[]')
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+
+def props(o):
+    return (o.get('info') or {}).get('props') or {}
+
+
+def upmix_on(o):
+    for d in ((o.get('info') or {}).get('params') or {}).get('Props') or []:
+        p = d.get('params') if isinstance(d, dict) else None
+        if isinstance(p, list):
+            v = dict(zip(p[0::2], p[1::2])).get('channelmix.upmix')
+            if v is not None:
+                return v is True
+    return False
+
+
+def setp(i, v):
+    try:
+        subprocess.run(['pw-cli', 'set-param', str(i), 'Props', '{ params = [ "channelmix.upmix", %s ] }' % v],
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def on_xfi(objs):
+    """(the X-Fi output's node ids, the output streams linked to it)"""
+    nodes = {o['id']: o for o in objs if o.get('type') == 'PipeWire:Interface:Node'}
+    xfi = {i for i, o in nodes.items()
+           if props(o).get('media.class') == 'Audio/Sink' and str(props(o).get('node.name', '')).endswith('.xfi-dsp')}
+    ids = {(o.get('info') or {}).get('output-node-id') for o in objs
+           if o.get('type') == 'PipeWire:Interface:Link' and (o.get('info') or {}).get('input-node-id') in xfi}
+    return xfi, [nodes[i] for i in sorted(x for x in ids if x in nodes)
+                 if props(nodes[i]).get('media.class') == 'Stream/Output/Audio']
+
+
+if what == 'off':
+    objs = dump()
+    if not any(o.get('type') == 'PipeWire:Interface:Node' and props(o).get('media.class') == 'Stream/Output/Audio'
+               for o in objs):
+        sys.exit(0)					# nothing plays
+    t0, since = time.monotonic(), None
+    while time.monotonic() - t0 < 10:			# the X-Fi output back, its streams linked again
+        xfi, streams = on_xfi(objs)
+        if xfi:
+            since = since or time.monotonic()
+            if (streams and time.monotonic() - since >= 0.5) or time.monotonic() - since >= 2:
+                break
+        else:
+            since = None
+        time.sleep(0.25)
+        objs = dump()
+    try:
+        keep = [l for l in open(state).read().split('\n') if l.strip()]
+    except OSError:
+        keep = []
+    for o in on_xfi(objs)[1]:
+        if upmix_on(o):
+            setp(o['id'], 'false')
+            keep.append('%d %s' % (o['id'], props(o).get('object.serial')))
+    if keep:
+        with open(state, 'w') as f:
+            f.write('\n'.join(keep) + '\n')
+else:
+    try:
+        noted = [l.split() for l in open(state).read().split('\n') if l.strip()]
+    except OSError:
+        sys.exit(0)
+    nodes = {o['id']: o for o in dump() if o.get('type') == 'PipeWire:Interface:Node'}
+    for n in noted:
+        if len(n) == 2 and n[0].isdigit():
+            o = nodes.get(int(n[0]))
+            if o and str(props(o).get('object.serial')) == n[1] and props(o).get('media.class') == 'Stream/Output/Audio':
+                setp(o['id'], 'true')
+    try:
+        os.unlink(state)
+    except OSError:
+        pass
+PY
+	return 0
+}
 pw_install() {
 	local units=wireplumber
 	[ -e "$PWC" ] && units="$units pipewire pipewire-pulse"
 	as_user rm -f "$PWC"
 	as_user mkdir -p "$(dirname "$PSET")" "$(dirname "$WPC")"
-	as_user cp src/xfi-dsp-output.conf src/xfi-dsp-input.conf src/xfi-dsp-mic.conf src/xfi-dsp-wuh.conf "$(dirname "$PSET")/"
+	as_user cp src/xfi-dsp-output.conf src/xfi-dsp-input.conf src/xfi-dsp-mic.conf src/xfi-dsp-wuh.conf src/xfi-dsp-linein.conf "$(dirname "$PSET")/"
 	P=$(dirname "$PSET")
 	case $MODE in
 	hp) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right	# Entertainment + Headphones
-	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh" ;;
+	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh $P/xfi-dsp-linein" ;;
 	ent51) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right
-	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh" ;;
+	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh $P/xfi-dsp-linein" ;;
 	*) OUT_MAP=left,right; IN_PATHS="$P/xfi-dsp-input" ;;
 	esac
 	OUT_MAP=${XFI_OUT_MAP:-$OUT_MAP}	# test firmwares with another channel layout, e.g. front-left,front-right,rear-left,rear-right
@@ -156,26 +262,29 @@ pw_install() {
 	as_user sh -c "sed 's|@PROFILE_SET@|$PSET|' src/wireplumber-xfi-dsp.conf > '$WPC'"
 	# 5.1 speakers: PipeWire would upmix stereo itself and put the full-range mix on the sub (its lfe-cutoff is 0); as on
 	# Windows, stereo stays stereo there (the card's Bass Redirection feeds the sub, and since 2026-11-26 the card's own Xpand/Surround spreads
-	# stereo, which needs it as stereo). It applies to all streams.
-	# (only apps started after a change get it; pipewire-pulse is restarted for it, see pw_restart)
+	# stereo, which needs it as stereo). It applies to all streams. It only matters where the user or the distro turned
+	# PipeWire's upmix on: its own defaults don't upmix (1.6.11, measured 2026-12-04).
+	# New native apps read the file at their start, PulseAudio apps once pipewire-pulse starts again (next login); it is
+	# NOT restarted for it any more, that cut every PulseAudio app off (VLC silent after each hp <-> ent51 switch,
+	# 2026-12-04). Streams already playing on the X-Fi are switched by upmix_live instead (and back when leaving ent51).
 	for d in $UPMIXC; do
 		if [ "$MODE" = ent51 ]; then
-			[ -e "$d" ] || units="$units pipewire-pulse"
 			as_user mkdir -p "$(dirname "$d")"
 			as_user sh -c "printf '%s\n' '# xfi-dsp ($MODE): no PipeWire upmix of stereo to 5.1 (xfi_dsp_install.sh)' 'stream.properties = { channelmix.upmix = false }' > '$d'"
 		else
-			[ -e "$d" ] && units="$units pipewire-pulse"
 			as_user rm -f "$d"
 		fi
 	done
 	pw_restart "$(echo "$units" | tr ' ' '\n' | awk '!s[$0]++' | xargs)"
+	if [ "$MODE" = ent51 ]; then upmix_live off; else upmix_live restore; fi
 	echo "PipeWire: $PSET, $WPC - pick the card profile 'X-Fi DSP' if it is not selected"
 }
 pw_remove() {
 	local units=wireplumber d
-	for d in $UPMIXC $PWC; do [ -e "$d" ] && units="wireplumber pipewire pipewire-pulse"; done
+	[ -e "$PWC" ] && units="wireplumber pipewire pipewire-pulse"	# not for the upmix files (see pw_install)
+	upmix_live restore
 	as_user rm -f $UPMIXC
-	as_user rm -f "$PWC" "$PSET" "$WPC" "$(dirname "$PSET")/xfi-dsp-output.conf" "$(dirname "$PSET")/xfi-dsp-input.conf" "$(dirname "$PSET")/xfi-dsp-mic.conf" "$(dirname "$PSET")/xfi-dsp-wuh.conf"
+	as_user rm -f "$PWC" "$PSET" "$WPC" "$(dirname "$PSET")/xfi-dsp-output.conf" "$(dirname "$PSET")/xfi-dsp-input.conf" "$(dirname "$PSET")/xfi-dsp-mic.conf" "$(dirname "$PSET")/xfi-dsp-wuh.conf" "$(dirname "$PSET")/xfi-dsp-linein.conf"
 	pw_restart "$units"
 }
 
@@ -360,8 +469,7 @@ reload_ti() {
 	st=$(cat /sys/kernel/xfi_dsp/winmode20k2 2>/dev/null || true)
 	# PipeWire set up for the mode just started, as a mode switch does (2026-11-30: the tray, restarted while ent51 ran,
 	# had set it up for ent51 right after an install; the reload started hp and its X-Fi DSP profile could not open the
-	# 8-channel stream - no sound). pw_install restarts WirePlumber (as pw_restart did here before), pipewire-pulse only if
-	# the ent51 upmix setting changes
+	# 8-channel stream - no sound). pw_install restarts WirePlumber (as pw_restart did here before), nothing else
 	MODE=$M
 	pw_install >/dev/null
 	case "$st" in
@@ -468,7 +576,7 @@ install)
 	install -D -m 755 src/xfi-dsp-mode.sh "$SWITCH"
 	for f in rearm.sh unstick.sh xfi_secureboot.sh; do install -D -m 755 "src/$f" "/usr/local/share/xfi-dsp/$f"; done
 	for f in xfi_dsp_install.sh xfi_profile.sh xfi_card_check.sh; do install -D -m 755 "src/$f" "/usr/local/share/xfi-dsp/src/$f"; done
-	for f in xfi-dsp-output.conf xfi-dsp-input.conf xfi-dsp-mic.conf xfi-dsp-wuh.conf xfi-dsp-profile.conf wireplumber-xfi-dsp.conf; do
+	for f in xfi-dsp-output.conf xfi-dsp-input.conf xfi-dsp-mic.conf xfi-dsp-wuh.conf xfi-dsp-linein.conf xfi-dsp-profile.conf wireplumber-xfi-dsp.conf; do
 		install -D -m 644 "src/$f" "/usr/local/share/xfi-dsp/src/$f"
 	done
 	if [ -d /etc/polkit-1 ]; then

@@ -154,5 +154,6 @@ int ct_atc_create(struct snd_card *card, struct pci_dev *pci,
 		  unsigned int rsr, unsigned int msr, int chip_type,
 		  unsigned int subsysid, struct ct_atc **ratc);
 int ct_atc_create_alsa_devs(struct ct_atc *atc);
+void ct_atc_shutdown(struct ct_atc *atc);	/* power-off/reboot: the DSP halted, the 20K1 stopped; frees nothing */
 
 #endif /* CTATC_H */

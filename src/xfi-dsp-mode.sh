@@ -6,7 +6,8 @@
 # (/etc/polkit-1/rules.d/49-xfi-dsp.rules) lets the user who installed it do that without a password.
 #   xfi-dsp-mode hp|ent51
 # Takes about 10 s: WirePlumber stops (apps keep running, PipeWire moves their sound back after), the card is reset, the installed driver loaded again, the DSP started in the new
-# mode, then the PipeWire output set up for it (7.1 or 5.1).
+# mode, then the PipeWire output set up for it (7.1 or 5.1). A program that uses the X-Fi directly (not through PipeWire)
+# must be closed first: the switch is refused while one has it open.
 set -u
 S=/usr/local/share/xfi-dsp
 M=${1:-}
@@ -43,6 +44,53 @@ if [ -w "$W2" ] && [ ! -e /sys/kernel/xfi_dsp/winmode ]; then
 		pw=$(as_user "$S/src/xfi_profile.sh" 2>&1) || { echo "selecting the X-Fi DSP output in PipeWire failed: $pw"; ok=1; }
 		return $ok
 	}
+	# WirePlumber off DURING the load (2026-12-04): with it running, PipeWire kept the X-Fi's playback device open and fed
+	# sound into the card through the whole DSP reload, and the DSP could come back silent - converters running, the
+	# playback buffer full, the recorder's What U Hear exact zeros, until a power cycle (reproduced 1 of 1 with
+	# analysis/tools/modeswitch_streams_test.py, players through the switch; 0 of 30 switches without a stream:
+	# analysis/ti20k2/silent_runs/). Stopping only WirePlumber makes PipeWire close the card's devices; apps stay connected
+	# and are moved back when it returns (ti_pipewire restarts it; the EXIT trap starts it on every other way out). As
+	# the XtremeGamer's rearm.sh does before its reload.
+	# Codex recheck CAA6C108: the load runs only once both devices are seen closed. A program that uses the X-Fi directly
+	# (not through PipeWire), or a WirePlumber that would not stop, keeps them open: then nothing is loaded - as on the
+	# XtremeGamer, whose rmmod fails while a device is open - and the message names who has it open.
+	xfi_pcm() {	# the X-Fi's folder in /proc/asound (the snd_ctxfi card with the DSP's device 6)
+		local d
+		for d in /sys/class/sound/card[0-9]*; do
+			case "$(readlink -f "$d/device/driver")" in */snd_ctxfi) ;; *) continue ;; esac
+			[ -e "/proc/asound/${d##*/}/pcm6p/sub0/status" ] && { echo "/proc/asound/${d##*/}"; return 0; }
+		done
+		return 1
+	}
+	pcm_busy() {	# 0 = the DSP's playback (6) and recording (7) devices are both closed; else BUSY = who has them open,
+		local f st pid who	# UNREAD = a status file that could not be read
+		BUSY= UNREAD=
+		for f in pcm6p pcm7c; do
+			st=$(cat "$C/$f/sub0/status" 2>/dev/null) || { UNREAD="$C/$f/sub0/status"; continue; }
+			[ "$st" = closed ] && continue
+			pid=$(sed -n 's/^owner_pid[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' <<<"$st")
+			[ -n "$pid" ] || pid=$(fuser "/dev/snd/pcmC${C##*card}D${f:3:2}" 2>/dev/null | awk '{print $1}')
+			who=; [ -n "$pid" ] && who=$(cat "/proc/$pid/comm" 2>/dev/null)
+			BUSY="$BUSY; device ${f:3:1} by ${who:-a program}${pid:+, pid $pid}"
+		done
+		BUSY=${BUSY#; }
+		[ -z "$BUSY$UNREAD" ]
+	}
+	pw_stop() {	# 0 = WirePlumber stopped and the X-Fi's devices closed; WirePlumber is started again on every way out
+		local wp=1
+		trap 'as_user systemctl --user start wireplumber 2>/dev/null' EXIT
+		as_user systemctl --user stop wireplumber 2>/dev/null || wp=0
+		C=$(xfi_pcm) || { echo "could not find the X-Fi's devices in /proc/asound - not switched"; return 1; }
+		for _ in $(seq 30); do		# PipeWire closes them right after; up to 3 s
+			pcm_busy && return 0
+			sleep 0.1
+		done
+		[ $wp = 1 ] || echo "(WirePlumber could not be stopped)"
+		if [ -n "$UNREAD" ]; then echo "could not check whether the X-Fi is in use ($UNREAD unreadable) - not switched"
+		else echo "the X-Fi is in use ($BUSY) - close it and switch again"; fi
+		return 1
+	}
+	pw_stop || exit 1		# (the tray shows the last line: 'Could not switch to ent51: the X-Fi is in use (...) - ...')
 	echo "== $M: loading it in the running driver (about 10 s)"
 	if ti_load "$M"; then
 		# exit 2 = the mode runs, but something around it failed (Codex final: was reported as plain success)

@@ -139,13 +139,33 @@ static const DECLARE_TLV_DB_SCALE(fx_master_tlv, -5000, 50, 1);
 static void wr(u32 reg, u32 val) { ct20k2_reg_write(fx.atc->hw, reg, val); }
 static u32 rd(u32 reg) { return ct20k2_reg_read(fx.atc->hw, reg); }
 
-/* voice effects / CMSS-3D Type state (what the DSP has) - reset at every load */
-static u32 voice_at, voice_task, spk_at;
+/* voice effects / CMSS-3D Type state (what the DSP has) - reset at every load. A voice state may run several tasks (2026-12-02,
+ * voice chain test: effects in a row, or extra load): added in the state's order, removed in reverse. */
+#define FX_VOICE_TASKS	9
+static u32 voice_at, spk_at;
+static u32 voice_task[FX_VOICE_TASKS], voice_n;	/* the tasks of the voice state that runs now */
+/*
+ * The voice CHAIN (2026-12-02, analysis/voice_chain/: chain_recipe.py, RESEARCH.md, card test hpvt): up to 4 voice effects in a
+ * row. Position 1 reads the mic, each later one the previous one's output (two spare data words), the last writes where the
+ * single effect does. The recipe links every effect per position ("DSP Voice Route Mid 1..3" = feeding the next, "End 2..4" =
+ * the last; a chain of one = FX_VOICE's states); a position's data sit at position 1's areas + fx_chain_delta (the settings
+ * controls' writes are moved there, chain_addr). Effects as FX_VOICE's states; chain_at[0] = voice_at.
+ */
+#define FX_CHAIN_MAX	4
+#define FX_VOICE_CHAIN	"DSP Voice Chain"
+static const int fx_chain_delta[FX_CHAIN_MAX] = { 0, 0x40, -0x40, -0x7C };	/* chain_recipe.py DELTA */
+static unsigned int chain_at[FX_CHAIN_MAX];	/* the effects running now (0 = end of the chain) */
+static unsigned int chain_want[FX_CHAIN_MAX];	/* "DSP Voice Chain" (chain_want[0] = FX_VOICE's want) */
+static bool chain_ok;				/* this firmware has the six position variants (chain_check, every load) */
+static bool voice_ok = true;			/* the tasks running are the ones listed for chain_at (voice_set) */
+static struct snd_kcontrol *fx_chain_kctl;	/* "DSP Voice Chain", once registered */
 static int voice_rt[5];
 enum { VR_INPUT, VR_DRY, VR_FEED, VR_REC, VR_MON };
 static unsigned int fx_mic_boost = 20;	/* dB: hw_adc_input_select's mic gain, which the load leaves */
 static bool fx_mic_ok, fx_front_on;	/* the front-mic block below */
 static void front_gain(void);
+static bool fx_line_at;			/* Line-In applied (the block after the front mic): recorder on the rear ADC, mic off */
+static void line_taps(void);
 
 static bool is_param(u32 a) { return a >= FX_PARAM_LO && a < FX_PARAM_HI; }
 static u32 op_addr(const u32 *ops, u32 k) { return ops[2 * k] & 0x0FFFFFFF; }
@@ -171,7 +191,7 @@ static bool fx_rec_mic = true;			/* the start state: 'Mic' */
 
 static void rec_mic_publish(void)		/* under fx.lock */
 {
-	WRITE_ONCE(fx_rec_mic, !on(FX_REC_SOURCE));	/* state 0 = 'Mic' (no such control: the mic) */
+	WRITE_ONCE(fx_rec_mic, !on(FX_REC_SOURCE) && !fx_line_at);	/* state 0 = 'Mic' (no such control: the mic); Line-In: stereo */
 }
 
 static bool wanted(const char *name)
@@ -533,7 +553,7 @@ static bool raw_addr_ok(u32 a)
 			    (a >= 0x100000 && a < 0x108000 && (a & 0x1FFF) >= 0x1000));
 }
 
-static u32 voice_pc(const struct fx_ctl *c, u32 state)	/* the state's task entry (0 = none) */
+static u32 voice_pc(const struct fx_ctl *c, u32 state)	/* the state's first task entry (0 = none): CMSS-3D Type */
 {
 	for (u32 k = 0; k < c->st[state].n; k++)
 		if ((c->st[state].ops[2 * k] >> 28) == OP_TASK)
@@ -541,24 +561,81 @@ static u32 voice_pc(const struct fx_ctl *c, u32 state)	/* the state's task entry
 	return 0;
 }
 
+/* the state's task entries in order (at most FX_VOICE_TASKS; a state with more is refused: 0) */
+static u32 voice_pcs(const struct fx_ctl *c, u32 state, u32 *pc)
+{
+	u32 n = 0;
+
+	for (u32 k = 0; k < c->st[state].n; k++)
+		if ((c->st[state].ops[2 * k] >> 28) == OP_TASK) {
+			if (n == FX_VOICE_TASKS)
+				return 0;
+			pc[n++] = c->st[state].ops[2 * k] & 0x0FFFFFFF;
+		}
+	return n;
+}
+
 /* a setting of the voice effect that is loaded now ("DSP Voice <label> ...") */
-static bool voice_setting(const struct fx_ctl *c)
+/* the chain position (0..3) of the running effect whose setting c is ("DSP Voice <label> ..."); -1: none of them */
+static int voice_place(const struct fx_ctl *c)
 {
 	const struct fx_ctl *v = find(FX_VOICE);
 	size_t n = strlen(FX_VOICE_PRE), l;
 
-	if (!v || !voice_at || strncmp(c->name, FX_VOICE_PRE, n))
-		return false;
-	l = strlen(v->st[voice_at].label);
-	return !strncmp(c->name + n, v->st[voice_at].label, l) && (c->name[n + l] == ' ' || !c->name[n + l]);
+	if (!v || strncmp(c->name, FX_VOICE_PRE, n))
+		return -1;
+	for (int k = 0; k < FX_CHAIN_MAX; k++) {
+		unsigned int e = chain_at[k];
+
+		if (!e || e >= v->n_states)
+			break;
+		l = strlen(v->st[e].label);
+		if (!strncmp(c->name + n, v->st[e].label, l) && (c->name[n + l] == ' ' || !c->name[n + l]))
+			return k;
+	}
+	return -1;
+}
+
+static bool voice_setting(const struct fx_ctl *c)
+{
+	return voice_place(c) >= 0;
+}
+
+/* a setting's address at chain position k: position 1's data areas (chain_recipe.py FOOT: XGP 0x540+25, YGP 0x740+14,
+ * inparms 0x760+15) moved by the position's offset; anything else (delay-line taps, outparms, code) stays */
+static u32 chain_addr(u32 a, int k)
+{
+	u32 i;
+
+	if (k <= 0 || k >= FX_CHAIN_MAX || a < 0x100000 || a >= 0x102000)
+		return a;
+	i = (a - 0x100000) / 4;
+	if ((i >= 0x540 && i < 0x559) || (i >= 0x740 && i < 0x74E) || (i >= 0x760 && i < 0x76F))
+		return a + 4 * fx_chain_delta[k];
+	return a;
+}
+
+/* a voice setting control's state at its effect's chain position */
+static void voice_setting_write(const struct fx_ctl *c, int k)
+{
+	const struct fx_state *st = &c->st[c->want];
+
+	for (u32 j = 0; j < st->n; j++)
+		if (op_write(st->ops, j))
+			wr(chain_addr(op_addr(st->ops, j), k), st->ops[2 * j + 1]);
 }
 
 static void raw_apply(const struct fx_ctl *c)
 {
-	if (!strncmp(c->name, FX_VOICE_PRE, strlen(FX_VOICE_PRE)) && !voice_setting(c))
-		return;				/* a voice effect's settings: kept, written when it is loaded */
+	int k = 0;
+
+	if (!strncmp(c->name, FX_VOICE_PRE, strlen(FX_VOICE_PRE))) {
+		k = voice_place(c);
+		if (k < 0)
+			return;			/* a voice effect's settings: kept, written when it is loaded */
+	}
 	for (u32 j = 0; j < c->st[0].n; j++) {
-		u32 a = op_addr(c->st[0].ops, j);
+		u32 a = chain_addr(op_addr(c->st[0].ops, j), k);	/* (its chain position's data) */
 
 		if (a >= FX_COEF_LO && a < FX_COEF_HI) {
 			u32 mem = FX_FMEM + ((a >> 12) & 3) * 0x2000 + 2 * (a & 0xFFF);
@@ -618,7 +695,7 @@ static void eax_route(void)
 {
 	const struct fx_ctl *sw = find(FX_EAX_SWITCH), *lvl = find(FX_EAX_LEVEL), *mic = find(FX_EAX_MIC);
 	bool mon = on(FX_EAX_MIC) && on(FX_MONITOR);
-	bool rec = on(FX_EAX_REC) && READ_ONCE(fx_capturing) && !on(FX_REC_SOURCE);	/* source state 0 = Mic */
+	bool rec = on(FX_EAX_REC) && READ_ONCE(fx_capturing) && !on(FX_REC_SOURCE) && !fx_line_at;	/* source state 0 = Mic */
 	int feed = mon || rec;
 	int hear = on(FX_EAX_SWITCH) && (mon || on(FX_EAX_AUDIO));
 
@@ -654,14 +731,39 @@ void ct_w2fx_capture(bool on)
 	schedule_work(&capture_work);
 }
 
-static void voice_level(void)
+/*
+ * The voice effect's return to the headphones (Mic Monitor): the Voice tab's Level x the Mic Monitor level (2026-12-02, user: with
+ * an effect on Mic Monitor the Mic Monitor Level slider did nothing - the plain monitor it scales is off then). The route level's
+ * states jump the returns' params (target and current: scaled; the slope words as they are). Under fx.lock.
+ */
+static void voice_mon_level(void)
 {
 	const struct fx_ctl *l = find(FX_VOICE_LEVEL), *r = find(FX_VOICE_ROUTE "Level");
+	const u32 one = ct_micmon_gain(CT_MICMON_ZERO);
+	u32 g = mm_fit ? ct_micmon_gain(READ_ONCE(mm_want)) : one;
+	const struct fx_state *st;
+
+	if (!l || !r || l->want >= r->n_states || voice_rt[VR_MON] != 1)
+		return;
+	st = &r->st[l->want];
+	for (u32 k = 0; k < st->n; k++) {
+		u32 a = op_addr(st->ops, k), v = st->ops[2 * k + 1];
+
+		if (!op_write(st->ops, k))
+			continue;
+		if (g != one && ((a >= FX_PT_LO && a < FX_PT_HI) || (a >= FX_PT_LO - 0x4000 && a < FX_PT_HI - 0x4000)))
+			v = (u32)div_u64((u64)v * g, one);
+		wr(a, v);
+	}
+}
+
+static void voice_level(void)
+{
+	const struct fx_ctl *l = find(FX_VOICE_LEVEL);
 
 	if (l && voice_rt[VR_REC] == 1)		/* else the recording's share stays down */
 		state_write(l, l->want);
-	if (l && r && l->want < r->n_states && voice_rt[VR_MON] == 1)
-		state_write(r, l->want);
+	voice_mon_level();
 }
 
 /* the mic into the effect, its output to the headphones instead of the plain monitor, to the reverb and to the recording */
@@ -669,7 +771,7 @@ static void voice_route(void)
 {
 	static const char * const name[] = { FX_VOICE_ROUTE "Input", FX_VOICE_ROUTE "Dry", FX_VOICE_ROUTE "Feed",
 					     FX_VOICE_ROUTE "Recording", FX_VOICE_ROUTE "Monitor" };
-	bool act = voice_at && voice_task;
+	bool act = voice_at && voice_n;
 	bool mon = act && on(FX_VOICE_MON) && on(FX_MONITOR);
 	bool rec = act && on(FX_VOICE_REC);
 	int want[5] = { act, !mon, mon || rec, rec, mon };
@@ -692,41 +794,170 @@ static void voice_route(void)
 	}
 }
 
-static void voice_apply(struct fx_ctl *c)
+static unsigned int chain_len(const unsigned int *e)
 {
-	const struct fx_ctl *off = find(FX_VOICE_ROUTE "Monitor");
-	u32 pc = voice_pc(c, c->want);
+	unsigned int n = 0;
 
-	if (c->want == voice_at && voice_task)
-		return;
+	while (n < FX_CHAIN_MAX && e[n])
+		n++;
+	return n;
+}
+
+/*
+ * Under fx.lock: the chain e[0..n-1] of FX_VOICE's states (n = 0: no effect = its 'Off', Creative's Chorus task; n = 1: its own
+ * states). The returns silent, the running tasks out (last added first), every position's code and data written (nothing runs
+ * there now), each effect's settings at its position, the tasks in (in chain order: the first effect runs first), the routes.
+ * 0, or an error (Codex rechecks 6BB1BEFD #1 and 8CF6887C #1, 2026-12-02): a task command without its answer may have been
+ * carried out or not - the DSP's list is not readable - so ANY failed command makes the state unknown: every listed task is
+ * tried out (voice_drop: one failure doesn't stop the others; what doesn't come out stays listed, an ADD without answer is
+ * listed too, as maybe running), NO effect routed (the plain voice), chain_want and FX_VOICE's want = none, voice_ok false (no
+ * 'this chain runs' shortcut: the same request tries again, the next change takes the leftovers out first; a reload of the
+ * mode clears it all); -EIO
+ */
+/* every listed task out, last added first; the ones whose removal fails stay listed, in order. Returns how many stayed */
+static unsigned int voice_drop(void)
+{
+	u32 kept[FX_VOICE_TASKS];
+	unsigned int n = 0;
+
+	for (unsigned int i = voice_n; i-- > 0; )
+		if (ct_wm20k2_task(voice_task[i], FX_TASK_REMOVE))
+			kept[n++] = voice_task[i];
+	for (unsigned int i = 0; i < n; i++)
+		voice_task[i] = kept[n - 1 - i];
+	voice_n = n;
+	return n;
+}
+
+static int voice_set(const unsigned int *e, unsigned int n)
+{
+	static const char * const var[2][FX_CHAIN_MAX] = {	/* [last][position] */
+		{ FX_VOICE_ROUTE "Mid 1", FX_VOICE_ROUTE "Mid 2", FX_VOICE_ROUTE "Mid 3", NULL },
+		{ NULL, FX_VOICE_ROUTE "End 2", FX_VOICE_ROUTE "End 3", FX_VOICE_ROUTE "End 4" } };
+	struct fx_ctl *v = find(FX_VOICE);
+	const struct fx_ctl *off = find(FX_VOICE_ROUTE "Monitor"), *pos[FX_CHAIN_MAX];
+	unsigned int st[FX_CHAIN_MAX], np = 0, k;
+	u32 pc[FX_VOICE_TASKS];
+
+	if (!v || n > FX_CHAIN_MAX || (n > 1 && !chain_ok))
+		return -EINVAL;
+	if (voice_ok && voice_n && chain_len(chain_at) == n && !memcmp(chain_at, e, n * sizeof(*e)))
+		return 0;			/* this chain runs */
+	for (k = 0; k < max(n, 1u); k++) {
+		pos[k] = n <= 1 ? v : find(var[k == n - 1][k]);
+		st[k] = n ? e[k] : 0;
+		if (!pos[k] || st[k] >= pos[k]->n_states)
+			return -EINVAL;
+	}
+	for (k = 0; k < max(n, 1u); k++) {	/* every state's task(s), in chain order */
+		u32 t[FX_VOICE_TASKS], m = voice_pcs(pos[k], st[k], t);
+
+		if (!m || np + m > FX_VOICE_TASKS)
+			return -EINVAL;		/* (a damaged table: nothing touched) */
+		memcpy(pc + np, t, m * sizeof(*t));
+		np += m;
+	}
 	if (off) {				/* the returns, silent meanwhile */
 		state_write(off, 0);
 		voice_rt[VR_MON] = 0;
 		msleep(50);
 	}
-	if (voice_task) {
-		if (ct_wm20k2_task(voice_task, FX_TASK_REMOVE)) {
-			c->want = voice_at;	/* nothing changed */
-			voice_route();
-			return;
-		}
-		voice_task = 0;
-		msleep(20);
+	if (voice_drop())			/* the running ones out */
+		goto broken;
+	msleep(20);
+	for (k = 0; k < max(n, 1u); k++)
+		state_write(pos[k], st[k]);	/* code and data */
+	memset(chain_at, 0, sizeof(chain_at));
+	for (k = 0; k < n; k++)
+		chain_at[k] = e[k];
+	voice_at = chain_at[0];
+	for (unsigned int i = 0; i < fx.n; i++) {	/* the settings, each at its effect's position */
+		int p = voice_place(&fx.c[i]);
+
+		if (p < 0)
+			continue;
+		if (fx.c[i].raw)
+			raw_apply(&fx.c[i]);
+		else
+			voice_setting_write(&fx.c[i], p);
 	}
-	state_write(c, c->want);		/* code and data; nothing runs there now */
-	voice_at = c->want;
-	for (unsigned int i = 0; i < fx.n; i++)
-		if (voice_setting(&fx.c[i])) {
-			if (fx.c[i].raw)
-				raw_apply(&fx.c[i]);
-			else
-				state_write(&fx.c[i], fx.c[i].want);
+	for (k = 0; k < np; k++) {
+		int err = ct_wm20k2_task(pc[k], FX_TASK_ADD);
+
+		voice_task[voice_n++] = pc[k];	/* (no answer: maybe in - listed, so that it is taken out) */
+		if (err) {
+			voice_drop();		/* not all in: the added ones out again */
+			goto broken;
 		}
-	if (pc && !ct_wm20k2_task(pc, FX_TASK_ADD))
-		voice_task = pc;
-	else
-		c->want = voice_at = 0;		/* no task in the place: no effect, the next choice tries again */
+	}
+	voice_ok = true;
 	voice_route();
+	return 0;
+broken:
+	if (voice_n)
+		pr_warn("X-Fi 20K2 effects: voice change failed, %u task(s) still run (no effect routed; the next change retries)\n",
+			voice_n);
+	else
+		pr_warn("X-Fi 20K2 effects: voice change failed (no effect routed; the next change retries)\n");
+	memset(chain_at, 0, sizeof(chain_at));
+	memset(chain_want, 0, sizeof(chain_want));
+	v->want = voice_at = 0;
+	voice_ok = false;
+	voice_route();
+	return -EIO;
+}
+
+/* "DSP Voice Effect": a chain of one (or none) - the load's restore (errors: the state is the one voice_set left) */
+static void voice_apply(struct fx_ctl *c)
+{
+	unsigned int e = c->want;
+
+	voice_set(&e, e ? 1 : 0);
+}
+
+/* a write of "DSP Voice Effect" (fx_put, under fx.lock): e alone, checked (Codex recheck 8CF6887C #2: the error was dropped).
+ * 0 or an error. Its value and chain_want are committed here, only when it ran (or without a DSP: the next load applies it) -
+ * a refusal before the card was touched (-EINVAL) leaves both as they were, a failure on the card (-EIO) leaves what runs
+ * (Codex recheck A432851F: the value was set before the check). *note: the chain changed */
+static int voice_single(unsigned int e, bool live, bool *note)
+{
+	struct fx_ctl *v = find(FX_VOICE);
+	unsigned int old[FX_CHAIN_MAX];
+	int err = 0;
+
+	memcpy(old, chain_want, sizeof(old));
+	if (live)
+		err = voice_set(&e, e ? 1 : 0);	/* (-EIO leaves chain_want and FX_VOICE's want at what runs) */
+	if (!err) {
+		memset(chain_want, 0, sizeof(chain_want));
+		chain_want[0] = e;
+		if (v)
+			v->want = e;
+	}
+	*note = memcmp(old, chain_want, sizeof(old)) != 0;
+	return err;
+}
+
+/* the chain's variants are in this firmware: the six controls with FX_VOICE's states (every load) */
+static void chain_check(void)
+{
+	static const char * const var[] = { FX_VOICE_ROUTE "Mid 1", FX_VOICE_ROUTE "Mid 2", FX_VOICE_ROUTE "Mid 3",
+					    FX_VOICE_ROUTE "End 2", FX_VOICE_ROUTE "End 3", FX_VOICE_ROUTE "End 4" };
+	const struct fx_ctl *v = find(FX_VOICE);
+
+	chain_ok = false;
+	if (!v)
+		return;
+	for (unsigned int i = 0; i < ARRAY_SIZE(var); i++) {
+		const struct fx_ctl *c = find(var[i]);
+
+		if (!c || c->n_states != v->n_states)
+			return;
+		for (u32 s = 0; s < c->n_states; s++)
+			if (strcmp(c->st[s].label, v->st[s].label))
+				return;
+	}
+	chain_ok = true;
 }
 
 /* all of the master's gains down to 1e-5 or back to the control's state, as glides (the CMSS-3D Type swap) */
@@ -1015,7 +1246,7 @@ static void apply(struct fx_ctl *c)
 		else if (!strcmp(c->name, FX_VOICE_MON) || !strcmp(c->name, FX_VOICE_REC))
 			voice_route();
 		else if (voice_setting(c))
-			state_write(c, c->want);
+			voice_setting_write(c, voice_place(c));
 		return;
 	}
 	if (!strcmp(c->name, FX_BASS_LEVEL)) {
@@ -1061,6 +1292,8 @@ static void apply(struct fx_ctl *c)
 		if (sub && sub->slider && sub->want != sub->def)
 			sub_apply(sub);
 	}
+	if (!strcmp(c->name, FX_REC_SOURCE) && fx_line_at)
+		line_taps();			/* Line-In keeps the recorder (the source's writes above re-pointed it) */
 	if (!strcmp(c->name, FX_REC_SOURCE))
 		rec_mic_publish();
 	if (find(FX_EAX_REC) && (!strcmp(c->name, FX_EAX_AUDIO) || !strcmp(c->name, FX_MONITOR) ||
@@ -1142,6 +1375,7 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	struct fx_ctl *c = &fx.c[kc->private_value];
 	unsigned int v;
 	int r = 1;
+	bool chain_note = false;
 
 	mutex_lock(&fx.lock);
 	if (fx.gone || !c->st) {
@@ -1195,8 +1429,18 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			r = 0;
 			goto out;
 		}
-	} else if (v == c->want && strcmp(c->name, FX_EAX_PRESET)) {	/* an EAX preset again puts its modulation back */
+	} else if (v == c->want && strcmp(c->name, FX_EAX_PRESET) &&	/* an EAX preset again puts its modulation back */
+		   (strcmp(c->name, FX_VOICE) || (chain_len(chain_want) <= 1 && voice_ok))) {
+		/* (the voice effect: its value = a chain's first - a chain of more, or a failed change, is a change; Codex
+		 * recheck 6BB1BEFD #2) */
 		r = 0;
+		goto out;
+	}
+	if (!strcmp(c->name, FX_VOICE)) {		/* a single effect (or none): the chain is that one, checked */
+		int err = voice_single(v, fx.live && !fx.mismatch, &chain_note);	/* (it commits c->want) */
+
+		if (err)
+			r = err;
 		goto out;
 	}
 	c->want = v;
@@ -1212,6 +1456,8 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	}
 out:
 	mutex_unlock(&fx.lock);
+	if (chain_note && fx_chain_kctl)
+		snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &fx_chain_kctl->id);
 	if (r > 0 && !strcmp(c->name, FX_EAX_PRESET))	/* the Mod sliders moved */
 		for (unsigned int i = 0; i < fx.n; i++)
 			if (fx.c[i].kctl && !strncmp(fx.c[i].name, FX_EAX_MOD, strlen(FX_EAX_MOD)))
@@ -1247,8 +1493,9 @@ static int boost_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		return 0;
 	WRITE_ONCE(fx_mic_boost, db);
 	if (fx.atc && !READ_ONCE(fx.gone)) {
-		ct20k2_mic_boost(fx.atc->hw, db);	/* the rear mic's analog gain, kept for Rear */
 		mutex_lock(&fx.lock);
+		if (!fx_line_at)			/* (Line-In: the ADC has the line's gain; Line-In off writes this one) */
+			ct20k2_mic_boost(fx.atc->hw, db);	/* the rear mic's analog gain, kept for Rear */
 		if (fx.live && fx_mic_ok && fx_front_on)
 			front_gain();
 		mutex_unlock(&fx.lock);
@@ -1288,6 +1535,26 @@ static u32 fx_gate_fw[2][3];			/* per gate: the load's target, slope, current */
 static u32 fx_in_fw[16][2], fx_tap_fw[8][2];	/* the load's LO, HI */
 static unsigned int fx_mic_front, fx_route_test, fx_tap_test;
 static bool fx_mic_gated, fx_tap_ok;
+/*
+ * Line-In (2026-12-03, user: 'how about adding line-in input?'). The rear pink jack is the WM8775's combo input: mic = GPIO 14 +
+ * ADC input 1 at +20 dB (the load's choice), line = input 2 (ct20k2_adc_input; the stock driver's two cases, Windows' line-in
+ * mode in the 11-28 jack trace). Both converters of that ADC run in hp and ent51: SRC24 = RX4 left (0x045/0x145, read by nothing
+ * at all), SRC25 = RX4 right (0x0c5/0x1c5, read only by the mic chain's inputs, params 0x5a/0x5b). The recorder's 8 AMOPs
+ * (slots 0x720..0x750 -> SRC36 = left, 0x760..0x790 -> SRC37 = right; writer 157 stores 36 first = the left channel; checked
+ * at every load, fx_rec_ok; analysis/tools/ti_linein_map.py) then read SRC24 / SRC25 straight (the tap test's way: 4 sample
+ * phases, ring + 0x400 k): stereo, dry - no mic effects, EAX or voice, and no mono copy. The mic is off meanwhile (the jack is
+ * the line): converter 25 back on the rear ADC (no front-mic route), the mic chain's inputs 0x5a/0x5b at 0, so Mic Monitor,
+ * EAX and the voice effects hear nothing. Off: the recording source's AMOPs, the mic ADC with Mic Boost, then the jack's route
+ * and its levels. "DSP Line-In Capture Switch" (PipeWire's input port "Line In" sets it, its other two ports clear it) and
+ * "DSP Line-In Capture Volume" (the ADC's gain on the line, -12..+24 dB, 0 = the stock driver's line level).
+ */
+#define FX_LINE_DB_MIN	(-12)
+#define FX_LINE_DB_MAX	24
+static const DECLARE_TLV_DB_SCALE(fx_line_tlv, FX_LINE_DB_MIN * 100, 100, 0);
+static bool fx_line_want;		/* the switch */
+static int fx_line_db;			/* the line's ADC gain, dB */
+static bool fx_line_adc;		/* the ADC was last set to the line by us (a frozen driver's load can't set it back) */
+static bool fx_rec_ok;			/* this firmware's recorder and rear converters as above (mic_layout_ok) */
 /* receiver 5 (front mic) may be on only while a VERIFIED playback stream runs: with it on, a converter start never ran (2026-11-29);
  * ct_wm20k2.c brackets every converter start with ct_w2fx_stream_stopping / ct_w2fx_stream_started (Codex recheck) */
 static bool fx_stream_ready, fx_rx5_route;
@@ -1304,10 +1571,44 @@ static const u32 fx_front_gain[25] = {	/* round(2^24 * 10^((dB - 24) / 20)), dB 
 	0x10270b, 0x121f98, 0x1455b6, 0x16d0e7, 0x19999a, 0x1cb943, 0x203a7e, 0x242935, 0x2892c2, 0x2d8622, 0x331427,
 	0x394faf, 0x404de6, 0x48268e, 0x50f44e, 0x5ad50d, 0x65ea5a, 0x7259db, 0x804dce, 0x8ff59a, 0xa1866c, 0xb53bef,
 	0xcb5918, 0xe42905, 0x1000000 };
+/*
+ * The front mic's jack (2026-12-02, user: Front selected with the mic in the REAR jack howled like feedback at high Mic Boost with
+ * Crystalizer on): an empty front mic line picks up the front-panel cable's headphone lines, and Mic Monitor loops it back.
+ * Windows ramps the front mic's DSP gain to 0 while GPIO input 8 says the jack is empty and back up on plug (jack trace 23:17);
+ * so do we: jack_fn polls it, front_gain() writes 0 while empty (the load's slope ramps it). -1 = not polled yet (as plugged).
+ */
+static int fx_front_jack = -1;
+/*
+ * "DSP Mic Jack" Rear / Front / Auto (2026-12-02, user: 'if mic is in front jack then switch to it, if in rear then switch to
+ * rear'). fx_mic_front = the jack in use (what mic_apply routes), fx_mic_sel = the setting. Auto, the default: Front while
+ * GPIO input 8 says a plug is in the front mic jack, else Rear - 'front wins': plugging a headset in front means 'this one
+ * now', pulling it falls back to the rear mic; the rear jack's sense (input 7, high = plugged) is only logged. A change needs
+ * the same answer on two polls in a row (up to 2 s: a wobbly plug doesn't flip it); the first poll after a load decides at
+ * once. w2_front_mic_sense=0 (front panels without jack sense): the front mic is never muted and Auto stays on Rear.
+ */
+#define FX_JACK_AUTO	2
+static unsigned int fx_mic_sel = FX_JACK_AUTO;
+static int fx_front_plug = -1;		/* input 8 as read: 1 plugged, 0 empty, -1 not polled yet */
+static int fx_rear_jack = -1;		/* input 7 as read (logged only) */
+static int fx_auto_seen = -1;		/* Auto: the jack the previous poll wanted, -1 = no change pending */
+static bool fx_auto_first;		/* set at a load: the next poll decides without waiting */
+static struct snd_kcontrol *fx_inuse_kctl;
+static bool w2_front_mic_sense = true;
+module_param(w2_front_mic_sense, bool, 0644);
+MODULE_PARM_DESC(w2_front_mic_sense, "20K2: use the front mic jack's sense (GPIO input 8): the empty front mic muted, "
+		 "Mic Jack Auto follows it (off: never muted, Auto = Rear)");
+
+static bool auto_front(void)
+{
+	return READ_ONCE(w2_front_mic_sense) && fx_front_plug == 1;
+}
+
 static void front_gain(void)		/* under fx.lock */
 {
+	u32 g = fx_front_jack ? fx_front_gain[min(READ_ONCE(fx_mic_boost), 24u)] : 0;
+
 	for (int i = 0; i < 2; i++)
-		wr(fx_mic_in_gain[i], fx_front_on ? fx_front_gain[min(READ_ONCE(fx_mic_boost), 24u)] : fx_mic_in_fw[i]);
+		wr(fx_mic_in_gain[i], fx_line_at ? 0 : fx_front_on ? g : fx_mic_in_fw[i]);
 }
 
 static u32 in_addr(int i) { return FX_IN_BASE + 0x100 * (i / 2) + 0x80 * (i & 1); }
@@ -1404,11 +1705,66 @@ static void mic_tap(unsigned int t)
 
 static void mic_apply(bool front)
 {
-	if (!fx_stream_ready)
-		return;				/* remembered: ct_w2fx_stream_started applies it */
+	if (!fx_stream_ready || fx_line_at)
+		return;				/* remembered: ct_w2fx_stream_started / Line-In off applies it */
 	unsigned int m = READ_ONCE(fx_route_test);
 
 	mic_route(m ? m : front ? FX_FRONT_MASK : 0, front && !m);
+}
+
+/* under fx.lock: the recorder on the rear ADC - left (SRC36's 4 AMOPs) = SRC24, right (SRC37's) = SRC25, 4 sample phases each */
+static void line_taps(void)
+{
+	for (int i = 0; i < 8; i++)
+		amop_wr(tap_addr(i), with_x(fx_tap_fw[i][0], (i < 4 ? 0x181 : 0x191) + 0x400 * (i & 3)), fx_tap_fw[i][1]);
+}
+
+/* under fx.lock, fx.live, fx_mic_ok, fx_rec_ok; sleeps (I2C). The mic chain stays at 0 while the ADC changes inputs. */
+static void line_set(bool on)
+{
+	if (on == fx_line_at)
+		return;
+	if (on) {
+		fx_line_at = true;
+		fx_tap_test = 0;			/* (a diagnostic tap ends: the recorder is the line's now) */
+		front_gain();				/* the mic chain's inputs to 0 first */
+		if (fx_rx5_route || fx_front_on)
+			mic_route(0, false);		/* converter 25 back on the rear ADC: the line's right */
+		ct20k2_adc_input(fx.atc->hw, true, READ_ONCE(fx_line_db));
+		WRITE_ONCE(fx_line_adc, true);
+		line_taps();
+	} else {
+		const struct fx_ctl *c = find(FX_REC_SOURCE);
+
+		if (c)
+			state_write(c, c->want);	/* the recording source's inputs back */
+		ct20k2_adc_input(fx.atc->hw, false, READ_ONCE(fx_mic_boost));	/* the mic, with the chain still at 0 */
+		WRITE_ONCE(fx_line_adc, false);
+		fx_line_at = false;
+		if (READ_ONCE(fx_mic_front) || READ_ONCE(fx_route_test))
+			mic_apply(READ_ONCE(fx_mic_front));	/* the front route first (with its level), once a stream runs */
+		front_gain();				/* the mic chain's inputs: the front mic's level, or the load's */
+	}
+	rec_mic_publish();
+	if (find(FX_EAX_REC))
+		eax_route();
+	dev_info(fx.atc->card->dev, "X-Fi 20K2: line-in %s\n", on ?
+		 "on: the rear jack at line level (ADC input 2), recorded in stereo (converters 24/25), the mic off" :
+		 "off: the mic back on the rear ADC and in the recording");
+}
+
+/* under fx.lock, the load's end: the ADC as fx_line_at says - a line left on by a frozen driver's load back to the mic, else the
+ * mic's gain (the load's mic selection set +20 dB). Codex recheck 77301A6E #1: done after the unlock, a Line-In chosen in between
+ * (line_put, the switch exists on a reload) was switched back to the mic here - the recorder on the line, the ADC on the mic. */
+static void line_adc_settle(void)
+{
+	if (fx_line_at)
+		return;
+	if (READ_ONCE(fx_line_adc)) {
+		ct20k2_adc_input(fx.atc->hw, false, READ_ONCE(fx_mic_boost));
+		WRITE_ONCE(fx_line_adc, false);
+	} else if (READ_ONCE(fx_mic_boost) != 20)
+		ct20k2_mic_boost(fx.atc->hw, READ_ONCE(fx_mic_boost));
 }
 
 /* the load's last writes: the 16 ingress AMOPs (each must read an I2S slot), the 8 'Mic' AMOPs (Codex's values), the gates */
@@ -1416,12 +1772,18 @@ static bool mic_layout_ok(const u8 *d, size_t off)
 {
 	u32 in[16][2] = { { 0 } }, tap[8][2] = { { 0 } }, gate[2][3] = { { 0 } };
 	u32 in_seen = 0, tap_seen = 0, gate_seen = 0;	/* which words the load really wrote (Codex recheck B8: a zero was taken as data) */
+	u32 tap_src[8] = { 0 };			/* Line-In: the converter each recorder AMOP's slot feeds (SRC input map, last write) */
 
+	fx_rec_ok = false;
 	for (size_t p = 32; p + 8 <= off; p += 8) {
 		u32 w0 = get_unaligned_le32(d + p), a = w0 & 0x0FFFFFFF, v = get_unaligned_le32(d + p + 4);
 
 		if (w0 >> 28 != OP_WRITE)
 			continue;
+		/* SRC_IMAP 0x1a0008 + 0x100 i: ARC slot bits 0-11, converter bits 24-31; the recorder's slots 0x720 + 0x10 k */
+		if (a >= 0x1A0008 && a < 0x1A0008 + 0x100 * 256 && !((a - 0x1A0008) & 0xFF) && (v & 0xFFF) >= 0x720 &&
+		    (v & 0xFFF) < 0x7A0 && !(v & 0xF))
+			tap_src[((v & 0xFFF) - 0x720) / 0x10] = v >> 24;
 		if (a >= FX_IN_BASE && a < FX_IN_BASE + 0x800 && !(a & 0x7B)) {
 			u32 i = (a - FX_IN_BASE) / 0x80;
 
@@ -1473,6 +1835,12 @@ static bool mic_layout_ok(const u8 *d, size_t off)
 	for (int i = 0; i < 8; i++)
 		if (((tap[i][0] >> 4) & 0x3FFF) != 0xE0C + 0x10 * i)
 			fx_tap_ok = false;
+	/* Line-In: the 8 AMOPs plain 'X x 1' reads (LO 0x7000xxx1, HI 0) into SRC36 (left) / SRC37 (right), converter 24 on the
+	 * rear ADC's left lane (25's right lane is checked above) - hp and ent51 both */
+	fx_rec_ok = tap_seen == 0xFFFF && ((in[12][0] >> 4) & 0x3FFF) == 0x045 && ((in[13][0] >> 4) & 0x3FFF) == 0x145;
+	for (int i = 0; i < 8; i++)
+		if ((tap[i][0] & ~(0x3FFFu << 4)) != 0x70000001 || tap[i][1] || tap_src[i] != (i < 4 ? 36u : 37u))
+			fx_rec_ok = false;
 	memcpy(fx_in_fw, in, sizeof(in));
 	memcpy(fx_tap_fw, tap, sizeof(tap));
 	memcpy(fx_gate_fw, gate, sizeof(gate));
@@ -1514,8 +1882,8 @@ static int rtest_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	if (!fx.atc)
 		return -ENODEV;
 	mutex_lock(&fx.lock);
-	if (!fx.live || !fx_mic_ok)
-		e = -EBUSY;			/* not applied: say so (Codex: it used to cache and report success) */
+	if (!fx.live || !fx_mic_ok || fx_line_at)
+		e = -EBUSY;			/* not applied: say so (Codex: it used to cache and report success); Line-In: no mic routes */
 	else {
 		WRITE_ONCE(fx_route_test, v);
 		mic_apply(READ_ONCE(fx_mic_front));
@@ -1558,8 +1926,8 @@ static int ttest_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	mutex_lock(&fx.lock);
 	if (v == fx_tap_test)
 		e = 0;				/* off while off: nothing to undo (Codex B8: it rewrote the Mic AMOPs under What U Hear) */
-	else if (!fx.live || !fx_mic_ok || (v && (!fx_tap_ok || !rec_source_mic())) || (v == 2 && !fx_stream_ready))
-		e = -EBUSY;			/* only on hp's Mic recording source, whose AMOPs these are; the front tap with a running stream */
+	else if (!fx.live || !fx_mic_ok || (v && (!fx_tap_ok || !rec_source_mic() || fx_line_at)) || (v == 2 && !fx_stream_ready))
+		e = -EBUSY;			/* only on hp's Mic recording source, whose AMOPs these are (not Line-In's); the front tap with a running stream */
 	else {
 		WRITE_ONCE(fx_tap_test, v);
 		mic_tap(v);
@@ -1582,24 +1950,33 @@ static bool fx_ttest_added;
 
 static int jack_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 {
-	static const char *const names[] = { "Rear", "Front" };
+	static const char *const names[] = { "Rear", "Front", "Auto" };	/* (Rear/Front keep 0/1: saved states) */
 
-	return snd_ctl_enum_info(ui, 1, 2, names);
+	return snd_ctl_enum_info(ui, 1, 3, names);
 }
 
 static int jack_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
-	uv->value.enumerated.item[0] = READ_ONCE(fx_mic_front);
+	uv->value.enumerated.item[0] = READ_ONCE(fx_mic_sel);
 	return 0;
+}
+
+static void inuse_notify(void)			/* the tray shows which jack Auto uses */
+{
+	struct snd_kcontrol *k = READ_ONCE(fx_inuse_kctl);
+
+	if (k && fx.atc)
+		snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &k->id);
 }
 
 static int jack_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	unsigned int v = uv->value.enumerated.item[0];
+	bool front, changed;
 
-	if (v > 1)
+	if (v > FX_JACK_AUTO)
 		return -EINVAL;
-	if (v == READ_ONCE(fx_mic_front))
+	if (v == READ_ONCE(fx_mic_sel))
 		return 0;
 	if (!fx.atc)
 		return -ENODEV;
@@ -1608,10 +1985,17 @@ static int jack_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		mutex_unlock(&fx.lock);
 		return -EBUSY;
 	}
-	WRITE_ONCE(fx_mic_front, v);
-	if (fx.live)
-		mic_apply(v);
+	WRITE_ONCE(fx_mic_sel, v);
+	fx_auto_seen = -1;
+	/* Auto before the first poll: the jack in use stays, the poll decides */
+	front = v == FX_JACK_AUTO ? (fx_front_plug < 0 ? !!fx_mic_front : auto_front()) : v;
+	changed = front != !!fx_mic_front;
+	WRITE_ONCE(fx_mic_front, front);
+	if (fx.live && changed)
+		mic_apply(front);
 	mutex_unlock(&fx.lock);
+	if (changed)
+		inuse_notify();
 	return 1;
 }
 
@@ -1623,6 +2007,54 @@ static const struct snd_kcontrol_new fx_jack_ctl = {
 	.put = jack_put,
 };
 static bool fx_jack_added;
+
+/* "DSP Mic Jack In Use" (read only, not in alsamixer): the jack the mic is recorded from now - with Auto, the one it chose */
+static int inuse_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	static const char *const names[] = { "Rear", "Front" };
+
+	return snd_ctl_enum_info(ui, 1, 2, names);
+}
+
+static int inuse_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.enumerated.item[0] = READ_ONCE(fx_mic_front) ? 1 : 0;
+	return 0;
+}
+
+static const struct snd_kcontrol_new fx_inuse_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+	.access = SNDRV_CTL_ELEM_ACCESS_READ,
+	.name = "DSP Mic Jack In Use",
+	.info = inuse_info,
+	.get = inuse_get,
+};
+static bool fx_inuse_added;
+
+/* Auto (jack_fn): route the jack the poll wants; a change needs the same answer twice, the first poll after a load at once */
+static void jack_auto(void)
+{
+	bool want, changed = false;
+
+	mutex_lock(&fx.lock);
+	want = auto_front();
+	if (READ_ONCE(fx_mic_sel) != FX_JACK_AUTO || !fx.live || !fx_mic_ok || want == !!fx_mic_front) {
+		fx_auto_seen = -1;
+	} else if (fx_auto_first || fx_auto_seen == want) {
+		WRITE_ONCE(fx_mic_front, want);
+		mic_apply(want);
+		fx_auto_seen = -1;
+		changed = true;
+	} else {
+		fx_auto_seen = want;		/* once more on the next poll */
+	}
+	fx_auto_first = false;
+	mutex_unlock(&fx.lock);
+	if (changed) {
+		dev_info(fx.atc->card->dev, "X-Fi 20K2: mic jack Auto -> %s\n", want ? "front" : "rear");
+		inuse_notify();
+	}
+}
 
 /*
  * "DSP Auto Mute Speakers" (SB0880): the speakers (GPIO 11) off while the front-panel headphones are in (GPIO input 13 low),
@@ -1639,6 +2071,7 @@ static void jack_fn(struct work_struct *w)
 {
 	u32 d;
 	bool on;
+	int fj, plug, rj;
 
 	if (!fx.atc || READ_ONCE(fx.gone) || !READ_ONCE(fx.live))
 		return;
@@ -1652,6 +2085,29 @@ static void jack_fn(struct work_struct *w)
 			 d & (1 << 13) ? "out" : "in", on ? "on" : "muted");
 		fx_spk_on = on;
 	}
+	plug = (d & (1 << 8)) ? 0 : 1;		/* the front mic's jack (input 8, low = plugged) */
+	fj = READ_ONCE(w2_front_mic_sense) ? plug : 1;	/* its gain follows (sense off: never muted) */
+	if (fj != fx_front_jack || plug != fx_front_plug) {
+		mutex_lock(&fx.lock);
+		fx_front_plug = plug;
+		if (fj != fx_front_jack) {
+			fx_front_jack = fj;
+			if (fx.live && fx_mic_ok && fx_front_on)
+				front_gain();
+		}
+		mutex_unlock(&fx.lock);
+		if (READ_ONCE(w2_front_mic_sense))
+			dev_info(fx.atc->card->dev, "X-Fi 20K2: front mic jack %s\n", plug ? "in use" : "empty (front mic muted)");
+		else
+			dev_info(fx.atc->card->dev, "X-Fi 20K2: front mic jack %s (sense off: never muted, Auto = rear)\n",
+				 plug ? "in use" : "empty");
+	}
+	rj = (d & (1 << 7)) ? 1 : 0;		/* the rear mic/line jack (input 7, HIGH = plugged): logged only */
+	if (rj != fx_rear_jack) {
+		fx_rear_jack = rj;
+		dev_info(fx.atc->card->dev, "X-Fi 20K2: rear mic jack %s\n", rj ? "in use" : "empty");
+	}
+	jack_auto();
 	schedule_delayed_work(&jack_work, msecs_to_jiffies(FX_JACK_MS));
 }
 
@@ -1682,6 +2138,111 @@ static const struct snd_kcontrol_new fx_mute_ctl = {
 };
 
 static const DECLARE_TLV_DB_SCALE(fx_boost_tlv, 0, 100, 0);
+/* "DSP Line-In Capture Switch" / "... Volume" (the Line-In block above): one alsamixer element "DSP Line-In", capture view */
+static int line_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(fx_line_want);
+	return 0;
+}
+
+static int line_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	bool v = !!uv->value.integer.value[0];
+	int e = 1;
+
+	if (!fx.atc)
+		return -ENODEV;
+	mutex_lock(&fx.lock);
+	if (v == fx_line_want)
+		e = 0;
+	else {
+		WRITE_ONCE(fx_line_want, v);	/* also without a DSP: the next load applies it */
+		if (fx.live && fx_mic_ok && fx_rec_ok && !fx.gone)
+			line_set(v);
+	}
+	mutex_unlock(&fx.lock);
+	return e;
+}
+
+static const struct snd_kcontrol_new fx_line_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "DSP Line-In Capture Switch",
+	.info = snd_ctl_boolean_mono_info,
+	.get = line_get,
+	.put = line_put,
+};
+
+static int linevol_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	ui->count = 1;
+	ui->value.integer.min = FX_LINE_DB_MIN;
+	ui->value.integer.max = FX_LINE_DB_MAX;
+	return 0;
+}
+
+static int linevol_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(fx_line_db);
+	return 0;
+}
+
+static int linevol_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	long db = uv->value.integer.value[0];
+	int e = 1;
+
+	if (db < FX_LINE_DB_MIN || db > FX_LINE_DB_MAX)
+		return -EINVAL;
+	if (!fx.atc)
+		return -ENODEV;
+	mutex_lock(&fx.lock);
+	if (db == fx_line_db)
+		e = 0;
+	else {
+		WRITE_ONCE(fx_line_db, db);
+		if (fx_line_at && !fx.gone)
+			ct20k2_adc_input(fx.atc->hw, true, db);
+	}
+	mutex_unlock(&fx.lock);
+	return e;
+}
+
+static const struct snd_kcontrol_new fx_linevol_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "DSP Line-In Capture Volume",
+	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+	.info = linevol_info,
+	.get = linevol_get,
+	.put = linevol_put,
+	.tlv = { .p = fx_line_tlv },
+};
+static bool fx_line_added;
+
+/* the two Line-In controls, both or neither: PipeWire's Line In port needs the switch, the tray's row the level. Codex recheck
+ * 77301A6E #3: the switch went first and counted as done, so a failed level left the port without its level for good. Now the
+ * level first, the switch second (the port only once both are there); a failed switch takes the level out again and the next load
+ * tries both. Not under fx.lock (snd_ctl_remove_id takes the controls lock). Returns how many were added. */
+static unsigned int line_register(void)
+{
+	struct snd_kcontrol *k = snd_ctl_new1(&fx_linevol_ctl, NULL), *s;
+	struct snd_ctl_elem_id id;
+
+	if (!k || snd_ctl_add(fx.atc->card, k)) {	/* (snd_ctl_add frees it on failure) */
+		dev_warn(fx.atc->card->dev, "X-Fi 20K2: the Line-In level control could not be added - no Line-In until the next load\n");
+		return 0;
+	}
+	id = k->id;
+	s = snd_ctl_new1(&fx_line_ctl, NULL);
+	if (!s || snd_ctl_add(fx.atc->card, s)) {
+		snd_ctl_remove_id(fx.atc->card, &id);
+		dev_warn(fx.atc->card->dev, "X-Fi 20K2: the Line-In switch could not be added - no Line-In until the next load\n");
+		return 0;
+	}
+	fx_line_added = true;
+	return 2;
+}
+
 static const struct snd_kcontrol_new fx_boost_ctl = {
 	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 	.name = "DSP Mic Boost Capture Volume",
@@ -1840,8 +2401,10 @@ static int mm_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	mutex_lock(&fx.lock);
 	if (v != mm_want) {
 		WRITE_ONCE(mm_want, v);
-		if (fx.live && !fx.mismatch && mm_fit && on(FX_MONITOR))
+		if (fx.live && !fx.mismatch && mm_fit && on(FX_MONITOR)) {
 			mm_level_write();
+			voice_mon_level();		/* a voice effect on Mic Monitor follows it too */
+		}
 		r = 1;
 	}
 	mutex_unlock(&fx.lock);
@@ -1858,6 +2421,101 @@ static const struct snd_kcontrol_new fx_mm_ctl = {
 	.tlv = { .p = fx_mm_tlv },
 };
 static bool fx_mm_added;
+
+/* ---- "DSP Voice Chain" (2026-12-02): the voice effects in a row - 4 integers, FX_VOICE's states, 0 = end; hidden (CARD), the
+ * tray's chain editor writes it. A chain of one is "DSP Voice Effect" (kept in step both ways). Each effect once (its settings
+ * controls are its own), at most one of Pitch/Chorus/Flanger (they share the Chorus' delay line), no gaps; more than one effect
+ * only with this firmware's variants (chain_ok). Over 4 heavy effects the DSP would run out of time (TestLoad8): 4 is the cap. */
+static bool fx_chain_added;
+
+static bool chain_delay(const char *label)
+{
+	return !strcmp(label, "Pitch") || !strcmp(label, "Chorus") || !strcmp(label, "Flanger");
+}
+
+static int chain_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	const struct fx_ctl *v;
+
+	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	ui->count = FX_CHAIN_MAX;
+	ui->value.integer.min = 0;
+	mutex_lock(&fx.lock);
+	v = fx.gone ? NULL : find(FX_VOICE);
+	ui->value.integer.max = v && v->n_states ? v->n_states - 1 : 0;
+	mutex_unlock(&fx.lock);
+	return 0;
+}
+
+static int chain_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	mutex_lock(&fx.lock);
+	for (int k = 0; k < FX_CHAIN_MAX; k++)
+		uv->value.integer.value[k] = chain_want[k];
+	mutex_unlock(&fx.lock);
+	return 0;
+}
+
+static int chain_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	unsigned int e[FX_CHAIN_MAX] = { 0 }, n, delay = 0, first;
+	struct snd_ctl_elem_id id;
+	bool note = false;
+	struct fx_ctl *v;
+	int r = -EINVAL;
+
+	mutex_lock(&fx.lock);
+	v = fx.gone ? NULL : find(FX_VOICE);
+	if (!v)
+		goto out;
+	for (int k = 0; k < FX_CHAIN_MAX; k++) {
+		long x = uv->value.integer.value[k];
+
+		if (x < 0 || x >= (long)v->n_states)
+			goto out;
+		e[k] = x;
+	}
+	for (n = 0; n < FX_CHAIN_MAX && e[n]; n++) {
+		for (unsigned int j = 0; j < n; j++)
+			if (e[j] == e[n])
+				goto out;		/* each effect once */
+		if (chain_delay(v->st[e[n]].label) && delay++)
+			goto out;			/* one delay line */
+	}
+	for (unsigned int k = n; k < FX_CHAIN_MAX; k++)
+		if (e[k])
+			goto out;			/* no gaps */
+	if (n > 1 && !chain_ok)
+		goto out;
+	r = 0;
+	if (!memcmp(e, chain_want, sizeof(e)) && (voice_ok || !fx.live))
+		goto out;			/* (after a failed change the same request tries again) */
+	first = v->want;
+	if (fx.live && !fx.mismatch)
+		r = voice_set(e, n);		/* an error leaves chain_want and FX_VOICE's want at what runs */
+	if (!r) {			/* (no DSP: the next load applies it) */
+		memcpy(chain_want, e, sizeof(e));
+		v->want = e[0];
+		r = 1;
+	}
+	if (v->want != first && v->kctl) {
+		note = true;
+		id = v->kctl->id;
+	}
+out:
+	mutex_unlock(&fx.lock);
+	if (note)
+		snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &id);
+	return r;
+}
+
+static const struct snd_kcontrol_new fx_chain_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+	.name = FX_VOICE_CHAIN,
+	.info = chain_info,
+	.get = chain_get,
+	.put = chain_put,
+};
 
 /* ---- parse / lifecycle ----------------------------------------------------------------------------------------- */
 static void free_states(struct fx_ctl *c)
@@ -1950,6 +2608,7 @@ void ct_w2fx_offline(void)
 	fx.live = false;
 	fx_stream_ready = false;
 	fx_rx5_route = false;			/* the load rewrites the routing; io_quiet switches receiver 5 off */
+	fx_line_at = false;			/* (the ADC may stay on the line: fx_line_adc, the next load decides) */
 	WRITE_ONCE(fx_route_in, false);
 	mutex_unlock(&fx.lock);
 	ct_legacy_controls(fx.atc->card, true);	/* (re)load, halt, suspend: the original mixer active again until a load ends */
@@ -2116,6 +2775,7 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 	/* the mic layout with the table, before 'live' (Codex B8: published after it, a put in between used the old graph's data) */
 	fx_mic_ok = fx.atc->hw->model == CTSB0880 && mic_layout_ok(d, off);
 	fx_tap_test = 0;				/* the load wrote the 'Mic' AMOPs back */
+	fx_line_at = false;				/* ... and selected the mic ADC (a frozen driver's load can't: fx_line_adc) */
 	fx.live = !fx.mismatch;
 	if (fx.live) {
 		/* the values chosen before (a reload, or set while no DSP ran); Bass Boost level only via its switch */
@@ -2130,7 +2790,12 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 		svm_check(find(CT_SVM_SWITCH));		/* this firmware's SVM: the strength works, or Creative's words only */
 		mm_check(find(FX_MONITOR));		/* this firmware's Mic Monitor: the level works, or on/off only */
 		voice_at = 0;				/* the start: Creative's Chorus task, nothing on its input */
-		voice_task = v ? voice_pc(v, 0) : 0;
+		voice_n = v ? voice_pcs(v, 0, voice_task) : 0;
+		memset(chain_at, 0, sizeof(chain_at));
+		voice_ok = true;			/* the load's own state: Creative's Chorus task */
+		chain_check();				/* this firmware's chain variants */
+		if (!chain_ok)				/* (another firmware: its first effect alone) */
+			memset(chain_want + 1, 0, sizeof(chain_want) - sizeof(*chain_want));
 		memcpy(voice_rt, rt, sizeof(rt));
 		spk_at = 0;				/* the start's spatializer (Headphones) */
 		{
@@ -2152,6 +2817,8 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 			if ((c->registered || wanted(c->name)) && (c->raw ? c->raw_set : c->want != c->def) && c != bl)
 				apply(c);
 		}
+		if (chain_ok && chain_len(chain_want) > 1)	/* the chain chosen before: the loop put its first effect alone */
+			voice_set(chain_want, chain_len(chain_want));
 		if (bl && on(FX_BASS_SWITCH) && (bl->want != bl->at || (bass_calc && bass_fc_at != READ_ONCE(bass_fc_want)))) {
 			bl->at = bl->want;		/* nothing plays yet during a load: straight there */
 			if (bass_calc)
@@ -2163,12 +2830,14 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 		if (find(FX_EAX_REC))
 			eax_route();			/* EAX in the recording: the switches' combination */
 		rec_mic_publish();			/* the new table's source (the load wrote it; apply() above if it differs) */
+		/* Line-In as chosen before: here, not with the front-mic route below - it only switches receiver 5 off */
+		if (fx_mic_ok && fx_rec_ok && READ_ONCE(fx_line_want))
+			line_set(true);
 		/* the front-mic route NOT here: with receiver 5 on before the playback converter starts, the converter never ran
 		 * (2026-11-29, every load with Front selected: CTL 0x...ce, CA still) - ct_w2fx_stream_started() applies it */
 	}
+	line_adc_settle();				/* (in the lock: a Line-In put can't come between) */
 	mutex_unlock(&fx.lock);
-	if (READ_ONCE(fx_mic_boost) != 20)		/* the load's mic selection set 20 dB */
-		ct20k2_mic_boost(fx.atc->hw, READ_ONCE(fx_mic_boost));
 	if (!fx_boost_added && !snd_ctl_add(fx.atc->card, snd_ctl_new1(&fx_boost_ctl, NULL))) {
 		fx_boost_added = true;
 		added++;
@@ -2184,6 +2853,15 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 	if (!fx_scout_added && svm_pg && !snd_ctl_add(fx.atc->card, snd_ctl_new1(&fx_scout_ctl, NULL))) {
 		fx_scout_added = true;
 		added++;
+	}
+	if (!fx_chain_added && chain_ok) {
+		struct snd_kcontrol *k = snd_ctl_new1(&fx_chain_ctl, NULL);
+
+		if (k && !snd_ctl_add(fx.atc->card, k)) {	/* (snd_ctl_add frees it on failure) */
+			fx_chain_kctl = k;
+			fx_chain_added = true;
+			added++;
+		}
 	}
 	if (!fx_mm_added && mm_fit && !snd_ctl_add(fx.atc->card, snd_ctl_new1(&fx_mm_ctl, NULL))) {
 		fx_mm_added = true;
@@ -2203,12 +2881,27 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 		fx_jack_added = true;
 		added++;
 	}
+	if (!fx_line_added && fx_mic_ok && fx_rec_ok)
+		added += line_register();
+	if (!fx_inuse_added && fx_mic_ok) {
+		struct snd_kcontrol *k = snd_ctl_new1(&fx_inuse_ctl, NULL);
+
+		if (k && !snd_ctl_add(fx.atc->card, k)) {	/* (snd_ctl_add frees it on failure) */
+			WRITE_ONCE(fx_inuse_kctl, k);
+			fx_inuse_added = true;
+			added++;
+		}
+	}
 	if (fx.atc->hw->model == CTSB0880) {
 		if (!fx_mute_added && !snd_ctl_add(fx.atc->card, snd_ctl_new1(&fx_mute_ctl, NULL))) {
 			fx_mute_added = true;
 			added++;
 		}
 		fx_spk_on = -1;			/* the load / a resume may have reset GPIO 11: write it again */
+		mutex_lock(&fx.lock);
+		fx_auto_first = true;		/* Mic Jack Auto: the first poll after a load decides at once */
+		fx_auto_seen = -1;
+		mutex_unlock(&fx.lock);
 		if (READ_ONCE(fx.live))
 			mod_delayed_work(system_wq, &jack_work, 0);
 	}
@@ -2278,7 +2971,7 @@ void ct_w2fx_stream_started(void)
 		return;
 	mutex_lock(&fx.lock);
 	fx_stream_ready = true;
-	if (fx.live && fx_mic_ok && (fx_mic_front || fx_route_test))	/* the load left the rear mic */
+	if (fx.live && fx_mic_ok && (fx_mic_front || fx_route_test))	/* the load left the rear mic (Line-In: nothing, mic_apply) */
 		mic_apply(fx_mic_front);
 	mutex_unlock(&fx.lock);
 }
@@ -2342,10 +3035,18 @@ void ct_w2fx_free(void)
 	fx.n = 0;
 	fx.mismatch = false;
 	fx_boost_added = fx_jack_added = fx_mute_added = fx_rtest_added = fx_ttest_added = fx_cutoff_added = false;
+	fx_inuse_added = false;
+	WRITE_ONCE(fx_inuse_kctl, NULL);
+	fx_front_plug = fx_rear_jack = fx_auto_seen = -1;
+	fx_chain_added = false;
+	fx_chain_kctl = NULL;
+	memset(chain_want, 0, sizeof(chain_want));
+	memset(chain_at, 0, sizeof(chain_at));
 	fx_svm_added = fx_scout_added = fx_mm_added = false;
 	svm_pg = 0;
 	mm_fit = false;
 	fx_mic_ok = fx_tap_ok = fx_front_on = fx_mic_gated = fx_stream_ready = fx_rx5_route = false;
+	fx_rec_ok = fx_line_at = fx_line_added = false;	/* (want, level and fx_line_adc stay: the card's ADC, the user's choice) */
 	fx_tap_test = 0;
 	fx_route_test = 0;			/* a diagnostic route must not carry over to the next card (Codex recheck B3) */
 	WRITE_ONCE(fx_capturing, false);	/* (Codex final) the capture state and the card belong to this binding */

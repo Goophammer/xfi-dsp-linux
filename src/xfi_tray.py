@@ -23,7 +23,7 @@ import wave
 import cmath
 import math
 
-from PyQt6.QtCore import QPointF, QProcess, QRectF, QSize, Qt, QTimer
+from PyQt6.QtCore import QPointF, QProcess, QRectF, QSize, QSocketNotifier, Qt, QTimer
 from PyQt6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                          QRadialGradient)
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDial, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout,
@@ -53,9 +53,17 @@ BANK_CTL = 'DSP EQ Custom Bank'			# hidden (iface CARD): the EQ bank computed he
 TONE_ENTRIES = ('Bass -', 'Bass +', 'Treble -', 'Treble +', 'Bass + Treble +')	# old fixed entries (in firmwares of
 # 2026-11-09 only), replaced by the Bass/Treble sliders: a saved one is converted
 EQ_SETTINGS = 'EQ'				# settings.json: the EQ page (custom bands, Bass, Treble, level)
+# Line-In (Titanium, 2026-12-03): the rear pink jack at line level, recorded in stereo; the mic is off meanwhile. PipeWire's input port
+# 'Line In' switches it (the tray's third 'Record from' choice), its volume is the input chip's gain on the line
+LINE_SW, LINE_LEVEL = 'DSP Line-In Capture Switch', 'DSP Line-In Capture Volume'
+LINE_ITEM = 'Line-In'
+LINE_HEAR = 'Hear Line-In'	# settings.json: the line played through the card (pw-loopback) while it is recorded
+HEAR_LATENCY_MS = 20		# pw-loopback's latency: fine for music, a console or another PC; too slow to play an instrument live
 NOT_SAVED = (LEVEL_CTL, MASTER_CTL,				# PipeWire remembers this
-             'DSP Voice Effect')				# always Off after a start: no surprise voice in a call
-PORTS = {'Mic': 'xfi-dsp-mic', 'What U Hear': 'xfi-dsp-wuh'}
+             LINE_SW, LINE_LEVEL,			# ... and these: the Line In port and its volume
+             'DSP Voice Effect', 'DSP Voice Chain',	# always Off after a start: no surprise voice in a call
+             'DSP Mic Jack In Use')			# read only: which jack the driver records now
+PORTS = {'Mic': 'xfi-dsp-mic', 'What U Hear': 'xfi-dsp-wuh', LINE_ITEM: 'xfi-dsp-linein'}
 EAX_CTL = 'DSP EAX Preset'		# hp: console presets and EAX 2.0 rooms on music
 EAX_SWITCH = 'DSP EAX Playback Switch'
 EAX_LEVEL = 'DSP EAX Level Playback Volume'
@@ -69,6 +77,15 @@ VOICE_NAMES = {'Pitch': 'Pitch shifter', 'Frequency': 'Frequency shifter', 'Ring
 VOICE_SET = 'voice'		# settings.json: {effect: {setting: slider position}} of the effects whose words are computed here (VOICE_SLIDERS)
 VOICE_PRESETS = 'voice_presets'	# settings.json: {name: {'effect', 'ctl': {control: position}, 'set': {setting: position}, 'level'}} - the user's own
 VOICE_ZERO = 100		# the frequency slider's 0 Hz
+CHAIN_CTL = 'DSP Voice Chain'	# (2026-12-02) up to 4 voice effects in a row: the driver's 4 integers (DSP Voice Effect's items, 0 = end)
+VOICE_SHORT = {'Pitch': 'Pitch', 'Frequency': 'Freq shift', 'Ring': 'Ring mod', 'Morpher': 'Morpher', 'Chorus': 'Chorus',
+               'Flanger': 'Flanger', 'AutoWah': 'Auto wah', 'Distortion': 'Distortion', 'EQ': 'EQ'}	# the chain row's buttons
+VOICE_DELAY = ('Pitch', 'Chorus', 'Flanger')	# they share the card's one delay line: one of them per chain (driver checks it too)
+CHAIN_MAX = 4			# more and the DSP runs out of time (test 2026-12-02: 8 heavy effects broke all audio)
+# Titanium (2026-12-02): Rear / Front / Auto; the driver says which jack Auto uses now (read only)
+MIC_JACK, MIC_JACK_USE = 'DSP Mic Jack', 'DSP Mic Jack In Use'
+JACK_TIP = ('Auto: the front-panel mic while something is plugged into it, otherwise the rear jack.\n'
+            'Rear or Front: that jack, whatever is plugged in.')
 VOICE_TIP = {VOICE_MON: 'With Mic Monitor on you hear yourself with the effect, instead of your plain voice',
              VOICE_REC: 'Recordings, calls and Discord get your voice with the effect only, not your plain voice'}
 EAX_TIP = {EAX_REC: 'Your voice is recorded with the room: calls and Discord hear it too.\n'
@@ -188,9 +205,10 @@ LAYOUT = [
     ('Voice', VOICE_REC, 'Apply to recording', None),
     ('EQ', EQ_CTL, 'Preset', 'DSP EQ Level Playback Volume'),
     ('Microphone', LEVEL_CTL, 'Mic Level', None),
-    ('Microphone', 'DSP Mic Jack', 'Mic jack', None),		# Titanium: rear or front-panel mic
+    ('Microphone', MIC_JACK, 'Mic jack', None),			# Titanium: rear, front-panel mic, or Auto
     ('Microphone', BOOST_CTL, 'Mic Boost', None),
     ('Microphone', WUH_LEVEL, 'What U Hear level', None),
+    ('Microphone', LINE_LEVEL, 'Line-In level', None),	# Titanium: + the 'Hear Line-In' box under it (add_control)
     ('Microphone', 'DSP Mic Monitor Playback Switch', 'Mic Monitor', MON_LEVEL),
     ('Microphone', 'DSP EAX Playback Volume', 'EAX', None),
     ('Microphone', 'DSP Mic Environment Playback Volume', 'Mic FX', None),
@@ -265,6 +283,8 @@ QRadioButton::indicator { width: 14px; height: 14px; border: 1px solid @hover@; 
 QRadioButton::indicator:checked {
     background: qradialgradient(cx:0.5, cy:0.5, radius:0.6, fx:0.5, fy:0.5, stop:0 #ffffff, stop:0.45 @accent@, stop:1 @accent_lo@); }
 QCheckBox:disabled, QLabel:disabled, QRadioButton:disabled { color: @dim@; }
+QSlider:horizontal { min-height: 20px; }
+QSlider:vertical { min-width: 20px; }
 QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: @groove@; border: 1px solid @groove_edge@; }
 QSlider::sub-page:horizontal { border-radius: 3px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 @accent_lo@, stop:1 @fill_hi@); }
 QSlider::sub-page:horizontal:disabled { background: @track@; }
@@ -682,8 +702,11 @@ class LevelMonitor:
         self.proc = QProcess(self.panel)
         self.proc.readyReadStandardOutput.connect(self.read)
         self.proc.finished.connect(self.ended)
+        # application.id: a volume control's level meter (2026-12-01: KDE's tray showed 'X-Fi DSP meter is using the
+        # microphone' while the window was open - it lists every recording stream except those of the volume controls
+        # PulseAudioQt knows: pavucontrol, GNOME's, kmixd, plasma-pa. This one only reads the output's monitor, like theirs)
         args = ['--device=' + sink + '.monitor', '--format=s16le', f'--rate={self.RATE}', f'--channels={ch}', '--latency-msec=40',
-                '--raw', '--client-name=X-Fi DSP meter']
+                '--raw', '--client-name=X-Fi DSP meter', '--property=application.id=org.PulseAudio.pavucontrol']
         cmap = OUT_MAP.get(self.panel.mode or '')
         if cmap and len(cmap.split(',')) == ch:	# the output's own order: without it parec asks for its default 8-channel
             args.append('--channel-map=' + cmap)	# positions, which PipeWire mixes to silence (2026-11-30, measured)
@@ -850,6 +873,8 @@ def parse_contents(text):
                 cur['value'] = v == 'on'
             elif cur['type'] in ('INTEGER', 'ENUMERATED'):
                 cur['value'] = int(v)
+                if cur['type'] == 'INTEGER':
+                    cur['values'] = [int(x) for x in line.split('=', 1)[1].split(',')]	# (the voice chain has 4)
     return out
 
 
@@ -895,7 +920,7 @@ def dsp_state():
 
 BASS_LEVEL = 'DSP Bass Boost Level Playback Volume'
 BASS_CUTOFF = 'DSP Bass Boost Cutoff Playback Volume'
-CRYST_LEVEL = 'DSP Crystalizer Level Playback Volume'	# 0..100 = Creative's steps, 101..150 ours (hp recipe; ent51: 0..95)
+CRYST_LEVEL = 'DSP Crystalizer Level Playback Volume'	# 0..100 = Creative's steps, 101..150 ours (hp recipe; ent51: 0..100)
 MONITOR_CTL = 'DSP Mic Monitor Playback Switch'
 # the reverb on the voice sits after Mic Monitor: these do nothing unless it's on, so they only show then
 MONITOR_ONLY = ('DSP EAX Playback Volume', 'DSP Mic Environment Playback Volume')
@@ -914,6 +939,8 @@ def value_text(name, v, c):
         return f'{10 + v} Hz'
     if name == BOOST_CTL:
         return f'+{v} dB'
+    if name == LINE_LEVEL:
+        return '0 dB' if v == 0 else f'{v:+d} dB'
     if name == EAX_LEVEL:		# fw states: 0 off, 1..81 = -40..0 dB, 82..100 = +0.3..+5.7 dB
         return 'Off' if v == 0 else f'{-40 + 0.5 * (v - 1):g} dB' if v <= 81 else f'+{0.3 * (v - 81):.1f} dB'
     if name == 'DSP Voice Pitch Playback Volume':
@@ -1049,6 +1076,8 @@ def write_control(name, value):
         return
     if isinstance(value, bool):
         value = 'on' if value else 'off'
+    elif isinstance(value, (list, tuple)):
+        value = ','.join(str(int(x)) for x in value)	# a multi-value control (the voice chain)
     # by its iface: the voice effect controls are iface CARD since 2026-11-30 (out of alsamixer); amixer's default is MIXER
     if name not in CTL_IFACE:			# not scanned yet: the names and ifaces alone (quick)
         r = run('amixer', '-c', CARD, 'controls')
@@ -1072,18 +1101,47 @@ def nudge_level():
     write_control(LEVEL_CTL, v)
 
 
-def set_source(item, ctl):
-    """Through PipeWire when it has the port, so that it knows; straight to the control otherwise."""
+def xfi_source():
+    """the X-Fi DSP input's name (ALSA device 7: its ports Mic, What U Hear and, on the Titanium, Line In)"""
     r = run('pactl', 'list', 'short', 'sources')
     for line in (r.stdout.splitlines() if r else []):
         name = line.split('\t')[1] if '\t' in line else ''
         if 'xfi-dsp-mic' in name and '.monitor' not in name:
-            r = run('pactl', 'set-source-port', name, PORTS.get(item, ''))
-            if r is not None and r.returncode == 0:
-                if item == 'Mic':
-                    nudge_level()
-                return
+            return name
+    return None
+
+
+def set_source(item, ctl, line=False):
+    """Through PipeWire when it has the port, so that it knows; straight to the controls otherwise (line: the card has
+    Line-In - its switch on for Line-In, off for the other two)"""
+    name = xfi_source()
+    if name:
+        r = run('pactl', 'set-source-port', name, PORTS.get(item, ''))
+        if r is not None and r.returncode == 0:
+            if item == 'Mic':
+                nudge_level()
+            return
+    if item == LINE_ITEM:
+        write_control(LINE_SW, 1)
+        return
+    if line:
+        write_control(LINE_SW, 0)
     write_control(SOURCE_CTL, ctl['items'].index(item))
+
+
+def line_switch_on():
+    """the driver's Line-In switch right now (one control, not the whole list): False also when it can't be read"""
+    r = run('amixer', '-c', CARD, 'cget', f'name={LINE_SW}')
+    return bool(r and re.search(r': values=on', r.stdout))
+
+
+def _hear_child():
+    """pw-loopback ends with the tray, also when the tray is killed (PR_SET_PDEATHSIG = SIGTERM)"""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, 15)
+    except (OSError, AttributeError):
+        pass
 
 
 def load_settings():
@@ -1335,6 +1393,220 @@ class CmssTest(QWidget):
         p.end()
 
 
+VOICES = '/usr/share/sounds/alsa'	# alsa-utils' speaker-test voices ('Front Left', ...; mono): the 5.1 speaker test
+# the 5.1 speakers round the room, clockwise from the front left, the subwoofer last: (PipeWire channel, direction in degrees
+# from the front, its voice - the subwoofer has none: a rumble, as the Channels tab's LFE test)
+SPK_51 = [('front-left', -60, 'Front_Left.wav'), ('front-center', 0, 'Front_Center.wav'), ('front-right', 60, 'Front_Right.wav'),
+          ('rear-right', 120, 'Rear_Right.wav'), ('rear-left', -120, 'Rear_Left.wav'), ('lfe', None, None)]	# 60 deg apart round the listener (user 2026-12-01: the fronts were bunched up)
+SPK_GAP = 0.35		# s of silence between two speakers in the round
+SPK_RUMBLE = 1.5	# s of the subwoofer's rumble
+
+
+def spk_sound(name, rate=None):
+    """one speaker's part of the 5.1 test: (mono samples, rate) - its voice (alsa-utils' peak at -6 dBFS), or for the subwoofer pink noise below
+    ~120 Hz at -20 dBFS RMS (at rate, else 48 kHz) - or None: the voice file is missing or not 16-bit, or its rate isn't rate"""
+    f = next((v for n, _, v in SPK_51 if n == name), None)
+    if f is None:
+        rate = rate or 48000
+        n = int(rate * SPK_RUMBLE)
+        rnd = random.Random(11)
+        b0 = b1 = b2 = lp = 0.0
+        a = 1 - math.exp(-2 * math.pi * 120 / rate)	# one pole at 120 Hz
+        x = []
+        for _ in range(n):
+            w = rnd.uniform(-1.0, 1.0)
+            b0 = 0.99765 * b0 + w * 0.0990460		# Paul Kellet's economy pink-noise filter (as channel_noise)
+            b1 = 0.96300 * b1 + w * 0.2965164
+            b2 = 0.57000 * b2 + w * 1.0526913
+            lp += a * (b0 + b1 + b2 + w * 0.1848 - lp)
+            x.append(lp)
+        k = 0.1 * 32767 / (math.sqrt(sum(v * v for v in x) / n) or 1.0)
+        fade = int(rate * 0.02)
+        return array.array('h', (max(-32767, min(32767, int(v * k * min(1.0, i / fade, (n - 1 - i) / fade))))
+                                 for i, v in enumerate(x))), rate
+    try:
+        w = wave.open(os.path.join(VOICES, f), 'rb')
+        ch, width, r = w.getnchannels(), w.getsampwidth(), w.getframerate()
+        data = w.readframes(w.getnframes())
+        w.close()
+    except (OSError, EOFError, wave.Error):
+        return None
+    if width != 2 or (rate and r != rate):
+        return None
+    s = array.array('h', data)
+    if sys.byteorder == 'big':
+        s.byteswap()
+    return s[::ch], r		# its first channel, as recorded (peaks -6 dBFS, about as loud as the rumble)
+
+
+def spk_wav(path, lanes, parts, rate):
+    """parts = [(lane, mono samples)] one after another, SPK_GAP apart, each on its own lane of a lanes-channel 16-bit WAV;
+    returns each part's (start, end) in seconds"""
+    gap = int(rate * SPK_GAP)
+    total = sum(len(s) for _, s in parts) + gap * (len(parts) - 1)
+    a = array.array('h', bytes(2 * total * lanes))
+    spans, pos = [], 0
+    for lane, s in parts:
+        a[pos * lanes + lane:(pos + len(s)) * lanes:lanes] = s
+        spans.append((pos / rate, (pos + len(s)) / rate))
+        pos += len(s) + gap
+    if sys.byteorder == 'big':
+        a.byteswap()
+    w = wave.open(path, 'wb')
+    w.setnchannels(lanes)
+    w.setsampwidth(2)
+    w.setframerate(rate)
+    w.writeframes(a.tobytes())
+    w.close()
+    return spans
+
+
+class SpeakerTest(QWidget):
+    """the 5.1 mode's speaker test (2026-12-01, user: 'a speaker test for 5.1 ... name all channels in a circle, or clicking
+    the speaker'): the listener with the five speakers and the subwoofer. Test goes round the room once - each speaker says
+    its name, the subwoofer rumbles - and a click on a speaker plays only it, lit while it plays. Through the X-Fi DSP output,
+    so the card's effects (Bass Redirection, ...) and the Channels tab's levels apply, as for any sound"""
+    R = 50			# the speakers' distance from the listener, px
+
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.proc = None
+        self.t0 = None
+        self.spans = []		# [(start, end, speaker)] of what plays, for the lit speaker
+        self.made = {}		# file -> its spans (the files are made once per tray run)
+        self.dir = None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 0, 0, 0)
+        v.addSpacing(136)		# the picture's place
+        self.btn = QPushButton('Test')
+        self.btn.setToolTip('Each speaker says its name, round the room, then the subwoofer rumbles.\n'
+                            'Click a speaker to hear only it')
+        self.btn.clicked.connect(lambda: self.stop() if self.proc else self.play([n for n, _, _ in SPK_51]))
+        v.addWidget(self.btn)
+        self.setFixedWidth(152)
+        self.setMouseTracking(True)
+        self.setToolTip('Click a speaker to hear it')
+        self.tick = QTimer(self, interval=40)
+        self.tick.timeout.connect(self.update)
+
+    def spots(self):
+        """each speaker's centre in the widget: [(PipeWire channel, QPointF)]"""
+        cx, cy = (self.width() + 16) / 2, 66
+        out = []
+        for name, ang, _ in SPK_51:
+            if ang is None:
+                out.append((name, QPointF(cx, cy + self.R + 2)))	# the subwoofer: behind the listener, the open place in the circle
+            else:
+                t = math.radians(ang)
+                out.append((name, QPointF(cx + self.R * math.sin(t), cy - self.R * math.cos(t))))
+        return out
+
+    def at(self, pos):
+        """the speaker under pos, or None"""
+        name, pt = min(self.spots(), key=lambda s: (s[1] - pos).manhattanLength())
+        return name if (pt - pos).manhattanLength() <= 16 else None
+
+    def mouseMoveEvent(self, e):
+        if self.at(e.position()):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.unsetCursor()
+        super().mouseMoveEvent(e)
+
+    def mousePressEvent(self, e):
+        name = self.at(e.position()) if e.button() == Qt.MouseButton.LeftButton else None
+        if name:
+            self.play([name])
+        else:
+            super().mousePressEvent(e)
+
+    def say(self, text):
+        self.btn.setText(text)
+        QTimer.singleShot(3000, lambda: self.btn.setText('Stop' if self.proc else 'Test'))
+
+    def play(self, names):
+        self.stop()
+        sink, ch = xfi_sink(channels=True)
+        cmap = OUT_MAP.get(self.panel.mode or '')
+        order = cmap.split(',') if cmap else []
+        if not sink or ch != 6 or len(order) != 6:
+            self.say('No 5.1 output')
+            return
+        if self.dir is None:
+            self.dir = tempfile.mkdtemp(prefix='xfi-spktest-')
+        f = os.path.join(self.dir, '-'.join(names) + '.wav')
+        if f not in self.made:
+            parts, rate = [], None
+            for n in [n for n in names if n != 'lfe'] + [n for n in names if n == 'lfe']:	# voices first: the rumble at their rate
+                snd = spk_sound(n, rate)
+                if snd is None:
+                    self.say('Voices missing')		# alsa-utils' /usr/share/sounds/alsa
+                    return
+                rate = snd[1]
+                parts.append((n, snd[0]))
+            parts.sort(key=lambda p: names.index(p[0]))
+            spans = spk_wav(f, 6, [(order.index(n), s) for n, s in parts], rate)
+            self.made[f] = [(a, b, n) for (a, b), (n, _) in zip(spans, parts)]
+        self.spans = self.made[f]
+        self.proc = QProcess(self)
+        self.proc.finished.connect(self.stop)
+        self.proc.errorOccurred.connect(self.stop)
+        self.proc.started.connect(self.begun)
+        self.btn.setText('Stop')
+        self.proc.start('paplay', ['--device=' + sink, '--channel-map=' + cmap, '--latency-msec=100', f])
+
+    def begun(self):
+        self.t0 = time.monotonic() + HELI_LATE
+        self.tick.start()
+
+    def stop(self, *_):
+        p, self.proc, self.t0 = self.proc, None, None
+        self.tick.stop()
+        if p is not None:
+            p.blockSignals(True)
+            p.kill()
+            p.waitForFinished(500)
+            p.deleteLater()
+        self.btn.setText('Test')
+        self.update()
+
+    def lit(self):
+        """the speaker playing now, or None"""
+        if self.t0 is None:
+            return None
+        t = time.monotonic() - self.t0
+        return next((n for a, b, n in self.spans if a <= t <= b), None)
+
+    def paintEvent(self, _):
+        on = self.lit()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        line, lit = (pal.mid().color(), pal.highlight().color()) if self.panel.system else (QColor('#3a5068'), xc('accent'))
+        cx, cy = (self.width() + 16) / 2, 66
+        # the listener from above, the nose to the front
+        p.setPen(QPen(line, 2))
+        p.drawPolyline(QPolygonF([QPointF(cx - 4, cy - 17), QPointF(cx, cy - 23), QPointF(cx + 4, cy - 17)]))
+        p.drawEllipse(QPointF(cx, cy), 17, 17)
+        for (name, pt), (_, ang, _) in zip(self.spots(), SPK_51):
+            hot = name == on
+            p.setPen(QPen(lit if hot else line, 1.5))
+            p.setBrush(lit if hot else Qt.BrushStyle.NoBrush)
+            p.save()
+            p.translate(pt)
+            if ang is None:			# the subwoofer: a box with its cone
+                p.drawRoundedRect(QRectF(-9, -9, 18, 18), 3, 3)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(pal.window().color() if hot else line, 1.5))
+                p.drawEllipse(QPointF(0, 0), 4.5, 4.5)
+            else:				# a speaker facing the listener
+                p.rotate(ang)
+                p.drawRoundedRect(QRectF(-7, -5, 14, 10), 2, 2)
+            p.restore()
+        p.end()
+
+
 class EqBands(QWidget):
     """the 10 band sliders on a panel that draws the card's whole EQ curve behind them (preset or Custom + Bass + Treble
     + level). Each band's centre frequency sits on its slider, and the curve uses the sliders' scale: middle = 0 dB, the
@@ -1515,6 +1787,13 @@ VOICE_SLIDERS = {
 
 def voice_control(fx):
     return f'DSP Voice {fx} Values'
+
+
+def voice_chain_of(p):
+    """a saved voice preset as a chain: {'chain': [{'effect', 'ctl', 'set'}, ...], 'level'} (until 2026-12-02 a preset was one effect)"""
+    if 'chain' in p:
+        return p
+    return {'chain': [{'effect': p.get('effect'), 'ctl': p.get('ctl') or {}, 'set': p.get('set') or {}}], 'level': p.get('level')}
 
 
 def voice_defaults(fx):
@@ -1892,8 +2171,9 @@ class EqPage(QWidget):
             self.bands.append(sl)
             self.band_vals.append(val)
         grid.setContentsMargins(0, 0, 0, 0)
+        grid.setRowStretch(1, 1)		# (2026-12-01) the sliders take the page's free height (was empty below EQ Level)
         self.curve.sliders = self.bands
-        v.addWidget(self.curve)
+        v.addWidget(self.curve, 1)
         rows = QGridLayout()
         rows.setColumnStretch(1, 1)
         self.sliders = {}
@@ -1910,7 +2190,6 @@ class EqPage(QWidget):
             rows.addWidget(lab, r, 2)
             self.sliders[key] = (sl, lab)
         v.addLayout(rows)
-        v.addStretch()
         self.timer = QTimer(self, singleShot=True, interval=150)
         self.timer.timeout.connect(self.push)
         self.seen = panel.ctls[EQ_CTL]['value']	# the card's preset and EQ Level as this page last knew them
@@ -2049,7 +2328,7 @@ class Panel(QWidget):
         self.on_switch = None		# Tray.switch_mode, for the Mode box
         self.dimmed = False
         self.eax_open = False
-        self.test = None		# the CMSS-3D test (headphone modes)
+        self.test = None		# the CMSS-3D test (hp) or the speaker test (5.1)
         self.chtest = ChannelTest(self)	# the Channels tab's test noise
         self.ch_buttons = {}
         self.pending = {}
@@ -2276,6 +2555,9 @@ class Panel(QWidget):
         self.ch_buttons = {}		# Channels tab: control -> its Test button
         self.voice_pages = {}		# voice effects with computed settings (VOICE_SLIDERS)
         self.voice_last = None		# the preset last chosen or saved (the name offered for saving again)
+        self.voice_sel = None		# the chain's effect whose settings show (its name; None: the first)
+        self.chain_box = None		# the chain row's buttons (only with the driver's chain control)
+        self.chain_shown = None		# what the row shows: (effects, selected)
         self.eax_edit = self.eax_save = self.eax_del = None
         self.eax_last = None		# the user's room chosen or saved last (two names may hold the same room)
         self.values = {}		# slider name -> its value label
@@ -2342,6 +2624,9 @@ class Panel(QWidget):
                 if tab == 'Effects' and CMSS_CTL in self.ctls and OUT_MAP.get(self.mode) == HELI_MAP:
                     self.test = CmssTest(self)
                     g.addWidget(self.test, 1, 2, max(1, row - 1), 1, Qt.AlignmentFlag.AlignTop)
+                elif tab == 'Effects' and len((OUT_MAP.get(self.mode) or '').split(',')) == 6:	# 5.1: the speaker test
+                    self.test = SpeakerTest(self)
+                    g.addWidget(self.test, 1, 2, max(1, row - 1), 1, Qt.AlignmentFlag.AlignTop)
                 if tab == 'Voice':
                     self.voice_pages = {fx: VoiceSliders(self, fx) for fx in VOICE_SLIDERS if voice_control(fx) in self.ctls}
                     for w in self.voice_pages.values():		# in the effect's card, under its controls
@@ -2404,7 +2689,6 @@ class Panel(QWidget):
             mh.addWidget(cb, 1)
             ih.addLayout(mh)
             self.mode_box = cb
-        ih.addStretch()
         og = QGridLayout()
         og.setColumnStretch(1, 1)
         row = 0
@@ -2412,6 +2696,7 @@ class Panel(QWidget):
             if t == 'Output' and n in self.ctls:
                 row = self.add_control(og, row, n, l, lv)
         ih.addLayout(og)
+        ih.addStretch()			# (2026-12-01) below the switches: the meter's height left a gap between Mode and them
         self.bank = MeterBank(self, [CH_SHORT.get(c, '?') for c in OUT_MAP.get(mode, 'left,right').split(',')])
         io.addWidget(self.bank, 0, Qt.AlignmentFlag.AlignBottom)
         bottom.addWidget(info, 1)
@@ -2468,8 +2753,11 @@ class Panel(QWidget):
             box = QHBoxLayout()
             box.setSpacing(18)
             self.widgets[SOURCE_CTL] = []
-            for item in self.ctls[SOURCE_CTL]['items']:
+            for item in self.ctls[SOURCE_CTL]['items'] + ([LINE_ITEM] if LINE_SW in self.ctls else []):
                 b = QRadioButton(item)
+                if item == LINE_ITEM:
+                    b.setToolTip('The rear pink jack at line level, in stereo: a phone, a player, a console or another PC.\n'
+                                 'The mic is off meanwhile (the front-panel mic too).')
                 b.clicked.connect(lambda _, i=item: self.source(i))
                 box.addWidget(b)
                 self.widgets[SOURCE_CTL].append(b)
@@ -2489,10 +2777,20 @@ class Panel(QWidget):
                 h.addWidget(self.envelop)
                 h.addStretch()
                 g.addWidget(box, row, 0, 1, 2)
+            elif pair:
+                # (2026-12-01) a pair side by side across both columns: in the label column the first switch made that column
+                # as wide as 'Apply to PC audio', and the EAX preset row (menu + Edit, Save..., Delete) no longer fitted
+                box = QWidget()
+                h = QHBoxLayout(box)
+                h.setContentsMargins(0, 0, 0, 0)
+                h.setSpacing(24)
+                h.addWidget(self.switch(name, label))
+                for n in pair:
+                    h.addWidget(self.switch(n, next(l for _, m, l, _ in LAYOUT if m == n)))
+                h.addStretch()
+                g.addWidget(box, row, 0, 1, 2)
             else:
-                g.addWidget(self.switch(name, label), row, 0, 1, 1 if pair else 2)
-            for n in pair:
-                g.addWidget(self.switch(n, next(l for _, m, l, _ in LAYOUT if m == n)), row, 1)
+                g.addWidget(self.switch(name, label), row, 0, 1, 2)
             row += 1
             for lv in subs(level) + tuple(x for n in pair for _, m, _, l in LAYOUT if m == n for x in subs(l)):
                 if lv in self.ctls:
@@ -2515,11 +2813,14 @@ class Panel(QWidget):
                 self.voice_fill()
             else:
                 w.addItems(items)
+            if name == MIC_JACK:			# Auto's entry grows '(front jack now)': the box follows its text
+                w.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
             if name == EAX_CTL and EAX_RAW in self.ctls:
                 self.widgets[name] = w
                 self.eax_fill()
                 w.currentIndexChanged.connect(self.eax_pick)
                 box = QHBoxLayout()
+                box.setSpacing(8)		# (2026-12-01) the default spacing left 1-2 px between the menu and the buttons
                 box.addWidget(w)
                 self.eax_edit = QPushButton('Edit')
                 self.eax_edit.setCheckable(True)
@@ -2539,9 +2840,10 @@ class Panel(QWidget):
             elif name == VOICE_CTL:
                 w.currentIndexChanged.connect(self.voice_pick)
                 box = QHBoxLayout()
+                box.setSpacing(8)		# (as the EAX row)
                 box.addWidget(w)
                 self.voice_save = QPushButton('Save…')
-                self.voice_save.setToolTip('Keep this effect with its settings as a preset of your own')
+                self.voice_save.setToolTip('Keep this effect, or the chain, with its settings as a preset of your own')
                 self.voice_save.clicked.connect(self.voice_store)
                 self.voice_del = QPushButton('Delete')
                 self.voice_del.setToolTip('Remove the preset that is chosen')
@@ -2555,6 +2857,8 @@ class Panel(QWidget):
                 g.addWidget(w, row, 1, Qt.AlignmentFlag.AlignLeft)
             self.widgets[name] = w
             row += 1
+            if name == VOICE_CTL and CHAIN_CTL in self.ctls:
+                row = self.chain_row(g, row)		# right under the effect: the chain
             for lv in subs(level):
                 if lv in self.ctls:
                     self.labels[lv] = QLabel(SUB_LABEL.get(lv, 'Level'))
@@ -2565,7 +2869,108 @@ class Panel(QWidget):
         self.labels[name] = QLabel(label)
         g.addWidget(self.labels[name], row, 0)
         g.addWidget(self.slider(name, c), row, 1)
+        if name == LINE_LEVEL:			# the line through the card while it is recorded (pw-loopback)
+            box = self.hear_box = QCheckBox('Hear Line-In through the card')
+            box.setChecked(bool(self.conf.get(LINE_HEAR)))
+            box.toggled.connect(self.line_hear_toggle)
+            g.addWidget(box, row + 1, 0, 1, 2)
+            return row + 2
         return row + 1
+
+    def line_hear_toggle(self, on):
+        self.conf[LINE_HEAR] = on
+        save_settings(self.conf)
+        self.line_hear_sync()
+
+    def line_hear_sync(self):
+        """Hear Line-In: pw-loopback from the X-Fi DSP input to its output while the line is recorded and the box is on"""
+        want = (bool(self.conf.get(LINE_HEAR)) and bool((self.ctls.get(LINE_SW) or {}).get('value'))
+                and time.monotonic() >= getattr(self, 'hear_hold', 0))
+        p = getattr(self, 'hear_proc', None)
+        if p is not None and p.poll() is not None:
+            self.line_hear_stop()		# it ended (PipeWire restarted, the source went): its watcher too, both again below
+            p = None
+        if want and p is not None:
+            self.line_hear_watch(True)		# (the watcher ended, e.g. a reload: again)
+        if want and p is None:
+            src, sink = xfi_source(), xfi_sink()
+            if src and sink and shutil.which('pw-loopback'):
+                try:
+                    self.hear_proc = subprocess.Popen(
+                        ['pw-loopback', '-n', 'xfi-line-in-monitor', '-l', str(HEAR_LATENCY_MS), '-C', src, '-P', sink],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=_hear_child)
+                except OSError:
+                    self.hear_proc = None
+                else:
+                    self.line_hear_watch(True)
+        elif not want and p is not None:
+            self.line_hear_stop()
+
+    def line_hear_stop(self):
+        self.line_hear_watch(False)
+        p = getattr(self, 'hear_proc', None)
+        self.hear_proc = None
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    def line_hear_watch(self, on):
+        """While Hear Line-In runs: PipeWire's events (pactl subscribe). The loopback plays whatever the X-Fi input records,
+        so Line-In switched off elsewhere (the desktop's port) must stop it at once - on What U Hear it would play the card's
+        own output back into it - not at the next 3 s poll (Codex recheck 77301A6E #2). PipeWire's, not the card's: an
+        'alsactl monitor' kept the card's control device open, and a reload or mode switch could not unload the driver while
+        Hear ran (BF99D36F card test 2026-12-03). Left to the 3 s poll: the switch flipped in alsamixer with PipeWire's port
+        kept on Line In (PipeWire sends no event for that)."""
+        w = getattr(self, 'hear_watch', None)
+        if w is not None and (not on or w[0].poll() is not None):
+            self.hear_watch = None
+            w[1].setEnabled(False)
+            w[1].deleteLater()
+            if w[0].poll() is None:
+                w[0].terminate()
+                try:
+                    w[0].wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    w[0].kill()
+            w[0].stdout.close()
+            w = None
+        if on and w is None and shutil.which('pactl'):
+            try:
+                # LC_ALL=C: pactl translates its events ('Ereignis »ändern« auf Quelle #N' in German), the parser in
+                # line_hear_event reads the English text (Codex recheck BF99D36F mode switch #2)
+                p = subprocess.Popen(['pactl', 'subscribe'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, preexec_fn=_hear_child, env=dict(os.environ, LC_ALL='C'))
+            except OSError:
+                return
+            os.set_blocking(p.stdout.fileno(), False)
+            n = QSocketNotifier(p.stdout.fileno(), QSocketNotifier.Type.Read, self)
+            n.activated.connect(self.line_hear_event)
+            self.hear_watch = (p, n)
+
+    def line_hear_event(self, *_):
+        w = getattr(self, 'hear_watch', None)
+        if w is None:
+            return
+        try:
+            data = os.read(w[0].stdout.fileno(), 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b''
+        if not data:				# pactl ended (PipeWire restarted): the poll and line_hear_sync take over
+            w[1].setEnabled(False)
+            return
+        if b' on source #' in data:		# a port change is a source change; once more a moment later in case the
+            self.line_hear_check()		# event came before the driver's switch
+            QTimer.singleShot(150, self.line_hear_check)
+
+    def line_hear_check(self):
+        if getattr(self, 'hear_proc', None) is not None and not line_switch_on():
+            self.line_hear_stop()		# first, then the panel shows it
+            QTimer.singleShot(0, self.refresh)
 
     def channels_page(self, items):
         """per-channel levels (driver ct_chlevel.c): a slider per channel of the mode, a test noise each, all back to 0 dB"""
@@ -2639,14 +3044,19 @@ class Panel(QWidget):
             if c is None or c['value'] is None:
                 continue
             if isinstance(w, list):		# radio buttons (Recording Source, Xpand/Surround)
+                cur = c['value']
+                if name == SOURCE_CTL and (self.ctls.get(LINE_SW) or {}).get('value'):
+                    cur = len(c['items'])		# Line-In: the extra last button
                 for i, b in enumerate(w):
-                    b.setChecked(i == c['value'])
+                    b.setChecked(i == cur)
                 continue
             w.blockSignals(True)
             if isinstance(w, QCheckBox):
                 w.setChecked(c['value'])
             elif isinstance(w, QComboBox):
                 w.setCurrentIndex(self.eax_index() if name == EAX_CTL and EAX_RAW in self.ctls else self.voice_index() if name == VOICE_CTL else c['value'])
+                if name == MIC_JACK:
+                    self.jack_auto_text(w, c)
             elif not w.isSliderDown():
                 w.setValue(self.cmss_shown() if name == CMSS_LEVEL and self.cmss_surround() else c['value'])
             w.blockSignals(False)
@@ -2660,6 +3070,7 @@ class Panel(QWidget):
                 if w is not None and w.isVisibleTo(self) != show:
                     w.setVisible(show)
                     changed = True
+        changed |= self.chain_fill()		# the chain row (another program, a preset)
         changed |= self.voice_show()
         if changed:
             QTimer.singleShot(50, self.fit)
@@ -2746,14 +3157,48 @@ class Panel(QWidget):
         # with What U Hear the mic rows still looked bright and could be moved)
         src = self.ctls.get(SOURCE_CTL)
         if src and src['value'] is not None:
-            mic = src['items'][src['value']] == 'Mic'
-            used = mic or bool((self.ctls.get(MONITOR_CTL) or {}).get('value'))	# the mic still plays through Mic Monitor
-            self.row_state(LEVEL_CTL, mic, '' if mic else 'What U Hear: use the taskbar input volume')	# its own level: the taskbar's
-            self.row_state(WUH_LEVEL, not mic, 'Only for What U Hear' if mic else
+            line = bool((self.ctls.get(LINE_SW) or {}).get('value'))	# Titanium: the rear jack is the line, the mic is off
+            mic = src['items'][src['value']] == 'Mic' and not line
+            wuh = src['items'][src['value']] != 'Mic' and not line
+            used = (mic or bool((self.ctls.get(MONITOR_CTL) or {}).get('value'))) and not line	# the mic still plays through Mic Monitor
+            off = 'Line-In: the mic is off' if line else 'The mic is not used: Record from is What U Hear and Mic Monitor is off'
+            self.row_state(LEVEL_CTL, mic, '' if mic else 'Line-In: use the taskbar input volume or Line-In level' if line else
+                           'What U Hear: use the taskbar input volume')	# its own level: the taskbar's
+            self.row_state(WUH_LEVEL, wuh, 'Only for What U Hear' if not wuh else
                            'What U Hear, before it is recorded: effects can make the mix louder than full scale, which the recording\n'
                            'cuts off (clipping). Turn it down if it distorts.')
-            for name in (BOOST_CTL, 'DSP Mic Jack'):
-                self.row_state(name, used, '' if used else 'The mic is not used: Record from is What U Hear and Mic Monitor is off')
+            self.row_state(LINE_LEVEL, line, 'Only for Line-In (Record from)' if not line else
+                           'The input chip\'s gain on the line (also the taskbar input volume): turn it down if loud music distorts,\n'
+                           'up if a quiet source records too low. 0 dB suits most phones and players.')
+            hear = getattr(self, 'hear_box', None)
+            if hear is not None and LINE_LEVEL in self.ctls:
+                hear.setEnabled(line)
+                hear.setToolTip('Plays the line through the card while it is recorded (PipeWire, about '
+                                f'{HEAR_LATENCY_MS} ms late: fine for music,\na console or another PC; too late to play an instrument live)'
+                                if line else 'Only for Line-In (Record from)')
+            for name in (BOOST_CTL, MIC_JACK):
+                self.row_state(name, used, (JACK_TIP if name == MIC_JACK else '') if used else off)
+            if line:
+                self.row_state(MONITOR_CTL, False, 'Line-In: the mic is off - "Hear Line-In" plays the line')
+                if MON_LEVEL in self.widgets:
+                    self.row_state(MON_LEVEL, False, 'Line-In: the mic is off')
+            elif MONITOR_CTL in self.widgets:
+                self.row_state(MONITOR_CTL, True, '')
+                if MON_LEVEL in self.widgets:
+                    self.row_state(MON_LEVEL, True, '')
+        self.line_hear_sync()
+
+    def jack_auto_text(self, w, c):
+        """Mic jack: Auto's entry says which jack it records now (the driver's read-only 'In Use' control)"""
+        items, use = c['items'], self.ctls.get(MIC_JACK_USE)
+        if 'Auto' not in items or len(items) != w.count():
+            return
+        text = 'Auto'
+        if use and use['value'] is not None and use['value'] < len(use['items']):
+            text = f"Auto ({use['items'][use['value']].lower()} jack now)"
+        i = items.index('Auto')
+        if w.itemText(i) != text:
+            w.setItemText(i, text)
 
     def row_state(self, name, on, tip=''):
         """a control's whole row usable or dimmed: its name, its slider or box, and its value"""
@@ -2812,13 +3257,157 @@ class Panel(QWidget):
     def flush(self):
         order = [n for _, c, _, l in LAYOUT for n in (c, *subs(l))]
         # the voice effect last: its settings are the new ones when it starts
-        for name in sorted(self.pending, key=lambda n: 999 if n == VOICE_CTL else order.index(n) if n in order else 99):
+        for name in sorted(self.pending, key=lambda n: 1000 if n == CHAIN_CTL else 999 if n == VOICE_CTL else order.index(n) if n in order else 99):
             write_control(name, self.pending[name])
             if name not in NOT_SAVED:
                 self.saved[name] = self.pending[name]
         self.pending = {}
         save_settings(self.conf)
         self.refresh()
+
+    # the voice chain (2026-12-02, driver "DSP Voice Chain"): up to 4 effects in a row, each a button; the selected one's
+    # settings show below (the same rows as for one effect). DSP Voice Effect = the chain's first (the driver keeps them in step)
+    def chain_vals(self):
+        """the chain as DSP Voice Effect's item numbers, first to last (without the chain control: the one effect)"""
+        c = self.ctls.get(CHAIN_CTL)
+        if c and c.get('values') is not None:
+            v = self.pending.get(CHAIN_CTL, c['values'])
+        else:
+            v = [self.pending.get(VOICE_CTL, (self.ctls.get(VOICE_CTL) or {}).get('value')) or 0]
+        out = []
+        for x in v:
+            if not x:
+                break
+            out.append(x)
+        return out[:CHAIN_MAX]
+
+    def chain_names(self, vals=None):
+        items = self.ctls[VOICE_CTL]['items']
+        return [items[x] for x in (self.chain_vals() if vals is None else vals) if 0 < x < len(items)]
+
+    def voice_now(self):
+        """the effect whose settings show: the selected one of the chain, else its first ('Off': none)"""
+        names = self.chain_names()
+        return self.voice_sel if self.voice_sel in names else names[0] if names else 'Off'
+
+    def chain_row(self, g, row):
+        self.labels[CHAIN_CTL] = QLabel('Chain')
+        g.addWidget(self.labels[CHAIN_CTL], row, 0)
+        box = QWidget()
+        h = QHBoxLayout(box)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
+        self.chain_box = QHBoxLayout()
+        self.chain_box.setSpacing(4)
+        h.addLayout(self.chain_box)
+        self.chain_add = QPushButton('+ Add effect')
+        self.chain_add.setToolTip(f'Another effect after the last one (up to {CHAIN_MAX})')
+        menu = QMenu(self.chain_add)
+        menu.aboutToShow.connect(lambda m=menu: self.chain_menu(m))
+        self.chain_add.setMenu(menu)
+        h.addWidget(self.chain_add)
+        self.chain_btns = []
+        for text, tip, fn in (('◀', 'Earlier in the chain', lambda: self.chain_move(-1)),
+                              ('▶', 'Later in the chain', lambda: self.chain_move(1)),
+                              ('✕', 'Take this effect out of the chain', self.chain_remove)):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.setFixedWidth(b.fontMetrics().horizontalAdvance('◀') + 22)
+            b.clicked.connect(fn)
+            h.addWidget(b)
+            self.chain_btns.append(b)
+        h.addStretch()
+        g.addWidget(box, row, 1)
+        self.rows[CHAIN_CTL] = box
+        self.chain_shown = None
+        self.chain_fill()
+        return row + 1
+
+    def chain_fill(self):
+        """the row's buttons, when the chain or the selection changed"""
+        if self.chain_box is None or VOICE_CTL not in self.ctls:
+            return False
+        names, now = self.chain_names(), self.voice_now()
+        if self.chain_shown == (tuple(names), now):
+            return False
+        self.chain_shown = (tuple(names), now)
+        while self.chain_box.count():
+            w = self.chain_box.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+        if not names:
+            self.chain_box.addWidget(QLabel('no effect'))
+        for i, n in enumerate(names):
+            if i:
+                self.chain_box.addWidget(QLabel('→'))
+            b = QPushButton(VOICE_SHORT.get(n, n))
+            b.setCheckable(True)
+            b.setChecked(n == now)
+            b.setToolTip(f'{VOICE_NAMES.get(n, n)}: its settings show below')
+            b.clicked.connect(lambda _, x=n: self.chain_select(x))
+            self.chain_box.addWidget(b)
+        self.chain_add.setEnabled(len(names) < CHAIN_MAX)
+        sel = now in names
+        self.chain_btns[0].setEnabled(sel and names.index(now) > 0)
+        self.chain_btns[1].setEnabled(sel and names.index(now) < len(names) - 1)
+        self.chain_btns[2].setEnabled(sel)
+        return True
+
+    def chain_menu(self, menu):
+        """what can be added: each effect once, one of the delay effects"""
+        menu.clear()
+        items, names = self.ctls[VOICE_CTL]['items'], self.chain_names()
+        delay = next((n for n in names if n in VOICE_DELAY), None)
+        for i, n in enumerate(items):
+            if not i or n in names:
+                continue
+            a = menu.addAction(VOICE_NAMES.get(n, n))
+            if delay and n in VOICE_DELAY:
+                a.setEnabled(False)
+                a.setText(f'{VOICE_NAMES.get(n, n)} (shares the delay line with {VOICE_NAMES.get(delay, delay).lower()})')
+            a.triggered.connect(lambda _, x=i, nm=n: (setattr(self, 'voice_sel', nm), self.set_chain(self.chain_vals() + [x])))
+
+    def chain_select(self, name):
+        self.voice_sel = name
+        self.chain_fill()
+        if self.voice_show():
+            QTimer.singleShot(50, self.fit)
+
+    def chain_move(self, d):
+        vals, names, now = self.chain_vals(), self.chain_names(), self.voice_now()
+        if now not in names:
+            return
+        i = names.index(now)
+        j = i + d
+        if 0 <= j < len(vals):
+            vals[i], vals[j] = vals[j], vals[i]
+            self.set_chain(vals)
+
+    def chain_remove(self):
+        vals, names, now = self.chain_vals(), self.chain_names(), self.voice_now()
+        if now not in names:
+            return
+        i = names.index(now)
+        del vals[i]
+        rest = self.chain_names(vals)
+        self.voice_sel = rest[min(i, len(rest) - 1)] if rest else None
+        self.set_chain(vals)
+
+    def set_chain(self, vals):
+        """the voice effects (DSP Voice Effect's item numbers) in this order; [] = none. One step on the card."""
+        vals = [x for x in vals if x][:CHAIN_MAX]
+        if CHAIN_CTL in self.ctls:
+            self.pending.pop(VOICE_CTL, None)	# (written after the chain it would make the chain its first effect)
+            self.change(CHAIN_CTL, vals + [0] * (CHAIN_MAX - len(vals)))
+        else:
+            self.change(VOICE_CTL, vals[0] if vals else 0)
+        if self.chain_fill() | self.voice_show():
+            QTimer.singleShot(50, self.fit)
+        w = self.widgets.get(VOICE_CTL)
+        if w is not None:
+            w.blockSignals(True)
+            w.setCurrentIndex(self.voice_index())
+            w.blockSignals(False)
 
     # voice effects: only the chosen effect's settings show; the user's presets come after the effects in the same list
     def voice_names(self):
@@ -2840,24 +3429,39 @@ class Panel(QWidget):
         w.blockSignals(False)
 
     def voice_state(self):
-        """the effect that is on and everything that belongs to it (None: no effect)"""
-        c = self.ctls[VOICE_CTL]
-        val = lambda n: self.pending.get(n, self.ctls[n]['value'])
-        fx = c['items'][val(VOICE_CTL)]
-        if fx == 'Off':
+        """what runs and everything that belongs to it (None: no effect): the chain (each effect with its settings), the level"""
+        vals = self.chain_vals()
+        if not vals:
             return None
-        ctl = {n: val(n) for n in self.ctls if n.startswith('DSP Voice ') and n.split()[2] == fx and n != voice_control(fx) and self.ctls[n]['value'] is not None}
-        return {'effect': fx, 'ctl': ctl, 'set': dict((self.saved.get(VOICE_SET) or {}).get(fx) or {}), 'level': val(VOICE_LEVEL)}
+        val = lambda n: self.pending.get(n, self.ctls[n]['value'])
+        chain = []
+        for fx in self.chain_names(vals):
+            ctl = {n: val(n) for n in self.ctls if n.startswith('DSP Voice ') and n.split()[2] == fx and n != voice_control(fx) and self.ctls[n]['value'] is not None}
+            chain.append({'effect': fx, 'ctl': ctl, 'set': dict((self.saved.get(VOICE_SET) or {}).get(fx) or {})})
+        return {'chain': chain, 'level': val(VOICE_LEVEL)}
 
     def voice_preset(self):
         """the name of the saved preset these settings are, or None"""
         now = self.voice_state()
-        return next((n for n, p in (self.saved.get(VOICE_PRESETS) or {}).items() if p == now), None) if now else None
+        return next((n for n, p in (self.saved.get(VOICE_PRESETS) or {}).items() if voice_chain_of(p) == now), None) if now else None
 
     def voice_index(self):
-        w, name = self.widgets[VOICE_CTL], self.voice_preset()
+        """the menu's entry for what runs: a preset of yours, a chain of more than one (an entry of its own), or the effect"""
+        w, name, vals = self.widgets[VOICE_CTL], self.voice_preset(), self.chain_vals()
+        j = w.findData('chain:')
+        if j >= 0 and (name or len(vals) < 2):
+            w.removeItem(j)
+            j = -1
         i = w.findData(f'preset:{name}') if name else -1
-        return i if i >= 0 else w.findData(f'fx:{self.ctls[VOICE_CTL]["value"]}')
+        if i < 0 and len(vals) > 1:
+            text = 'Chain: ' + ' → '.join(VOICE_SHORT.get(n, n) for n in self.chain_names(vals))
+            if j < 0:
+                j = len(self.ctls[VOICE_CTL]['items'])	# after the effects
+                w.insertItem(j, text, 'chain:')
+            else:
+                w.setItemText(j, text)
+            return j
+        return i if i >= 0 else w.findData(f'fx:{vals[0] if vals else 0}')
 
     def voice_store(self):
         now = self.voice_state()
@@ -2891,21 +3495,28 @@ class Panel(QWidget):
 
     def voice_apply(self, name):
         p = (self.saved.get(VOICE_PRESETS) or {}).get(name)
-        if p is None or p['effect'] not in self.ctls[VOICE_CTL]['items']:
+        if p is None:
             return
-        fx = p['effect']
-        if fx in self.voice_pages:		# computed settings: kept by the driver until the effect is chosen
-            self.saved.setdefault(VOICE_SET, {})[fx] = dict(p['set'])
-            if not p['set']:
-                self.saved[VOICE_SET].pop(fx)
-            self.voice_pages[fx].load()
-            self.voice_send(fx)
-        for n, v in p['ctl'].items():
-            if n in self.ctls:
-                self.change(n, v)
-        self.change(VOICE_LEVEL, p['level'])
+        p, items = voice_chain_of(p), self.ctls[VOICE_CTL]['items']
+        chain = [x for x in p['chain'] if x.get('effect') in items][:CHAIN_MAX if CHAIN_CTL in self.ctls else 1]
+        if not chain:
+            return
+        for x in chain:
+            fx = x['effect']
+            if fx in self.voice_pages:		# computed settings: kept by the driver until the effect is chosen
+                self.saved.setdefault(VOICE_SET, {})[fx] = dict(x.get('set') or {})
+                if not x.get('set'):
+                    self.saved[VOICE_SET].pop(fx)
+                self.voice_pages[fx].load()
+                self.voice_send(fx)
+            for n, v in (x.get('ctl') or {}).items():
+                if n in self.ctls:
+                    self.change(n, v)
+        if p.get('level') is not None:
+            self.change(VOICE_LEVEL, p['level'])
         self.voice_last = name
-        self.change(VOICE_CTL, self.ctls[VOICE_CTL]['items'].index(fx))
+        self.voice_sel = None
+        self.set_chain([items.index(x['effect']) for x in chain])
 
     def voice_values(self, fx):
         saved = (self.saved.get(VOICE_SET) or {}).get(fx) or {}
@@ -2928,27 +3539,28 @@ class Panel(QWidget):
         what, _, x = (self.widgets[VOICE_CTL].itemData(i) or '').partition(':')
         if what == 'preset':
             self.voice_apply(x)
-        elif what == 'fx':
-            self.change(VOICE_CTL, int(x))
+        elif what == 'fx':			# one effect (or none): the chain is that one
+            self.voice_sel = None
+            self.set_chain([int(x)] if int(x) else [])
 
     def voice_show(self):
         c = self.ctls.get(VOICE_CTL)
         if c is None or c['value'] is None or VOICE_CTL not in self.widgets:
             return False
-        now, changed = c['items'][c['value']], False
+        now, changed = self.voice_now(), False
         for fx, w in self.voice_pages.items():
             if w.isHidden() == (fx == now):
                 w.setVisible(fx == now)
                 changed = True
         for name, w in self.widgets.items():
-            if not name.startswith('DSP Voice ') or name in (VOICE_CTL, VOICE_LEVEL, VOICE_MON, VOICE_REC):
+            if not name.startswith('DSP Voice ') or name in (VOICE_CTL, VOICE_LEVEL, VOICE_MON, VOICE_REC, CHAIN_CTL):
                 continue
             show = name[len('DSP Voice '):].split()[0] == now
             for x in (self.labels.get(name), self.rows.get(name, w)):
                 if x is not None and x.isHidden() == show:
                     x.setVisible(show)
                     changed = True
-        self.voice_save.setEnabled(now != 'Off')
+        self.voice_save.setEnabled(bool(self.chain_vals()))
         self.voice_del.setEnabled(self.voice_preset() is not None)
         for name, tip in VOICE_TIP.items():
             if name in self.widgets:
@@ -3114,7 +3726,12 @@ class Panel(QWidget):
             QTimer.singleShot(50, self.fit)
 
     def source(self, item):
-        set_source(item, self.ctls[SOURCE_CTL])
+        if item != LINE_ITEM:			# Hear Line-In off BEFORE the input changes (Codex recheck 77301A6E #2): it would
+            self.line_hear_stop()		# play the new source - What U Hear back into the card - until the next refresh;
+            self.hear_hold = time.monotonic() + 1.5	# and no restart while PipeWire still applies the port
+        else:
+            self.hear_hold = 0
+        set_source(item, self.ctls[SOURCE_CTL], LINE_SW in self.ctls)
         QTimer.singleShot(400, self.refresh)
 
 
@@ -3234,6 +3851,7 @@ def main():
     app.setApplicationName('xfi-tray')
     app.setQuitOnLastWindowClosed(False)
     tray = Tray(app)		# keep the reference: without it the icon is gone at once
+    app.aboutToQuit.connect(tray.panel.line_hear_stop)	# Hear Line-In's pw-loopback ends with the tray
     if '--show' in sys.argv[1:]:	# (2026-12-01) xfi_test.sh: the window opens too - only an icon was easy to miss
         QTimer.singleShot(300, tray.show)
     sys.exit(app.exec())

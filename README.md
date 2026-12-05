@@ -2,11 +2,12 @@
 
 **Run the Sound Blaster X-Fi's own DSP effects on Linux: CMSS-3D headphone surround, EAX rooms, voice effects, Crystalizer, EQ, SVM, Bass Boost and more.**
 
+> [!IMPORTANT]
+> **Status: test release.** Developed and tested on two cards: a Sound Blaster X-Fi XtremeGamer (SB073x) and an X-Fi Titanium Fatal1ty (SB0880 board, sold as SB0886). Reports from other cards are very welcome.
+
 The normal Linux driver plays sound through the X-Fi but leaves its DSP unused. This project starts the DSP the way Creative's Windows driver does, so the effects run on the card itself. Games and movies send up to 7.1 audio, the card turns it into surround for your headphones, and the taskbar volume and microphone work as usual.
 
 ![The X-Fi tray app](docs/tray.png)
-
-> **Status: test release.** Developed and tested on two cards: a Sound Blaster X-Fi XtremeGamer (SB073x) and an X-Fi Titanium Fatal1ty (SB0880 board, sold as SB0886). Reports from other cards are very welcome.
 
 ## Feature status
 
@@ -46,20 +47,26 @@ Rows that name a mode apply only to it; the others apply to all.
 | Taskbar volume, controlling the DSP | ✅ |
 | Channel levels: how loud each channel of a game or movie plays, with a test noise per channel (tray, Channels tab) | ✅ |
 | 5.1 speakers with subwoofer: Bass Redirection, crossover 10-200 Hz (mode `ent51`) | ✅ |
-| 4.1/7.1 speaker output | ❌ Not done |
 | **Recording** | |
 | Microphone recording and Mic Monitor, with its own level (-40 to 0 dB, as Windows' slider) | ✅ |
 | Nine voice effects for recordings, calls and Mic Monitor: pitch, frequency shift, ring modulator, vocal morpher, chorus, flanger, auto wah, distortion, parametric EQ (mode `hp`, [see Voice effects](#voice-effects)) | ✅ \* |
 | EAX in microphone recordings and calls, or only in Mic Monitor (mode `hp`) | ✅ |
 | Mic Boost | ✅ |
 | What U Hear (record everything you hear), with its own level slider in `hp` and `ent51` (in `ent51` front left/right only) | ✅ |
-| Line-in or S/PDIF | ❌ Not done |
+| Line-In (X-Fi Titanium only)| ✅ |
 | **System** | |
 | Sleep and resume | ✅ |
 | Automatic rebuild after kernel updates (DKMS) | ✅ |
 | Tray app with all controls, restoring your settings after a reboot | ✅ |
 | CMSS-3D test in the tray app (mode `hp`) | ✅ |
 | Switching between the modes in the tray app, without a reboot | ✅ |
+| **Not done** | |
+| 4.1 and 7.1 speakers | ❌ |
+| Line-In on the XtremeGamer | ❌ |
+| Digital input and output (S/PDIF, optical) | ❌ |
+| Dolby Digital Live and DTS Connect | ❌ |
+| MIDI: the card's SoundFont synthesizer and MIDI ports | ❌ |
+| The X-Fi I/O Drive | ❌ |
 
 \* DSP effects, but available in the tray app only, hidden from alsamixer to keep it uncluttered.
 
@@ -81,7 +88,7 @@ Tested games, all in 7.1: ARC Raiders, Squad, Star Wars Jedi: Survivor, Star War
 ## Not supported
 
 - **Nobara's Easy Anti-Cheat kernel** can't load this driver: it only accepts modules signed by Nobara. The same goes for other distros' EAC kernels.
-- **Immutable distros:** the install writes to the system folders (drivers, firmware).
+- **Immutable distros** (Fedora Silverblue, Bazzite, SteamOS and the like) aren't supported: the install puts the driver and firmware into system folders, which are read-only there.
 
 ## Untested
 
@@ -128,7 +135,8 @@ On a Titanium, reboot after step 6: its driver can only be replaced with a power
 ### On the X-Fi Titanium
 
 - **Both modes**, switched from the tray in about 10 seconds without reloading the driver.
-- **Front panel:** the headphone jack works, the front mic works with **Mic jack: Front** (Microphone tab); there **Mic Boost** sets its level, as the card has no analog boost for it.
+- **Line-In** (Microphone tab: Record from **Line-In**, or the input port *Line In* in your desktop's sound settings): the rear pink jack becomes a stereo line input for a phone, a player, a console or another PC. The mic is off while it is chosen. *Hear Line-In through the card* plays it on the card while it is recorded, about 20 ms late: fine for music, too late to play an instrument live.
+- **Front panel:** the headphone jack works, and so does the front mic. **Mic jack: Auto** (Microphone tab, the default) records from the front mic while something is plugged into it and from the rear jack otherwise; **Rear** or **Front** picks one by hand. For the front mic **Mic Boost** sets its level, as the card has no analog boost for it.
 - **Sleep and wake** work. **Updating the driver needs a power cycle**: the Titanium only resets without power, so a plain reload leaves it silent. Reboot, or use `sudo ./src/xfi_dsp_install.sh reload` (a short S3 sleep: press a key once the screen is dark, or it wakes by itself after about 15 seconds; it refuses on PCs without S3).
 
 ### Known problems
@@ -136,7 +144,8 @@ On a Titanium, reboot after step 6: its driver can only be replaced with a power
 Open bugs:
 
 - **Sometimes there is no sound although the DSP runs.** It is rare, and happens after the DSP was restarted many times. Power off and start the PC again.
-- **Possible freeze when trying it (step 5) with the distro's X-Fi driver running** (XtremeGamer behind an ASM1083 PCIe-to-PCI bridge, [issue #4](https://github.com/Goophammer/xfi-dsp-linux/issues/4)); not reproduced on our boards yet. If it happens to you, install (step 6) and reboot instead: our driver then loads at boot.
+- **Switching modes stops some apps' sound.** Most apps, such as browsers, VLC, Discord and Steam, play on after the switch's pause. Apps that use PipeWire directly, or where you picked the X-Fi as the output instead of the default, may stay silent until you restart them. Elisa crashes: a Qt bug, fixed in Qt 6.12.1.
+- **A freeze when trying it (step 5)** was reported once ([issue #4](https://github.com/Goophammer/xfi-dsp-linux/issues/4)). It stopped when the reporter replaced NVIDIA's `.run` driver with a packaged one. If it happens to you, check for that, or install (step 6) and reboot instead.
 
 ### EAX
 
@@ -146,8 +155,9 @@ In `hp` and `ent51` the card runs its own EAX reverb on **everything the PC play
 
 In `hp`, the card runs Creative's own DSP effects on the microphone. They are in Creative's driver file, and most of them are also in Creative's Audio Creation mode on Windows. Open the Voice tab of the tray app and pick an effect.
 
-- **One effect at a time.** It is applied to your microphone, and to Mic Monitor if that is on.
-- **Save your own presets**
+- **Up to four effects in a row:** **+ Add effect** in the Voice tab puts one after the last; click an effect to see its settings, ◀ ▶ move it, ✕ takes it out. Each effect once, and only one of pitch shifter, chorus and flanger: they share the card's one delay line.
+- **Applied to your microphone**, and to Mic Monitor if that is on.
+- **Save your own presets**, a whole chain with its settings
 - **After a restart the effect is Off**
 - **EAX rooms work on the effect voice too**
 

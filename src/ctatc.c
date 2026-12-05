@@ -1601,6 +1601,30 @@ static void atc_connect_resources(struct ct_atc *atc)
 	}
 }
 
+/*
+ * Power-off / reboot (xfi.c ct_card_shutdown, 2026-12-04): stop the card's own work, free nothing. User, XtremeGamer PC: with
+ * the DSP running the PC did not power off - every service stopped, the kernel reached its last step and the board did not
+ * cut the power; after 'modprobe -r snd_ctxfi' (the unload stops the card) it did. Reboots always worked.
+ * 20K1: the Windows-mode DSP halted (outputs muted first, its thread and works stopped, the freeze lifted), then card_stop as
+ * on unload (converters, tank, transport off - raw writes - and the PLL).
+ * 20K2: only our path halted, as for S3; NO card_stop: with the PLL off and no reset after it the chip stops answering
+ * register reads and the PCIe switch stalls (2026-11-27) - the unload skips it for the same reason, and the driver's shared
+ * interrupt handler may still read the card after this.
+ * Not under CONFIG_PM_SLEEP: none of this is sleep code.
+ */
+void ct_atc_shutdown(struct ct_atc *atc)
+{
+	if (!atc)
+		return;
+	if (atc->chip_type == ATC20K2) {
+		ct_wm20k2_suspend(atc);		/* -EBUSY after 10 s of a running command: power off anyway */
+		return;
+	}
+	ct_winmode_suspend();
+	if (atc->hw && atc->hw->card_stop)
+		atc->hw->card_stop(atc->hw);
+}
+
 #ifdef CONFIG_PM_SLEEP
 static int atc_suspend(struct ct_atc *atc)
 {

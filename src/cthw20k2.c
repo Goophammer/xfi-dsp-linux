@@ -26,6 +26,7 @@
 
 struct hw20k2 {
 	struct hw hw;
+	u32 diag_words[7];
 	/* for i2c */
 	unsigned char dev_id;
 	unsigned char addr_size;
@@ -1857,6 +1858,27 @@ void ct20k2_mic_boost(struct hw *hw, unsigned int db)
 }
 
 /*
+ * The rear jack's input (2026-12-03, Line-In, ct_w2fx.c): it is the WM8775's combo input. Mic = GPIO 14 set + ADC input 1 (AIN1),
+ * line = GPIO 14 clear + input 2 (AIN2) - the stock hw_adc_input_select's two cases (and Windows' line-in mode in the 11-28 jack
+ * trace: GPIO 14 = 0, R21 0x102); the gain of both sides 0xcf + 2 * dB. Through the freeze as ct20k2_mic_boost.
+ */
+void ct20k2_adc_input(struct hw *hw, bool line, int db)
+{
+	u32 data, adcmc = (1u << (line ? 1 : 0)) | 0x100, gain = (u32)(clamp(db, -103, 24) * MIC_BOOST_STEPS_PER_DB + MIC_BOOST_0DB);
+
+	mutex_lock(&hw20k2_owner_lock);
+	WRITE_ONCE(hw20k2_owner, current);
+	data = hw_read_20kx(hw, GPIO_DATA);
+	if (data != 0xFFFFFFFF)
+		hw_write_20kx(hw, GPIO_DATA, line ? data & ~(1u << 14) : data | (1u << 14));
+	hw20k2_i2c_write(hw, MAKE_WM8775_ADDR(WM8775_ADCMC, adcmc), MAKE_WM8775_DATA(adcmc));
+	hw20k2_i2c_write(hw, MAKE_WM8775_ADDR(WM8775_AADCL, gain), MAKE_WM8775_DATA(gain));
+	hw20k2_i2c_write(hw, MAKE_WM8775_ADDR(WM8775_AADCR, gain), MAKE_WM8775_DATA(gain));
+	WRITE_ONCE(hw20k2_owner, NULL);
+	mutex_unlock(&hw20k2_owner_lock);
+}
+
+/*
  * SB0880 jacks (2026-11-28, XP 2.17 jack trace 23:17; Windows polls GPIO_DATA once a second):
  *   input 13  front-panel headphones, LOW = plugged      input 8  front-panel mic, LOW = plugged (Windows does nothing)
  *   input 7   rear mic/line jack, HIGH = plugged (Windows: WM8775 R21 0x10x when plugged, 0x1cx when empty)
@@ -2478,7 +2500,35 @@ u32 ct20k2_reg_read(struct hw *hw, u32 reg)
 	return hw_read_20kx(hw, reg);
 }
 
+/* Observe existing writes in software. These addresses are never read from BAR2 here. */
+static int diag_index(u32 reg)
+{
+	switch (reg) {
+	case 0x144038: return 0;
+	case 0x14403c: return 1;
+	case 0x140038: return 2;
+	case 0x14003c: return 3;
+	case 0x1012d8: return 4;
+	case 0x133900: return 5;
+	case 0x133b00: return 6;
+	default: return -1;
+	}
+}
+
+u32 ct20k2_diag_last_write(struct hw *hw, u32 reg)
+{
+	struct hw20k2 *chip = container_of(hw, struct hw20k2, hw);
+	int i = diag_index(reg);
+
+	return i >= 0 ? READ_ONCE(chip->diag_words[i]) : 0;
+}
+
 void ct20k2_reg_write(struct hw *hw, u32 reg, u32 data)
 {
+	struct hw20k2 *chip = container_of(hw, struct hw20k2, hw);
+	int i = diag_index(reg);
+
+	if (i >= 0)
+		WRITE_ONCE(chip->diag_words[i], data);
 	writel(data, hw->mem_base + reg);	/* not frozen: Windows mode's own writes */
 }

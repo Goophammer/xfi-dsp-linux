@@ -78,10 +78,10 @@ mode: it puts your PipeWire layout back):
 ./src/xfi_test.sh off
 ```
 
-**If the PC freezes when the test starts:** this was reported once, on a board with an ASM1083 PCIe-to-PCI bridge while the
-distro's X-Fi driver was running ([issue #4](https://github.com/Goophammer/xfi-dsp-linux/issues/4)), and hasn't been
-reproduced here yet. Skip the test: install (step 5) and reboot. Our driver then loads at boot, and the switch from the distro's
-driver that froze never happens.
+**If the PC freezes when the test starts:** this was reported once ([issue #4](https://github.com/Goophammer/xfi-dsp-linux/issues/4)),
+with the distro's X-Fi driver running. It stopped after the reporter removed an NVIDIA driver installed from NVIDIA's `.run` file;
+with nouveau or a packaged NVIDIA driver the test runs fine there. If you use the `.run` driver, switch to a packaged one.
+Otherwise skip the test: install (step 5) and reboot, so our driver loads at boot.
 
 ## 5. Install permanently
 

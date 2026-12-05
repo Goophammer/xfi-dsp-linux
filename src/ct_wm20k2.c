@@ -1019,6 +1019,15 @@ static int thread_fn(void *unused)
 	 */
 	if (w2.atc->hw->select_adc_source)
 		w2.atc->hw->select_adc_source(w2.atc->hw, ADC_MICIN);
+	/*
+	 * ... and the rear jack's I2S receiver ON (2026-12-02, 'rear mic dead': RX4 0x1b5510 read 0x10, enable clear). The plain
+	 * mixer switches it off when it is created (line_in_unmute(0)) and only its "Mic/Line Capture Switch" turns it on again -
+	 * that switch, from the plain mode's days, was saved 'off' here, so the rear mic recorded the ADC's silence (2 values,
+	 * -84 dBFS DC) while the front mic (receiver 5, ours) worked. Through the plain driver's daio manager, so its register
+	 * cache stays right (0x11 at 2x, Windows' 0x2011 at 4x).
+	 */
+	if (w2.atc->line_in_unmute)
+		w2.atc->line_in_unmute(w2.atc, 1);
 	wr(0x1B7014, 0);		/* GIE */
 	ct20k2_set_freeze(w2.atc->hw, true);
 	w2.owned = true;
@@ -1550,6 +1559,77 @@ bool ct_wm20k2_board_ok(void)
 	return w2.board_ok;
 }
 
+/* Passive samples only. w2.lock excludes load/stop/PM reservations. PCM copies
+ * continue while reading the coherent loops. Only summarize signal presence. */
+static bool loop_nonzero(const u32 *p, unsigned int words)
+{
+	for (unsigned int i = 0; i < words; i++)
+		if (READ_ONCE(p[i]))
+			return true;
+	return false;
+}
+
+static ssize_t silent_diag_show(struct kobject *k, struct kobj_attribute *a, char *buf)
+{
+	static const struct { const char *name; u32 reg; } probe[] = {
+		{ "gctl", 0x1b7090 }, { "pc0", 0x100e2c }, { "debug0", 0x100e30 },
+		{ "pc1", 0x102e2c }, { "pc2", 0x104e2c }, { "pc3", 0x106e2c },
+		{ "aim_fl", 0x1b5100 }, { "aim_fr", 0x1b5104 },
+		{ "play_ctl", 0x1adc00 }, { "play_ca", 0x1adc10 },
+		{ "rec_ctl", 0x1a9d00 }, { "rec_ca", 0x1a9d10 },
+		{ "vmem_ctl", 0x1c7000 }, { "sub_current", 0x14005c },
+	};
+	ssize_t len = 0;
+
+	mutex_lock(&w2.lock);
+	if (!w2.atc || !w2.loaded || w2.busy || w2.suspended ||
+	    w2.atc->pci->subsystem_device != 0x0043 || !vc.on ||
+	    !w2.pub_loop || !w2.pub_cap || w2.pub_src != 220 || w2.pub_cap_src != 157 ||
+	    (strcmp(w2.mode_loaded, "hp") && strcmp(w2.mode_loaded, "ent51"))) {
+		len = -EBUSY;
+		goto out;
+	}
+	len = sysfs_emit(buf, "mode=%s\n", w2.mode_loaded);
+	{
+		static const u32 sent[] = {
+			0x144038, 0x14403c, 0x140038, 0x14003c, 0x1012d8, 0x133900, 0x133b00,
+		};
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(sent); i++)
+			len += sysfs_emit_at(buf, len, "sent_%x=0x%08x\n", sent[i],
+					     ct20k2_diag_last_write(w2.atc->hw, sent[i]));
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(probe); i++) {
+		u32 v = rd(probe[i].reg);
+
+		len += sysfs_emit_at(buf, len, "%s=0x%08x\n", probe[i].name, v);
+		if (v == U32_MAX)
+			goto out;
+		msleep(50);
+	}
+	/* XP trace 23:06, BAR4 reads at lines 1462643 and 1463154.
+	 * Compare to this allocator's layout, independent of the XP values. */
+	for (unsigned int i = 0; i < 2; i++) {
+		u32 j = i ? VC_TANK_PAGES - 1 : 0;
+		u32 v = ioread32(vc.bar4 + VC_BAR4_TABLES + 4 * (VC_TANK_FIRST + j));
+		u32 expected = vc.bar4_bus + VC_BAR4_TANK + j * 0x1000;
+
+		len += sysfs_emit_at(buf, len, "tank_pte%u_ok=%u\n", i, v == expected);
+		if (v == U32_MAX)
+			goto out;
+		msleep(50);
+	}
+	dma_rmb();
+	len += sysfs_emit_at(buf, len, "play_nonzero=%u\nrec_nonzero=%u\n",
+			     loop_nonzero(w2.pub_loop, (w2.pub_la - w2.pub_sa) / 4),
+			     loop_nonzero(w2.pub_cap, CAP_BYTES / 4));
+out:
+	mutex_unlock(&w2.lock);
+	return len;
+}
+
+static struct kobj_attribute silent_attr = __ATTR(silent20k2, 0444, silent_diag_show, NULL);
+
 int ct_wm20k2_init(struct ct_atc *atc, struct kobject *kobj)
 {
 	w2.atc = atc;
@@ -1603,13 +1683,23 @@ int ct_wm20k2_init(struct ct_atc *atc, struct kobject *kobj)
 		}
 	}
 	ct_w2fx_init(atc);
-	return sysfs_create_file(kobj, &w2_attr.attr);
+	{
+		int err = sysfs_create_file(kobj, &w2_attr.attr);
+
+		if (err)
+			return err;
+		err = sysfs_create_file(kobj, &silent_attr.attr);
+		if (err)
+			dev_warn(atc->card->dev, "X-Fi: silent20k2 unavailable (%d)\n", err);
+		return 0;
+	}
 }
 
 void ct_wm20k2_free(struct kobject *kobj)
 {
 	if (!w2.atc)
 		return;
+	sysfs_remove_file(kobj, &silent_attr.attr);
 	sysfs_remove_file(kobj, &w2_attr.attr);
 	stop_thread();
 	ct_w2fx_free();			/* no more effect-control writes */
