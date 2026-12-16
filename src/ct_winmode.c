@@ -61,7 +61,8 @@ module_param(winmode_wait_ms, uint, 0644);
 MODULE_PARM_DESC(winmode_wait_ms, "Windows mode: give up a handshake wait after this many milliseconds (20)");
 
 /*
- * A good load has a fixed ~34 handshake timeouts (parameter-engine phase, harmless); a bad one 1000+ (2026-10-29:
+ * The old all-core WAIT recipes produced a fixed number of false timeouts; the corrected recipes complete with zero
+ * on the tested 20K1 and 20K2 cards (2026-12-15). A bad load can still have hundreds or more (2026-10-29:
  * DSP core 0 kept sitting in kernel code at 0x270, task words "0x270 0 0 0x36c") and leaves modules broken. More than
  * winmode_max_timeouts -> abort, halt, start over, up to winmode_retries times.
  */
@@ -87,24 +88,30 @@ MODULE_PARM_DESC(winmode_mic_retries, "Windows mode: how often a load whose mic 
 
 /*
  * Creative's driver patches module code into the RUNNING DSP and times each patch by polling the DSP's task words
- * X 0x4FA9-0x4FAC until all read 0 ("DSP idle"); the firmware carries those polls as OP_WAITZ (winmode_handshake).
+ * X 0x4FA9-0x4FAC until the selected words read 0 ("DSP idle"); OP_WAITZ preserves the polled ranges.
  * History (2026-10-29): blind at 5 us/write the Crystalizer module ended up subtly broken (distorted only when on);
- * 15 us was mostly but not reliably clean; WITH the handshake 5 us was clean twice. Default 5 + handshake.
+ * 15 us was mostly but not reliably clean; WITH the handshake 5 us was clean twice. Default 7 + handshake on both
+ * 20K1 and 20K2 for extra timing margin (the SB046x reporter in issue #6 saw more reliable starts at 7 us).
  */
-static unsigned int winmode_spacing_us = 5;
+static unsigned int winmode_spacing_us = 7;
 module_param(winmode_spacing_us, uint, 0644);
-MODULE_PARM_DESC(winmode_spacing_us, "Windows mode: minimum time between firmware writes in microseconds (5)");
+MODULE_PARM_DESC(winmode_spacing_us, "Windows mode: minimum time between firmware operations in microseconds (20K1/20K2; default 7; 0 = no delay)");
+
+unsigned int ct_winmode_spacing_us(void)
+{
+	return READ_ONCE(winmode_spacing_us);
+}
 
 /*
- * SB073x: silence the DAC while the DSP starts, the front panel header too (the rear mute, GPIO bit 6, doesn't reach it).
+ * SB073x/SB046x: silence the DAC while the DSP starts, the front panel header too (the rear mute, GPIO bit 6, doesn't reach it).
  * 2 (default): volume down + power-down. Volume alone (1) lets the start's hiss through (it reprograms the clocks), the
- * power-down holds the outputs at rest; each power switch pops slightly, so the card also comes up powered down
+ * power-down holds the outputs at rest; each power switch pops slightly, so SB073x also comes up powered down
  * (winmode_quiet_init, cthw20k1.c) and powers up once, when the DSP runs (user 2026-11-12: "very slight pops, much like
  * in Windows"). 0 = only the rear jacks, as before.
  */
 static unsigned int winmode_dac_mute = 2;
 module_param(winmode_dac_mute, uint, 0644);
-MODULE_PARM_DESC(winmode_dac_mute, "Windows mode: mute the DAC while the DSP starts, front panel included (SB073x): 0 off, 1 volume, 2 volume + power-down");
+MODULE_PARM_DESC(winmode_dac_mute, "Windows mode: mute the DAC while the DSP starts, front panel included (SB073x/SB046x): 0 off, 1 volume, 2 volume + power-down");
 
 /*
  * The firmware's OP_DELAYs are every pause of 200 us or more in the Windows trace (fw_blob.py): 7-11 s of a start.
@@ -1792,7 +1799,8 @@ static bool wm_mic_dead(u32 fw_ctl)
  * (more than winmode_max_timeouts handshake waits timed out - its patches then land while it is busy and modules end
  * up broken, e.g. a distorted Crystalizer), or another error (message in *msg).
  */
-static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, struct wm_stats *st, char *msg, size_t msgsz)
+static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, unsigned int spacing_us,
+		  struct wm_stats *st, char *msg, size_t msgsz)
 {
 	struct device *dev = wm.atc->card->dev;
 	bool setup_done = false;	/* past the chip setup: its pauses are the only ones replayed */
@@ -1908,8 +1916,8 @@ static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, struct wm_stats *st, c
 					for (u32 k = 0; k < w1 && !busy; k++)
 						busy = rd(arg + 4 * k) != 0;
 					if (busy && ktime_after(ktime_get(), end)) {
-						/* which task words stayed busy? the first few, and the ones right after
-						 * the fixed ~34 of a good load = where a bad load starts to diverge */
+						/* Which task words stayed busy? Log the first few and another
+						 * sample if failures continue. */
 						if (st->timeouts < 4 || (st->timeouts >= 34 && st->timeouts < 42))
 							dev_info(dev, "X-Fi Windows mode: handshake timeout #%u at op %u/%u: "
 								 "%#x..: %#x %#x %#x %#x\n", st->timeouts + 1, i, n, arg,
@@ -1933,8 +1941,8 @@ static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, struct wm_stats *st, c
 			snprintf(msg, msgsz, "op %u: bad opcode %u", i, w0 >> 28);
 			return -EINVAL;
 		}
-		if (winmode_spacing_us)
-			udelay(winmode_spacing_us);
+		if (spacing_us)
+			udelay(spacing_us);
 		if (!(i & 0xFFF)) {
 			WRITE_ONCE(wm.done, i);
 			cond_resched();
@@ -1966,7 +1974,7 @@ static int wm_thread(void *unused)
 		ct20k1_rear_mute(wm.atc->hw, false);
 		goto out;
 	}
-	/* the start crackles and blips on the outputs: keep the rear jacks silent until it has settled (SB073x only), and
+	/* the start crackles and blips on the outputs: mute the rear jacks until it has settled (SB073x/SB046x), and
 	 * with winmode_dac_mute the DAC itself, which also covers the front panel header */
 	ct20k1_rear_mute(wm.atc->hw, true);
 	if (winmode_dac_mute) {
@@ -2004,16 +2012,18 @@ static int wm_thread(void *unused)
 	}
 
 	for (unsigned int settle = 0, mic = 0;;) {
+		unsigned int spacing_us = ct_winmode_spacing_us();
+
 		if (wm.atc->model != CTSB073X)
-			dev_warn_once(dev, "X-Fi Windows mode: recorded on SB073x, this card is %s (%04x:%04x) - untested, the mic may stay silent; please report whether it works\n",
+			dev_warn_once(dev, "X-Fi Windows mode: recorded on SB073x, this card is %s (%04x:%04x) - non-reference board, mic support varies; please report whether it works\n",
 				      wm.atc->model_name ?: "unknown", wm.atc->pci->subsystem_vendor,
 				      wm.atc->pci->subsystem_device);
 		dev_info(dev, "X-Fi Windows mode: running %u firmware operations (%s)\n", n, winmode_fw);
-		err = wm_run(p + 8, n, sa, sa + bytes, &st, msg, sizeof(msg));
+		err = wm_run(p + 8, n, sa, sa + bytes, spacing_us, &st, msg, sizeof(msg));
 		dev_info(dev, "X-Fi Windows mode: handshake %s: %u waits, %lld us total, longest %lld us, %u timed out; "
 			 "%u mailbox waits, %u timed out; spacing %u us\n",
 			 winmode_handshake ? "on" : "off", st.waits, st.wait_us, st.wait_max, st.timeouts,
-			 st.mb_waits, st.mb_timeouts, winmode_spacing_us);
+			 st.mb_waits, st.mb_timeouts, spacing_us);
 		dev_info(dev, "X-Fi Windows mode: pauses %llu ms (%s), mailbox waits %lld ms, longest %lld ms\n",
 			 st.delay_us / 1000, winmode_full_pauses ? "all" : "chip setup only",
 			 st.mb_wait_us / 1000, st.mb_wait_max / 1000);
@@ -2909,10 +2919,12 @@ static void wm_register_controls(void)
 		wm_scout_added = true;
 	if (!wm_mm_added && wm_mm_fit && !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_mm_ctl, wm.atc)))
 		wm_mm_added = true;
-	if (!wm_mic_boost_added && wm.atc->hw->model == CTSB073X &&
+	if (!wm_mic_boost_added &&
+	    (wm.atc->hw->model == CTSB073X || wm.atc->hw->model == CTSB046X) &&
 	    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_mic_boost_ctl, wm.atc)))
 		wm_mic_boost_added = true;
-	if (!wm_auto_mute_added && wm.atc->hw->model == CTSB073X &&
+	if (!wm_auto_mute_added &&
+	    (wm.atc->hw->model == CTSB073X || wm.atc->hw->model == CTSB046X) &&
 	    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_auto_mute_ctl, wm.atc)))
 		wm_auto_mute_added = true;
 	for (unsigned int i = 0; i < wm_n_ctls; i++) {

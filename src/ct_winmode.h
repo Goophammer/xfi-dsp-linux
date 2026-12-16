@@ -9,6 +9,9 @@ struct ct_atc;
 struct kobject;
 struct snd_card;
 
+/* Firmware replay spacing shared by both 20K1 and 20K2. */
+unsigned int ct_winmode_spacing_us(void);
+
 int ct_winmode_init(struct ct_atc *atc, struct kobject *kobj);
 void ct_winmode_free(struct kobject *kobj);
 /* system sleep: halt + unfreeze before, reload Windows mode after (ctatc.c atc_suspend / atc_resume) */

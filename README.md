@@ -3,7 +3,7 @@
 **Run the Sound Blaster X-Fi's own DSP effects on Linux: CMSS-3D headphone surround, EAX rooms, voice effects, Crystalizer, EQ, SVM, Bass Boost and more.**
 
 > [!IMPORTANT]
-> **Status: test release.** Developed and tested on two cards: a Sound Blaster X-Fi XtremeGamer (SB073x) and an X-Fi Titanium Fatal1ty (SB0880 board, sold as SB0886). Reports from other cards are very welcome.
+> **Status: test release.** Developed and tested on a Sound Blaster X-Fi XtremeGamer (SB073x) and an X-Fi Titanium Fatal1ty (SB0880 board, sold as SB0886), with SB0460 XtremeMusic support based on community testing. Reports from other cards are very welcome.
 
 The normal Linux driver plays sound through the X-Fi but leaves its DSP unused. This project starts the DSP the way Creative's Windows driver does, so the effects run on the card itself. Games and movies send up to 7.1 audio, the card turns it into surround for your headphones, and the taskbar volume and microphone work as usual.
 
@@ -27,12 +27,12 @@ Rows that name a mode apply only to it; the others apply to all.
 | **Effects** | |
 | CMSS-3D headphone surround for games and movies, up to 7.1 (mode `hp`) | ✅ |
 | CMSS-3D Stereo Envelopment on the card itself, stereo spread around you, with a Front to Surround slider (mode `hp`) | ✅ |
-| CMSS-3D for speakers in `hp`: Creative's 2/2.1 speaker spread instead of the headphone surround, chosen in the tray (CMSS-3D for: Speakers), as on XP | ✅ |
+| CMSS-3D for speakers in `hp`: Creative's 2/2.1 speaker spread instead of the headphone surround, chosen in the tray (CMSS-3D for: Speakers), | ✅ |
 | CMSS-3D for 5.1 speakers on the card itself, Xpand or Surround, stereo spread to all speakers (mode `ent51`) | ✅ |
 | Crystalizer, with level slider (up to 150 % in `hp`) | ✅ |
 | SVM (Smart Volume Management) | ✅ |
 | SVM strength slider, 0 to 100 % (100 % = Creative's SVM) | ✅ |
-| Scout Mode toggle (experimental): SVM at 150 % with the fastest recovery, so quiet sounds come back right after loud ones (for games) | ✅ |
+| Scout Mode toggle (experimental): SVM at 150 % with the fastest recovery (for games) | ✅ |
 | EQ: all 10 presets, with level slider | ✅ |
 | Configurable 10-band EQ, with a live curve of what the card does | ✅ \* |
 | Bass and Treble sliders, on top of any preset or your own EQ, as on Windows | ✅ \* |
@@ -43,7 +43,7 @@ Rows that name a mode apply only to it; the others apply to all.
 | **Output** | |
 | Stereo output on the green jack | ✅ |
 | Front panel header (your PC case's headphone and mic jacks) | ✅ |
-| Muting speakers when front panel headphones are plugged in (optional, off by default) | ✅ |
+| Muting speakers when front panel headphones are plugged in | ✅ |
 | Taskbar volume, controlling the DSP | ✅ |
 | Channel levels: how loud each channel of a game or movie plays, with a test noise per channel (tray, Channels tab) | ✅ |
 | 5.1 speakers with subwoofer: Bass Redirection, crossover 10-200 Hz (mode `ent51`) | ✅ |
@@ -73,15 +73,15 @@ Rows that name a mode apply only to it; the others apply to all.
 ## Requirements
 
 - **An X-Fi card**, one of:
-  - **20K1:** tested on the Sound Blaster X-Fi XtremeGamer (SB073x), PCI `1102:0005`, subsystem `1102:0031`. Other 20K1 cards are untested: they may work.
+  - **20K1:** tested on the Sound Blaster X-Fi XtremeGamer (SB073x), PCI `1102:0005`, subsystem `1102:0031`. The SB0460 XtremeMusic (subsystem `1102:0021`) has community-tested playback/effects and model-specific mic and mute support. Other 20K1 models need testing.
   - **20K2, X-Fi Titanium:** the Titanium Fatal1ty, PCI `1102:000b`, subsystem `1102:0043`: revision 03 (Champion) is tested, revision 04 (Professional) gets the same card memory settings but hasn't been tested.
     - On other Titanium boards (other subsystems, Titanium HD, OEM models) the DSP mode stays off and the card plays as a normal sound card: their card memory needs settings we haven't been able to test yet. If you have one, a report helps ([Help wanted](#help-wanted)).
     - On the other SB0880 boards (subsystems `0041`, `0042`, or `0043` with another revision) the install asks whether to **try the DSP mode anyway** (`sudo env XFI_ANY_BOARD=1 ...` answers yes, `=0` no). The driver then still requires the tested board's card memory settings (it reads them at every start and refuses if they differ), and it doesn't touch the card memory controller when it finds it in a state it doesn't know. This is untested: the DSP may not start, and in the worst case the card hangs the PC until a full power-off. Save your work before the first start, and please report what happens.
-- **Linux 7.0 or newer.** Older kernels are untested and may not compile.
+- **Linux 7.0 or newer recommended.** An SB0460 community report also used Arch Linux 6.18 LTS; compatibility with other older kernels is not established.
 - **PipeWire with WirePlumber**
 - **Creative's driver installer**, which you download yourself (next section)
 
-The XtremeGamer was tested on Nobara 44 (Linux 7.2 and 7.3) in a StarTech PCIe-to-PCI adapter (PEX1PCI1), and on Xubuntu 26.04 (Linux 7.0) in a PCI slot. The X-Fi Titanium was tested on Nobara 44 (Linux 7.3).
+The XtremeGamer was tested on Nobara 44 (Linux 7.2 and 7.3) in a StarTech PCIe-to-PCI adapter (PEX1PCI1), and on Xubuntu 26.04 (Linux 7.0) in a PCI slot. The X-Fi Titanium was tested on Nobara 44 (Linux 7.3). Both reference cards passed boot and repeated mode switches in both firmware modes.
 
 Tested games, all in 7.1: ARC Raiders, Squad, Star Wars Jedi: Survivor, Star Wars Battlefront II (2017). CMSS-3D works as expected, with much improved positional audio.
 
@@ -169,17 +169,32 @@ The recipes in this project hold those hardware register values, and refer to th
 
 ## Help wanted
 
-If you have an X-Fi, especially a different model, please open an issue saying whether it worked, with:
+If you have an X-Fi, especially a different model, please open an issue with:
 
-- your card model and `lspci -nnv -d 1102:` output
-- your distro and kernel version (`uname -r`)
-- native PCI slot or PCIe-to-PCI adapter
-- the mode you used (`hp` or `ent51`)
-- what worked and what didn't: sound, effects, microphone, What U Hear, the tray app, sleep and resume
-- `cat /sys/kernel/xfi_dsp/winmode*`
-- `sudo journalctl -k -b | grep -i ctxfi`
+- card model, distro, kernel version (`uname -r`), PCI slot or adapter
+- project version/commit, mode (`hp` or `ent51`), what works and what doesn't
+- output of:
 
-Especially welcome: an X-Fi Titanium Fatal1ty Professional (revision 04, accepted but untested), other Titanium boards with the install's "try the DSP mode anyway" option, other 20K1 cards (XtremeMusic, Platinum, Fatal1ty, Elite Pro), and installs with Secure Boot on.
+  ```bash
+  lspci -nnvk -d 1102:
+  cat /sys/module/snd_ctxfi/srcversion
+  cat /sys/kernel/xfi_dsp/winmode*
+  sudo journalctl -k -b | grep -Ei 'ctxfi|xfi_dsp'
+  ```
+
+For microphone or jack/mute issues on **20K1**, also run from the project directory with the relevant jack plugged and unplugged:
+
+```bash
+sudo ./src/readregs.sh 0x1c6020 0x1c6024
+```
+
+Label each result. Read only these registers, after the DSP has finished loading; don't dump the whole register space.
+
+For silent DSP on a supported **20K2**, try `sudo cat /sys/kernel/xfi_dsp/silent20k2` while playing audio.
+
+For missing audio devices, include `aplay -l`, `arecord -l` and `wpctl status`.
+
+Especially welcome: an X-Fi Titanium Fatal1ty Professional (revision 04, accepted but untested), other Titanium boards with the install's "try the DSP mode anyway" option, other 20K1 cards (including additional XtremeMusic, Platinum, Fatal1ty and Elite Pro boards), and installs with Secure Boot on.
 
 ## Legal
 

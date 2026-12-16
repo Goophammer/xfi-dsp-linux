@@ -2276,12 +2276,19 @@ static int codec_write_raw(struct hw *hw, u32 device, u32 reg, u32 data)
  */
 void ct20k1_mic_select(struct hw *hw)
 {
-	if (hw->model != CTSB073X)	/* measured on SB073x only; the other models wire their GPIOs differently */
+	/* SB073x and SB046x (issue #6) use the same ADC; other models wire their GPIOs differently. */
+	if (hw->model != CTSB073X && hw->model != CTSB046X)
 		return;
 	ct20k1_codec_write(hw, 0x001a0080, 0x2b, 0x01);
 	ct20k1_codec_write(hw, 0x001a0080, 0x1c, 0xcf);
-	hw_write_20kx_raw(hw, GPIOCTL, 0x00fe);
-	hw_write_20kx_raw(hw, GPIO, hw_read_20kx(hw, GPIO) | (0x1 << 7));
+	if (hw->model == CTSB046X) {
+		/* SB046x: use the tested GPIO directions from issue #6; GPIO8 enables the analog ADC, GPIO7 selects mic. */
+		hw_write_20kx_raw(hw, GPIOCTL, 0x01fe);
+		hw_write_20kx_raw(hw, GPIO, (hw_read_20kx(hw, GPIO) & ~0x180u) | 0x180u);
+	} else {
+		hw_write_20kx_raw(hw, GPIOCTL, 0x00fe);
+		hw_write_20kx_raw(hw, GPIO, hw_read_20kx(hw, GPIO) | (0x1 << 7));
+	}
 	ct20k1_codec_write(hw, 0x001a0080, 0x1c, 0xcf);
 }
 
@@ -2291,14 +2298,19 @@ void ct20k1_mic_select(struct hw *hw)
  */
 void ct20k1_mic_boost(struct hw *hw, unsigned int db)
 {
-	if (hw->model != CTSB073X)
+	if (hw->model != CTSB073X && hw->model != CTSB046X)	/* the same ADC register on both */
 		return;
 	ct20k1_codec_write(hw, 0x001a0080, 0x1c, 0xcf + 2 * min(db, 20u));
 }
 
 /*
  * Windows' "automatically mute speakers": bit 11 of GPIO clears with headphones in the front panel header, and clearing
- * bit 6 silences the rear jacks while the front panel keeps playing. Measured on SB073x only. Without enabled: unmuted.
+ * bit 6 silences the rear jacks while the front panel keeps playing. Measured on SB073x; SB046x (1102:0021) dumps the
+ * same bit layout (issue #5), but there clearing bit 6 only attenuates the rear jacks rather than cutting them fully.
+ * Gated to those two models: on SB055x the inherited mainline init drives GPIO6 the other way (hw_dac_init clears it to
+ * unmute), and the front-panel bit-11 sense is unmeasured on SB055x and UAA - upstream snd-ctxfi has no front-panel
+ * detection to borrow from either. To add a model, dump GPIO (0x1C6020) with the front-panel headphones out vs in
+ * (src/readregs.sh): the bit that flips is the sense line. Without enabled: unmuted.
  */
 #define GPIO_FRONT_HP_OUT	0x0800
 #define GPIO_REAR_ON		0x0040
@@ -2307,7 +2319,7 @@ void ct20k1_rear_mute(struct hw *hw, bool mute)
 {
 	u32 v, want;
 
-	if (hw->model != CTSB073X)
+	if (hw->model != CTSB073X && hw->model != CTSB046X)
 		return;
 	v = hw_read_20kx(hw, GPIO);
 	if (v == 0xffffffff)	/* card gone */
@@ -2318,18 +2330,19 @@ void ct20k1_rear_mute(struct hw *hw, bool mute)
 }
 
 /*
- * Silence the DAC (SB073x: Cirrus CS4382 at I2C 0x18) around the Windows-mode start, every output including the front
- * panel header, which the rear mute (GPIO bit 6) doesn't reach. Its 8 volume registers (two per channel pair, after each
- * pair's mixing register 0x06/0x09/0x0C/0x0F that hw_dac_init writes; 0x00 = 0 dB, the reset value neither Windows nor
- * Linux changes, 0xFF = full attenuation) took the pop at the end away, but not the hiss while the start reprograms the
- * clocks (user, 2026-11-11). So also the power-down bit of the mode register: outputs held at rest whatever the clock.
+ * Silence the DAC (SB073x: Cirrus CS4382 at I2C 0x18; also tested on SB046x in issue #6) around the Windows-mode start,
+ * every output including the front panel header, which the rear mute (GPIO bit 6) doesn't reach. Its 8 volume registers
+ * (two per channel pair, after each pair's mixing register 0x06/0x09/0x0C/0x0F that hw_dac_init writes; 0x00 = 0 dB,
+ * the reset value neither Windows nor Linux changes, 0xFF = full attenuation) took the pop at the end away, but not the
+ * hiss while the start reprograms the clocks (user, 2026-11-11). So also the power-down bit of the mode register:
+ * outputs held at rest whatever the clock.
  */
 /* how: 0 = back on, 1 = volume down, 2 = volume down + power-down (each power switch pops slightly, the volume doesn't) */
 void ct20k1_dac_mute(struct hw *hw, unsigned int how)
 {
 	static const u8 vol[] = { 0x07, 0x08, 0x0A, 0x0B, 0x0D, 0x0E, 0x10, 0x11 };
 
-	if (hw->model != CTSB073X || hw_read_20kx(hw, GPIO) == 0xffffffff)
+	if ((hw->model != CTSB073X && hw->model != CTSB046X) || hw_read_20kx(hw, GPIO) == 0xffffffff)
 		return;
 	if (how) {
 		for (unsigned int i = 0; i < ARRAY_SIZE(vol); i++)
@@ -2360,7 +2373,18 @@ void ct20k1_codec_reset(struct hw *hw, bool low, unsigned int dac_how)
 	static const u8 mix[] = { 0x06, 0x09, 0x0C, 0x0F };
 	u32 v;
 
-	if (hw->model != CTSB073X)	/* measured on SB073x only */
+	/* SB046x: the reporter's tested sequence reconfigures only the ADC after the clock switch (issue #6), without
+	 * pulsing GPIO1 or resetting the DAC. Keep the proven full reset below for SB073x. */
+	if (hw->model == CTSB046X) {
+		if (!low) {
+			ct20k1_codec_write(hw, 0x001a0080, 0x16, 0x26);
+			ct20k1_codec_write(hw, 0x001a0080, 0x18, 0x0a);
+			ct20k1_codec_write(hw, 0x001a0080, 0x2b, 0x01);
+			ct20k1_codec_write(hw, 0x001a0080, 0x1c, 0xcf);
+		}
+		return;
+	}
+	if (hw->model != CTSB073X)
 		return;
 	v = hw_read_20kx(hw, GPIO);
 	if (v == 0xffffffff)
@@ -2389,7 +2413,7 @@ void ct20k1_auto_mute(struct hw *hw, bool enabled)
 {
 	u32 v;
 
-	if (hw->model != CTSB073X)
+	if (hw->model != CTSB073X && hw->model != CTSB046X)
 		return;
 	v = hw_read_20kx(hw, GPIO);
 	if (v == 0xffffffff)

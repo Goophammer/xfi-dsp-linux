@@ -67,6 +67,7 @@ then loads our driver and starts PipeWire again. A reboot brings your normal dri
 ```bash
 ./src/xfi_test.sh
 ```
+XtremeGamer only; on a Titanium go straight to step 5
 That loads `hp`; for the other mode name it: `./src/xfi_test.sh ent51`. It asks for your password and
 takes about 10 seconds; then "X-Fi DSP" is the default output and "X-Fi DSP Mic" the default input. The tray app opens
 with it: its window first, then it stays as the X-Fi icon in the panel. It has all the effects (it needs PyQt6 from step 2); they are also in `alsamixer -c XFi` ([all controls](docs/CONTROLS.md)).
@@ -120,7 +121,7 @@ add **`modprobe.blacklist=snd_ctxfi`** at the end of the line starting with `lin
 
 Installed with step 5 and started at login: red bars while the DSP runs, grey when it doesn't. Click it for the effects, EQ,
 microphone, EAX and voice effects (`hp`); it **restores your settings after every boot**, which the driver alone doesn't do.
-**Mode** in its Output box switches between `hp` and `ent51` (about 10 seconds of silence); the next boot starts that mode
+**Mode** in its Output box switches between `hp` and `ent51` (several seconds of silence while the firmware and audio profile are reloaded); the next boot starts that mode
 too, and each mode keeps its own settings. **Use system colors** in the icon's right-click menu switches between your
 desktop's colors and the dark blue X-Fi look.
 
@@ -139,7 +140,7 @@ desktop's colors and the dark blue X-Fi look.
 
 ## If something goes wrong
 
-- The build fails with compiler errors: your kernel is probably too old (tested: 7.0 to 7.3).
+- The build fails with compiler errors: your kernel may be too old (reference cards tested on 7.0–7.3; community report on 6.18 LTS).
 - No sound, or the DSP status (`cat /sys/kernel/xfi_dsp/winmode*`) says it failed: open an issue with what the
   [README's Help wanted](README.md#help-wanted) lists, at least the mode you used, `lspci -nnv -d 1102:`, that status and
   ```bash

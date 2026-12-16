@@ -39,6 +39,7 @@
 #include "cthw20k2.h"
 #include "ctvmem.h"
 #include "ct_wm20k2.h"
+#include "ct_winmode.h"
 #include "ct_w2fx.h"
 
 /*
@@ -258,6 +259,7 @@ static void io_quiet(void)
 static int run(const __le32 *p, u32 n, bool halt)
 {
 	struct device *dev = w2.atc->card->dev;
+	unsigned int spacing_us = ct_winmode_spacing_us();
 	u32 waits = 0, timeouts = 0, mb = 0, mb_to = 0;
 	u64 slept = 0;
 	ktime_t t0 = ktime_get();
@@ -322,7 +324,8 @@ static int run(const __le32 *p, u32 n, bool halt)
 			set_msg("bad opcode %u at op %u", w0 >> 28, i);
 			return -EINVAL;
 		}
-		udelay(5);
+		if (spacing_us)
+			udelay(spacing_us);
 		if (!(i & 0xFFF)) {
 			if (card_gone()) {
 				set_msg("ABORTED at op %u/%u: the card reads all-ones (stopped answering)", i, n);
@@ -335,8 +338,8 @@ static int run(const __le32 *p, u32 n, bool halt)
 			}
 		}
 	}
-	set_msg("done: %u ops in %lld ms (pauses %llu ms); idle handshakes %u, timed out %u; mailbox waits %u, timed out %u",
-		n, ktime_ms_delta(ktime_get(), t0), slept / 1000, waits, timeouts, mb, mb_to);
+	set_msg("done: %u ops in %lld ms (pauses %llu ms); idle handshakes %u, timed out %u; mailbox waits %u, timed out %u; spacing %u us",
+		n, ktime_ms_delta(ktime_get(), t0), slept / 1000, waits, timeouts, mb, mb_to, spacing_us);
 	return 0;
 }
 
