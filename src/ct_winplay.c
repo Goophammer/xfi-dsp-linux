@@ -514,6 +514,7 @@ int ct_winplay_create(struct ct_atc *atc)
 	err = snd_ctl_add(atc->card, snd_ctl_new1(&winplay_vol_ctl, p));
 	if (err)
 		dev_warn(atc->card->dev, "X-Fi Windows path: volume control not created (%d)\n", err);
+	ct_winmode_jack_create(atc);			/* with the card: PipeWire probes jacks only once */
 	ct_chlevel_create(atc, &atc->chlevel);		/* 'DSP Channel ...' levels (a failure only loses them) */
 	return 0;
 }

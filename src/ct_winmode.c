@@ -286,14 +286,56 @@ static void wm_register_controls(void);
 #define WM_UNMUTE_MS	500	/* after 'running', before the rear jacks come back */
 #define WM_REAR_MUTE_MS	200	/* the rear jacks' mute (GPIO bit 6) takes ~100 ms to act (measured) */
 static bool wm_auto_mute, wm_auto_mute_added;
+/* (2026-12-18) Auto-Mute's value from the start: the 20K1 mode switch reloads the driver and passes the old value
+ * (xfi-dsp-mode.sh). Starting from 'off' un-muted the rear jacks 0.7 s after the DSP start, until alsactl restore set it on
+ * again ~0.3 s later - a burst on the speakers with headphones in (XtremeGamer 2026-12-18 01:55). */
+module_param_named(winmode_auto_mute, wm_auto_mute, bool, 0444);
+MODULE_PARM_DESC(winmode_auto_mute, "20K1 'DSP Auto Mute Speakers' at the start (the mode switch passes the running value)");
+/*
+ * Windows also fades 12 speaker master gains while front headphones are plugged in.
+ * Keep the front L/R pair (0x0e/0x0f) on: the front header needs those gains.
+ * 2 is for isolating the DSP mute in a hardware test, not for ordinary listening.
+ */
+static unsigned int winmode_dsp_auto_mute = 1;
+module_param(winmode_dsp_auto_mute, uint, 0644);
+MODULE_PARM_DESC(winmode_dsp_auto_mute, "20K1 Auto-Mute: 0 GPIO only, 1 GPIO + DSP (default), 2 DSP only (test)");
+static DEFINE_MUTEX(wm_output_lock);
+static bool wm_dsp_speakers_muted;
+static bool wm_jack_ready;
+static bool wm_auto_muted;		/* the outputs as Auto-Mute last left them (wm_output_lock) */
+/*
+ * "Front Headphone Jack" (issue #6): the front-panel headphone sense as a standard ALSA jack control (iface CARD,
+ * read-only), so PipeWire/WirePlumber can switch ports and the tray can switch modes. Polled with Auto-Mute's work
+ * whenever the DSP runs, Auto-Mute on or off; changes are announced with snd_ctl_notify.
+ */
+static bool wm_hp_jack;
+static struct snd_kcontrol *wm_hp_jack_kctl;
+
+static void wm_auto_mute_update(bool force);
+static void wm_jack_report(void);
 static bool wm_rec_stereo;		/* "DSP Recording Source" on What U Hear */
 static unsigned int wm_mic_boost;	/* dB, "DSP Mic Boost": the ADC gain, 0 = Windows' start */
+/* SB055x: GPIO-selected analog input and binary gain. Independent of the
+ * DSP's Mic/What U Hear selector; Line-In uses its existing mono mic path.
+ * Protected by wm.lock for changes and hardware writes.
+ */
+static bool wm_sb055x_line, wm_sb055x_boost, wm_sb055x_input_added;
+static bool wm_sb055x_blocked;	/* no analog control writes during suspend/unbind */
+
+static int wm_sb055x_apply(void)
+{
+	int err = ct20k1_sb055x_input(wm.atc->hw, wm_sb055x_line, wm_sb055x_boost);
+
+	if (err == -ENODEV)
+		ct_winmode_card_gone();
+	return err;
+}
 
 static void wm_jack_fn(struct work_struct *work)
 {
-	if (READ_ONCE(wm.state) != WM_RUNNING || !READ_ONCE(wm_auto_mute))
+	if (READ_ONCE(wm.state) != WM_RUNNING)
 		return;
-	ct20k1_auto_mute(wm.atc->hw, true);
+	wm_auto_mute_update(false);
 	schedule_delayed_work(to_delayed_work(work), msecs_to_jiffies(WM_JACK_MS));
 }
 static DECLARE_DELAYED_WORK(wm_jack_work, wm_jack_fn);
@@ -1262,6 +1304,135 @@ module_param(winmode_spk_fade_ms, uint, 0644);
 MODULE_PARM_DESC(winmode_spk_fade_ms, "Windows mode (hp): fade before the CMSS-3D Type swap in ms, 0 = no fade (test)");
 static u32 wm_spk_at;			/* the state whose task runs (0 = the start's) */
 
+/* The 12 targets from Windows' jack trace, and their current/slope registers. */
+static bool wm_speaker_param(u32 a)
+{
+	u32 off = a & 0x3fff;
+
+	return a >= WM_PT_LO - 0x4000 && a < WM_PT_HI + 0x4000 &&
+	       off >= 0x48 && off <= 0x9c && ((off & 0xf) == 8 || (off & 0xf) == 12);
+}
+
+/* Restore the selected subwoofer level rather than the master's default 50%. */
+static u32 wm_speaker_gain(u32 a, u32 gain)
+{
+	const struct wm_state_ops *st;
+	const struct wm_ctl *c;
+
+	if (wm_sub < 0)
+		return gain;
+	c = &wm_ctls[wm_sub];
+	if (c->want == c->def)
+		return gain;
+	st = &c->st[c->want];
+	for (u32 k = 0; k < st->n; k++)
+		if (st->ops[2 * k] == (OP_WRITE << 28 | a))
+			return (u32)(((u64)st->ops[2 * k + 1] * wm_master_gain()) >> 24);
+	return gain;
+}
+
+/* wm_output_lock held. Only use the DSP mute with the known 12-slot master layout. */
+static bool wm_speaker_mute(bool mute)
+{
+	const struct wm_state_ops *st;
+	unsigned int slots = 0;
+
+	if (wm_master < 0)
+		return false;
+	st = &wm_ctls[wm_master].st[wm_ctls[wm_master].want];
+	for (u32 k = 0; k < st->n; k++) {
+		u32 a = st->ops[2 * k] & 0x0fffffff;
+
+		if ((st->ops[2 * k] >> 28) == OP_WRITE &&
+		    a >= WM_PT_LO && a < WM_PT_HI && wm_speaker_param(a))
+			slots |= BIT((a - WM_PT_LO - 0x48) / 0x10 * 2 + ((a & 4) != 0));
+	}
+	/* Two targets per group of 0x10 bytes, six groups. */
+	if (hweight32(slots) != 12)
+		return false;
+	if (wm_dsp_speakers_muted == mute)
+		return true;
+	for (u32 k = 0; k < st->n; k++) {
+		u32 a = st->ops[2 * k] & 0x0fffffff, gain;
+
+		if ((st->ops[2 * k] >> 28) != OP_WRITE ||
+		    a < WM_PT_LO || a >= WM_PT_HI || !wm_speaker_param(a))
+			continue;
+		gain = wm_speaker_gain(a, st->ops[2 * k + 1]);
+		/* Glide from the current value, not a forced jump to the old gain. */
+		wr(a, mute ? 0 : gain);
+		wr(a + 0x4000, mute ? 0xac30 : 0x2c30);
+	}
+	wm_dsp_speakers_muted = mute;
+	dev_info(wm.atc->card->dev, "X-Fi Windows mode: DSP speaker gains %s\n",
+		 mute ? "muted" : "restored");
+	return true;
+}
+
+/* the front headphone sense on "Front Headphone Jack" only (no outputs touched) */
+static void wm_jack_report(void)
+{
+	int hp;
+
+	mutex_lock(&wm_output_lock);
+	if (READ_ONCE(wm.state) == WM_RUNNING && !READ_ONCE(wm_gone)) {
+		hp = ct20k1_front_hp_present(wm.atc->hw);
+		if (hp >= 0 && !!hp != wm_hp_jack) {
+			wm_hp_jack = hp;
+			if (wm_hp_jack_kctl)
+				snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_hp_jack_kctl->id);
+		}
+	}
+	mutex_unlock(&wm_output_lock);
+}
+
+/*
+ * Reads the front headphone sense, reports it on "Front Headphone Jack", and applies Auto-Mute. The outputs are only
+ * touched with Auto-Mute on, right after it was turned off (still muted), or when forced (the start's unmute, the
+ * switch): with Auto-Mute off the poll only reads, so it never fights the start/stop mutes.
+ */
+static void wm_auto_mute_update(bool force)
+{
+	struct hw *hw = wm.atc->hw;
+	unsigned int mode = READ_ONCE(winmode_dsp_auto_mute);
+	int hp;
+	bool mute, dsp;
+
+	mutex_lock(&wm_output_lock);
+	if (!wm_jack_ready || READ_ONCE(wm.state) != WM_RUNNING || READ_ONCE(wm_gone))
+		goto out;
+	hp = ct20k1_front_hp_present(hw);
+	if (hp < 0) {
+		/* A mismatched SB055x jack direction must not strand the
+		 * outputs in their startup mute. Leave other boards unchanged.
+		 */
+		if (hw->model == CTSB055X && hp != -ENODEV) {
+			wm_speaker_mute(false);
+			ct20k1_rear_mute(hw, false);
+		}
+		goto out;
+	}
+	if (!!hp != wm_hp_jack) {
+		wm_hp_jack = hp;
+		if (wm_hp_jack_kctl)
+			snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_hp_jack_kctl->id);
+	}
+	mute = READ_ONCE(wm_auto_mute) && hp;
+	if (!force && !READ_ONCE(wm_auto_mute) && !wm_auto_muted)
+		goto out;
+	wm_auto_muted = mute;
+	if (mode > 2)
+		mode = 1;
+	/* Silence the GPIO-controlled path first. DSP-only deliberately leaves it enabled. */
+	if (mute && mode != 2)
+		ct20k1_rear_mute(hw, true);
+	dsp = wm_speaker_mute(mute && mode != 0);
+	if (!mute || mode == 2)
+		ct20k1_rear_mute(hw, mute && !dsp);
+out:
+	mutex_unlock(&wm_output_lock);
+}
+
 /* all of the master's gains (one per channel and path: params 0x0e/0x0f, 0x12/0x13, ..), down to 1e-5 or back to the control's state, as glides */
 static void wm_master_fade(bool down)
 {
@@ -1274,6 +1445,8 @@ static void wm_master_fade(bool down)
 		u32 a = st->ops[2 * k] & 0x0FFFFFFF;
 
 		if ((st->ops[2 * k] >> 28) != OP_WRITE || a < WM_PT_LO || a >= WM_PT_HI)
+			continue;
+		if (wm_dsp_speakers_muted && wm_speaker_param(a))
 			continue;
 		wr(a, down ? 0xA8 : st->ops[2 * k + 1]);
 		wr(a + 0x4000, down ? 0x9892 : 0x1892);
@@ -1475,13 +1648,59 @@ static void wm_voice_mon_level(void)
 	}
 }
 
+/* wm_output_lock held: don't let master/sub writes restart a muted speaker ramp. */
+static void wm_volume_apply(struct wm_ctl *c)
+{
+	const struct wm_state_ops *st = &c->st[c->want];
+
+	if ((int)(c - wm_ctls) == wm_sub) {
+		u32 g = wm_master_gain();
+
+		/* a ramp, as Windows (1 % = 0x28f5c moves at slope 0x1f4, bit 15 = down): the target and the slope only, the
+		 * engine glides from where it is. A jump ticks (user 2026-11-16) */
+		for (u32 k = 0; k < st->n; k++) {
+			u32 a = st->ops[2 * k] & 0x0FFFFFFF, v = st->ops[2 * k + 1], now, d, slope;
+
+			if ((st->ops[2 * k] >> 28) != OP_WRITE || a < WM_PT_LO || a >= WM_PT_HI)
+				continue;
+			if (wm_dsp_speakers_muted && wm_speaker_param(a))
+				continue;
+			v = (u32)(((u64)v * g) >> 24);
+			now = rd(a - 0x4000);			/* the current value */
+			d = v > now ? v - now : now - v;
+			slope = clamp_t(u32, (u32)(((u64)d * 0x1f4) / 0x28f5c), 1, 0x7fff) | (v < now ? 0x8000 : 0);
+			wr(a, v);
+			wr(a + 0x4000, slope);
+		}
+		return;
+	}
+	for (u32 k = 0; k < st->n; k++) {
+		u32 a = st->ops[2 * k] & 0x0fffffff;
+
+		if ((st->ops[2 * k] >> 28) == OP_WRITE &&
+		    !(wm_dsp_speakers_muted && wm_speaker_param(a)))
+			wr(a, st->ops[2 * k + 1]);
+	}
+	/* the master wrote the sub's params at the trace's level: put the chosen one back */
+	if (wm_sub >= 0 && wm_ctls[wm_sub].want != wm_ctls[wm_sub].def)
+		wm_volume_apply(&wm_ctls[wm_sub]);
+}
+
 static void wm_ctl_apply(struct wm_ctl *c)
 {
 	struct wm_state_ops *st = &c->st[c->want];
 	bool eax_rec = wm_find_ctl(WM_EAX_REC);
 
+	if ((int)(c - wm_ctls) == wm_master || (int)(c - wm_ctls) == wm_sub) {
+		mutex_lock(&wm_output_lock);
+		wm_volume_apply(c);
+		mutex_unlock(&wm_output_lock);
+		return;
+	}
 	if (!strcmp(c->name, WM_SPK)) {
+		mutex_lock(&wm_output_lock);
 		wm_spk_apply(c);
+		mutex_unlock(&wm_output_lock);
 		return;
 	}
 	if (!strcmp(c->name, CT_SVM_SWITCH)) {
@@ -1569,25 +1788,7 @@ static void wm_ctl_apply(struct wm_ctl *c)
 			c->n_snap = m;
 		}
 	}
-	if ((int)(c - wm_ctls) == wm_sub) {
-		u32 g = wm_master_gain();
 
-		/* a ramp, as Windows (1 % = 0x28f5c moves at slope 0x1f4, bit 15 = down): the target and the slope only, the
-		 * engine glides from where it is. A jump ticks (user 2026-11-16) */
-		for (u32 k = 0; k < st->n; k++) {
-			u32 a = st->ops[2 * k] & 0x0FFFFFFF, v = st->ops[2 * k + 1], now, d, slope;
-
-			if ((st->ops[2 * k] >> 28) != OP_WRITE || a < WM_PT_LO || a >= WM_PT_HI)
-				continue;
-			v = (u32)(((u64)v * g) >> 24);
-			now = rd(a - 0x4000);			/* the current value */
-			d = v > now ? v - now : now - v;
-			slope = clamp_t(u32, (u32)(((u64)d * 0x1f4) / 0x28f5c), 1, 0x7fff) | (v < now ? 0x8000 : 0);
-			wr(a, v);
-			wr(a + 0x4000, slope);
-		}
-		return;
-	}
 	if (bass_switch) {
 		struct wm_ctl *l = wm_find_ctl(WM_BASS_LEVEL);
 
@@ -1622,9 +1823,6 @@ static void wm_ctl_apply(struct wm_ctl *c)
 		wm_eax_route();
 	if (!strcmp(c->name, WM_MONITOR))
 		wm_voice_route();
-	/* the master wrote the sub's params at the trace's level: put the chosen one back */
-	if ((int)(c - wm_ctls) == wm_master && wm_sub >= 0 && wm_ctls[wm_sub].want != wm_ctls[wm_sub].def)
-		wm_ctl_apply(&wm_ctls[wm_sub]);
 }
 
 /* everything silent before the DSP stops: rear jacks (and wait for it to act), the DAC (front panel too) */
@@ -1777,6 +1975,7 @@ struct wm_stats {
 	u64 delay_us;			/* pauses slept */
 	s64 mb_wait_us, mb_wait_max;
 	u32 mic_ctl;			/* the firmware's last write to converter 18's control (0: none) */
+	u32 codec_skipped;		/* SB055x: SB073x DAC writes not applicable */
 };
 
 /* after a load: did the mic's converters start? Only asked when the firmware itself left converter 18 in INIT */
@@ -1811,6 +2010,22 @@ static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, unsigned int spacing_u
 	wm_halt_dsp();
 	wr(GIE, 0);
 	ct20k1_set_freeze(true);
+	if (wm.atc->model == CTSB055X) {
+		int err;
+
+		/* Select/power the analog input before converter startup, not
+		 * only after its INIT -> RUN check. No GPIO1 reset pulse.
+		 */
+		mutex_lock(&wm.lock);
+		err = wm_sb055x_apply();
+		mutex_unlock(&wm.lock);
+		if (err == -ENODEV) {
+			snprintf(msg, msgsz, "SB055x GPIO read failed (card gone)");
+			return err;
+		}
+		if (err)
+			dev_warn(dev, "X-Fi Windows mode: SB055x input GPIO setup failed (%d)\n", err);
+	}
 	if (wm_address_list(wm.src, max(wm.channels, 2u), sa, la)) {
 		snprintf(msg, msgsz, "transport buffers missing (xfer buffers not allocated)");
 		return -ENOENT;
@@ -1868,7 +2083,16 @@ static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, unsigned int spacing_u
 			wr(arg, (w0 >> 28) == OP_BUFLO ? lower_32_bits(bus) : upper_32_bits(bus));
 			break;
 		case OP_CODEC: {
-			int e = ct20k1_codec_write(wm.atc->hw, arg, w1 & 0xff, (w1 >> 8) & 0xff);
+			int e;
+
+			/* The replay uses the reference board's CS4382 setup.
+			 * SB055x's plain DAC setup is GPIO-only.
+			 */
+			if (wm.atc->model == CTSB055X && arg == 0x00180080) {
+				st->codec_skipped++;
+				break;
+			}
+			e = ct20k1_codec_write(wm.atc->hw, arg, w1 & 0xff, (w1 >> 8) & 0xff);
 
 			if (e)
 				dev_warn(wm.atc->card->dev, "X-Fi Windows mode: codec %#x reg %#x write failed (%d)\n",
@@ -1974,7 +2198,7 @@ static int wm_thread(void *unused)
 		ct20k1_rear_mute(wm.atc->hw, false);
 		goto out;
 	}
-	/* the start crackles and blips on the outputs: mute the rear jacks until it has settled (SB073x/SB046x), and
+	/* the start crackles and blips on the outputs: mute the rear jacks until it has settled (SB073x/SB046x/SB055x), and
 	 * with winmode_dac_mute the DAC itself, which also covers the front panel header */
 	ct20k1_rear_mute(wm.atc->hw, true);
 	if (winmode_dac_mute) {
@@ -2027,6 +2251,8 @@ static int wm_thread(void *unused)
 		dev_info(dev, "X-Fi Windows mode: pauses %llu ms (%s), mailbox waits %lld ms, longest %lld ms\n",
 			 st.delay_us / 1000, winmode_full_pauses ? "all" : "chip setup only",
 			 st.mb_wait_us / 1000, st.mb_wait_max / 1000);
+		if (st.codec_skipped)
+			dev_info(dev, "X-Fi Windows mode: SB055x skipped %u reference DAC writes\n", st.codec_skipped);
 		if (!err && wm_mic_dead(st.mic_ctl) && !kthread_should_stop()) {	/* not while unloading */
 			if (mic < winmode_mic_retries) {
 				dev_warn(dev, "X-Fi Windows mode: mic input did not start (converter 18 = %#x) - starting over (%u/%u)\n",
@@ -2043,19 +2269,42 @@ static int wm_thread(void *unused)
 		wm_srcs_off();
 	}
 	if (err) {
-		wm_halt_dsp();		/* never leave a half-loaded program running */
+		if (!READ_ONCE(wm_gone))
+			wm_halt_dsp();	/* never leave a half-loaded program running */
 		wm_fail(err == -EAGAIN ? "DSP did not settle after retries - reload the driver (src/rearm.sh) and try again"
 				       : msg);
 		goto out_fw;
 	}
 	wm_stream_start(wm.src, wm.map_entry, sa, sa + bytes);
 	wm_apply_effects();
-	ct20k1_mic_select(wm.atc->hw);
-	if (READ_ONCE(wm_mic_boost))
-		ct20k1_mic_boost(wm.atc->hw, READ_ONCE(wm_mic_boost));
+	if (wm.atc->model != CTSB055X) {
+		ct20k1_mic_select(wm.atc->hw);
+		if (READ_ONCE(wm_mic_boost))
+			ct20k1_mic_boost(wm.atc->hw, READ_ONCE(wm_mic_boost));
+	}
 	mutex_lock(&wm.lock);
+	if (wm.atc->model == CTSB055X) {
+		/* Reapply the selected input/gain after the replay and a resume.
+		 * The same lock serializes an ALSA control change during load.
+		 */
+		err = wm_sb055x_apply();
+		if (err == -ENODEV) {
+			mutex_unlock(&wm.lock);
+			goto out_fw;
+		}
+		if (err)
+			dev_warn(dev, "X-Fi Windows mode: SB055x input GPIO setup failed (%d)\n", err);
+		else
+			dev_info(dev, "X-Fi Windows mode: SB055x analog input %s, mic boost %s\n",
+				 wm_sb055x_line ? "Line-In" : "Mic",
+				 !wm_sb055x_line && wm_sb055x_boost ? "on" : "off");
+	}
 	wm.state = WM_RUNNING;
 	mutex_unlock(&wm.lock);
+	/* the jack at once (2026-12-18): the mode switch starts WirePlumber as soon as the DSP runs, and the first poll comes
+	 * only after the startup mute below (0.7 s) - meanwhile 'unplugged' made PipeWire pick Rear Output and its volume
+	 * (XtremeGamer log 01:27: 0.15 s at 114 % in the headphones). Reads only; the outputs stay as they are. */
+	wm_jack_report();
 	/* a route change ct_winplay saw after wm_apply_effects but before RUNNING was dropped by wm_surround_fn, and
 	 * ct_winmode_surround does not ask again while the wanted route stays the same: check once more now */
 	schedule_work(&wm_surround_work);
@@ -2069,10 +2318,12 @@ out_fw:
 		msleep(WM_UNMUTE_MS);
 		ct20k1_dac_mute(wm.atc->hw, 0);
 		msleep(WM_REAR_MUTE_MS);	/* the DAC's power-up settles before the rear jacks come back */
-		ct20k1_auto_mute(wm.atc->hw, READ_ONCE(wm_auto_mute));	/* unmutes, unless headphones are in the front panel */
-		if (READ_ONCE(wm_auto_mute))
-			schedule_delayed_work(&wm_jack_work, 0);	/* only now, or it would unmute early */
-	} else {
+		mutex_lock(&wm_output_lock);
+		wm_jack_ready = true;
+		mutex_unlock(&wm_output_lock);
+		wm_auto_mute_update(true);
+		schedule_delayed_work(&wm_jack_work, 0);	/* only now, or it would unmute early; Auto-Mute + the jack control */
+	} else if (!READ_ONCE(wm_gone)) {
 		ct20k1_dac_mute(wm.atc->hw, 0);	/* failed or stopped: the normal driver needs its outputs */
 		ct20k1_rear_mute(wm.atc->hw, false);
 	}
@@ -2109,6 +2360,13 @@ static int wm_start(void)
 		mutex_unlock(&wm.lock);
 		return -EBUSY;		/* running already: reload the module (src/rearm.sh) to start over */
 	}
+	/* The firmware replay starts with unmuted DSP gains. */
+	mutex_lock(&wm_output_lock);
+	wm_dsp_speakers_muted = false;
+	wm_auto_muted = false;
+	wm_jack_ready = false;
+	mutex_unlock(&wm_output_lock);
+	wm_sb055x_blocked = false;
 	wm.state = WM_LOADING;
 	wm.why[0] = 0;
 	t = kthread_run(wm_thread, NULL, "xfi-winmode");
@@ -2159,6 +2417,7 @@ int ct_winmode_init(struct ct_atc *atc, struct kobject *kobj)
 
 	wm.atc = atc;
 	mutex_init(&wm.lock);
+	wm_sb055x_line = wm_sb055x_boost = wm_sb055x_blocked = false;
 	wm.state = WM_IDLE;
 	err = sysfs_create_file(kobj, &winmode_attr.attr);
 	if (ct20k1_dac_muted())
@@ -2184,6 +2443,7 @@ void ct_winmode_suspend(void)
 	if (!wm.atc)
 		return;
 	mutex_lock(&wm.lock);
+	wm_sb055x_blocked = true;
 	t = wm.thread;
 	if (t)
 		get_task_struct(t);
@@ -2192,6 +2452,9 @@ void ct_winmode_suspend(void)
 		kthread_stop(t);
 		put_task_struct(t);
 	}
+	mutex_lock(&wm_output_lock);
+	wm_jack_ready = false;
+	mutex_unlock(&wm_output_lock);
 	cancel_delayed_work_sync(&wm_jack_work);
 	cancel_delayed_work_sync(&wm_bass_work);
 	cancel_delayed_work_sync(&wm_xover_work);
@@ -2254,6 +2517,7 @@ void ct_winmode_free(struct kobject *kobj)
 	 * worker starts after the one stopped below */
 	sysfs_remove_file(kobj, &winmode_attr.attr);
 	mutex_lock(&wm.lock);
+	wm_sb055x_blocked = true;
 	t = wm.thread;
 	if (t)
 		get_task_struct(t);
@@ -2262,6 +2526,9 @@ void ct_winmode_free(struct kobject *kobj)
 		kthread_stop(t);
 		put_task_struct(t);
 	}
+	mutex_lock(&wm_output_lock);
+	wm_jack_ready = false;
+	mutex_unlock(&wm_output_lock);
 	cancel_delayed_work_sync(&wm_jack_work);
 	cancel_delayed_work_sync(&wm_bass_work);
 	cancel_delayed_work_sync(&wm_xover_work);
@@ -2270,23 +2537,31 @@ void ct_winmode_free(struct kobject *kobj)
 	/* never leave Windows' DSP program running behind us: rearm's PCI reset does not stop the cores (2026-10-29). Muted
 	 * first: halting it mid-stream crackles. The next driver's start (or the card reset) brings the outputs back. */
 	if (wm.atc && wm.state != WM_IDLE) {
-		if (!READ_ONCE(wm_gone))
+		if (!READ_ONCE(wm_gone)) {
 			wm_mute_outputs();
-		wm_halt_dsp();
-		dev_info(wm.atc->card->dev, "X-Fi Windows mode: DSP halted on unload\n");
+			wm_halt_dsp();
+			dev_info(wm.atc->card->dev, "X-Fi Windows mode: DSP halted on unload\n");
+		}
 	}
 	/* the controls themselves go with the card; their op lists are ours. Reset everything tied to them, so that a
 	 * rebind of the card with the module loaded parses and registers them again (Codex review 2026-11-29: the count
 	 * stayed and the next start used freed state) */
 	wm_free_ctls();
 	wm_auto_mute_added = wm_mic_boost_added = wm_bass_cutoff_added = wm_svm_added = wm_scout_added = wm_mm_added = false;
+	wm_sb055x_input_added = false;
+	mutex_lock(&wm_output_lock);
+	wm_hp_jack_kctl = NULL;		/* (the control goes with the card) */
+	wm_hp_jack = false;
+	mutex_unlock(&wm_output_lock);
 	wm_chain_added = false;
 	wm_chain_kctl = wm_voice_kctl = NULL;
 	memset(wm_chain_want, 0, sizeof(wm_chain_want));
 	memset(wm_chain_at, 0, sizeof(wm_chain_at));
 	/* the binding is over: nothing may use this card (a later 20K1 binding sets them again in ct_winmode_init) */
+	mutex_lock(&wm.lock);
 	wm.state = WM_IDLE;
 	wm.atc = NULL;
+	mutex_unlock(&wm.lock);
 }
 
 /* ---- ALSA controls (from the firmware) ---------------------------------------------------------------------- */
@@ -2444,6 +2719,14 @@ static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_chain_kctl->id);
 		return err ? err : 1;
 	}
+	if ((int)(c - wm_ctls) == wm_sub) {
+		mutex_lock(&wm_output_lock);
+		c->want = v;
+		if (READ_ONCE(wm.state) == WM_RUNNING)
+			wm_volume_apply(c);
+		mutex_unlock(&wm_output_lock);
+		return 1;
+	}
 	c->want = v;
 	if (!strcmp(c->name, WM_EAX_PRESET))
 		wm_eax_sync(c);
@@ -2586,15 +2869,45 @@ static int wm_auto_mute_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *
 	if (on == READ_ONCE(wm_auto_mute))
 		return 0;
 	WRITE_ONCE(wm_auto_mute, on);
-	if (READ_ONCE(wm.state) != WM_RUNNING)
-		return 1;
-	if (on) {
-		schedule_delayed_work(&wm_jack_work, 0);
-	} else {
-		cancel_delayed_work_sync(&wm_jack_work);
-		ct20k1_auto_mute(wm.atc->hw, false);
-	}
+	if (READ_ONCE(wm.state) == WM_RUNNING)
+		wm_auto_mute_update(true);	/* at once; the poll runs anyway while the DSP runs */
 	return 1;
+}
+
+static int wm_hp_jack_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(wm_hp_jack);
+	return 0;
+}
+
+static const struct snd_kcontrol_new wm_hp_jack_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+	.name = "Front Headphone Jack",
+	.access = SNDRV_CTL_ELEM_ACCESS_READ,
+	.info = snd_ctl_boolean_mono_info,
+	.get = wm_hp_jack_get,
+};
+
+/*
+ * Created with the card (ct_winplay_create), not when the DSP comes up: PipeWire/ACP looks for jack controls only when it
+ * probes the card, and at boot that can be before the DSP runs (the Headphones port of xfi-dsp-headphones.conf requires
+ * it). Reads off until the DSP's jack poll runs.
+ */
+void ct_winmode_jack_create(struct ct_atc *atc)
+{
+	struct snd_kcontrol *k;
+
+	if (atc->model != CTSB073X && atc->model != CTSB046X && atc->model != CTSB055X)
+		return;
+	k = snd_ctl_new1(&wm_hp_jack_ctl, NULL);
+	if (!k || snd_ctl_add(atc->card, k)) {		/* (snd_ctl_add frees k on failure) */
+		dev_warn(atc->card->dev, "X-Fi Windows mode: Front Headphone Jack control not created\n");
+		return;
+	}
+	mutex_lock(&wm_output_lock);
+	wm_hp_jack = false;
+	wm_hp_jack_kctl = k;
+	mutex_unlock(&wm_output_lock);
 }
 
 static const struct snd_kcontrol_new wm_auto_mute_ctl = {
@@ -2645,6 +2958,87 @@ static const struct snd_kcontrol_new wm_mic_boost_ctl = {
 	.get = wm_mic_boost_get,
 	.put = wm_mic_boost_put,
 	.tlv = { .p = wm_mic_boost_tlv },
+};
+
+/* SB055x only: expose the hardware multiplexer separately from the DSP
+ * recording-source selector. Line-In shares the mono mic/effect path.
+ */
+static int wm_sb055x_input_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	static const char * const items[] = { "Mic", "Line-In" };
+
+	return snd_ctl_enum_info(ui, 1, ARRAY_SIZE(items), items);
+}
+
+static int wm_sb055x_input_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.enumerated.item[0] = READ_ONCE(wm_sb055x_line);
+	return 0;
+}
+
+static int wm_sb055x_boost_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(wm_sb055x_boost);
+	return 0;
+}
+
+static int wm_sb055x_set(bool input, bool value)
+{
+	bool *want = input ? &wm_sb055x_line : &wm_sb055x_boost;
+	int err = 0;
+
+	mutex_lock(&wm.lock);
+	if (wm_sb055x_blocked || !wm.atc || READ_ONCE(wm_gone) ||
+	    wm.atc->model != CTSB055X) {
+		err = -ENODEV;
+		goto out;
+	}
+	if (*want == value)
+		goto out;
+	if (wm.state == WM_RUNNING) {
+		err = ct20k1_sb055x_input(wm.atc->hw,
+					  input ? value : wm_sb055x_line,
+					  input ? wm_sb055x_boost : value);
+		if (err == -ENODEV)
+			ct_winmode_card_gone();
+		if (err)
+			goto out;
+	}
+	WRITE_ONCE(*want, value);
+	err = 1;
+out:
+	mutex_unlock(&wm.lock);
+	return err;
+}
+
+static int wm_sb055x_input_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	unsigned int value = uv->value.enumerated.item[0];
+
+	return value > 1 ? -EINVAL : wm_sb055x_set(true, value);
+}
+
+static int wm_sb055x_boost_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	long value = uv->value.integer.value[0];
+
+	return value < 0 || value > 1 ? -EINVAL : wm_sb055x_set(false, value);
+}
+
+static const struct snd_kcontrol_new wm_sb055x_input_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "DSP Analog Input",
+	.info = wm_sb055x_input_info,
+	.get = wm_sb055x_input_get,
+	.put = wm_sb055x_input_put,
+};
+
+static const struct snd_kcontrol_new wm_sb055x_boost_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "DSP Mic Boost Capture Switch",
+	.info = snd_ctl_boolean_mono_info,
+	.get = wm_sb055x_boost_get,
+	.put = wm_sb055x_boost_put,
 };
 
 /* "DSP Bass Boost Cutoff": in Hz, computed (wm_bass_words); steps like a Windows drag while Bass Boost is on */
@@ -2923,8 +3317,17 @@ static void wm_register_controls(void)
 	    (wm.atc->hw->model == CTSB073X || wm.atc->hw->model == CTSB046X) &&
 	    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_mic_boost_ctl, wm.atc)))
 		wm_mic_boost_added = true;
+	if (wm.atc->hw->model == CTSB055X) {
+		if (!wm_mic_boost_added &&
+		    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_sb055x_boost_ctl, wm.atc)))
+			wm_mic_boost_added = true;
+		if (!wm_sb055x_input_added &&
+		    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_sb055x_input_ctl, wm.atc)))
+			wm_sb055x_input_added = true;
+	}
 	if (!wm_auto_mute_added &&
-	    (wm.atc->hw->model == CTSB073X || wm.atc->hw->model == CTSB046X) &&
+	    (wm.atc->hw->model == CTSB073X || wm.atc->hw->model == CTSB046X ||
+	     wm.atc->hw->model == CTSB055X) &&
 	    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_auto_mute_ctl, wm.atc)))
 		wm_auto_mute_added = true;
 	for (unsigned int i = 0; i < wm_n_ctls; i++) {
@@ -2972,11 +3375,13 @@ int ct_winmode_set_master(unsigned int v)
 		return -ENOENT;
 	c = &wm_ctls[wm_master];
 	v = min(v, c->n_states - 1);
+	mutex_lock(&wm_output_lock);
 	if (v != c->want) {
 		c->want = v;
 		if (READ_ONCE(wm.state) == WM_RUNNING)
-			wm_ctl_apply(c);
+			wm_volume_apply(c);
 	}
+	mutex_unlock(&wm_output_lock);
 	return 0;
 }
 

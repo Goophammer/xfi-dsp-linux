@@ -14,6 +14,8 @@ W=/sys/kernel/xfi_dsp/winmode
 log() { echo "xfi-dsp: $*"; }
 # The DSP's mixer controls appear with the DSP, PipeWire reads the card's controls when it starts: a session that is already up has to look again
 pw_rescan() {
+	# XFI_NO_RESCAN=1: the mode switch (xfi-dsp-mode.sh) runs with WirePlumber stopped and starts it once at its end (2026-12-18)
+	[ "${XFI_NO_RESCAN:-0}" = 1 ] && return 0
 	local u; u=$(cat /etc/xfi-dsp-user 2>/dev/null) || return 0
 	if systemctl --user -M "$u@" is-active -q wireplumber 2>/dev/null; then
 		systemctl --user -M "$u@" restart wireplumber && log "WirePlumber restarted for $u"

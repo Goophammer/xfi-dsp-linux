@@ -73,10 +73,10 @@ Rows that name a mode apply only to it; the others apply to all.
 ## Requirements
 
 - **An X-Fi card**, one of:
-  - **20K1:** tested on the Sound Blaster X-Fi XtremeGamer (SB073x), PCI `1102:0005`, subsystem `1102:0031`. The SB0460 XtremeMusic (subsystem `1102:0021`) has community-tested playback/effects and model-specific mic and mute support. Other 20K1 models need testing.
+  - **20K1:** tested on the Sound Blaster X-Fi XtremeGamer (SB073x), PCI `1102:0005`, subsystem `1102:0031`. The SB0460 XtremeMusic (subsystem `1102:0021`) has community-tested playback/effects and model-specific mic and mute support. Experimental: SB055x (`0022`, `002f`) has GPIO-based mic/line selection, Mic Boost and Auto-Mute. Eight other SB046x subsystems (`0023`, `0025`, `0026`, `0027`, `0028`, `002c`, `002d`, `002e`) use the matching SB0460 profile. These are untested on hardware.
   - **20K2, X-Fi Titanium:** the Titanium Fatal1ty, PCI `1102:000b`, subsystem `1102:0043`: revision 03 (Champion) is tested, revision 04 (Professional) gets the same card memory settings but hasn't been tested.
-    - On other Titanium boards (other subsystems, Titanium HD, OEM models) the DSP mode stays off and the card plays as a normal sound card: their card memory needs settings we haven't been able to test yet. If you have one, a report helps ([Help wanted](#help-wanted)).
-    - On the other SB0880 boards (subsystems `0041`, `0042`, or `0043` with another revision) the install asks whether to **try the DSP mode anyway** (`sudo env XFI_ANY_BOARD=1 ...` answers yes, `=0` no). The driver then still requires the tested board's card memory settings (it reads them at every start and refuses if they differ), and it doesn't touch the card memory controller when it finds it in a state it doesn't know. This is untested: the DSP may not start, and in the worst case the card hangs the PC until a full power-off. Save your work before the first start, and please report what happens.
+    - Other SB0880 boards (subsystems `0041`, `0042`, or `0043` with another revision) can **try experimental DSP support** (`sudo env XFI_ANY_BOARD=1 ...` answers yes, `=0` no). RAM settings are selected from the hardware straps (4–64 MiB, types 0/2/3); unknown controller states and unsuitable RAM are refused. Untested: the DSP may not start, or the card may hang the PC until a full power-off. Save your work before trying.
+    - Other Titanium subsystems, Titanium HD and OEM models remain in normal sound card mode pending RAM and audio routing qualification. Reports help ([Help wanted](#help-wanted)).
 - **Linux 7.0 or newer recommended.** An SB0460 community report also used Arch Linux 6.18 LTS; compatibility with other older kernels is not established.
 - **PipeWire with WirePlumber**
 - **Creative's driver installer**, which you download yourself (next section)
@@ -131,6 +131,10 @@ On a Titanium, reboot after step 6: its driver can only be replaced with a power
 - **Music and games in `hp`:** the driver notices what plays. A game's surround goes to CMSS-3D's speakers around you. On stereo (music, stereo-only games) the Stereo Envelopment slider sets how far it is spread around you; on surround the slider does nothing.
 - **What U Hear in voice chat** lets other people hear everything you hear, including their own voices.
 - **What U Hear can clip** when several effects make the sound louder than full scale. In `hp`, turn its level down (Microphone tab). Turn effects off when you play a recording back, or they are applied a second time.
+
+### On SB055x (experimental)
+
+- **Analog input:** Mic or Line-In through the existing mono mic capture path. Mic Boost is an on/off switch; it is disabled on Line-In.
 
 ### On the X-Fi Titanium
 

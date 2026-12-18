@@ -37,6 +37,9 @@ user_audio() { # user_audio stop|start|stop-all
 	local units=wireplumber
 	[ "$1" = stop-all ] && { AUDIO_ALL=1; set -- stop; }
 	[ "$AUDIO_ALL" = 1 ] && units="pipewire.socket pipewire-pulse.socket pipewire pipewire-pulse wireplumber"
+	# KEEP_AUDIO_STOPPED=1 (2026-12-18, the 20K1 mode switch: xfi-dsp-mode.sh starts WirePlumber ONCE, after the DSP and the
+	# new PipeWire setup): after a successful load only the rest of the server comes back, WirePlumber stays stopped
+	[ "$1" = start-keep-wp ] && { [ "$AUDIO_ALL" = 1 ] || return 0; units=${units% wireplumber}; set -- start; }
 	# shellcheck disable=SC2086
 	sudo -u "$AUDIO_USER" XDG_RUNTIME_DIR="/run/user/$AUDIO_UID" systemctl --user "$1" $units 2>/dev/null || true
 }
@@ -209,7 +212,7 @@ else
 		user_audio start; exit 1; }
 fi
 sleep 0.3
-user_audio start
+if [ "${KEEP_AUDIO_STOPPED:-0}" = 1 ]; then user_audio start-keep-wp; else user_audio start; fi
 sleep 0.3
 
 # software re-arm: release any interrupt level a previous run left in service (src/unstick.sh)

@@ -2271,6 +2271,46 @@ static int codec_write_raw(struct hw *hw, u32 device, u32 reg, u32 data)
 }
 
 /*
+ * SB055x uses hardware GPIO-controlled analog selection, not the SB073x
+ * I2C ADC. The plain driver sets GPIOCTL=0x13fe. Keep its direction
+ * and unrelated bits, including GPIO1, GPIO3 and the rear mute.
+ * Hold the indexed-I/O lock over the entire RMW: jack polling and
+ * input/boost controls may change different bits concurrently.
+ */
+static int sb055x_gpio_update(struct hw *hw, u32 mask, u32 value)
+{
+	u32 dir, v, want;
+
+	guard(spinlock_irqsave)(&container_of(hw, struct hw20k1, hw)->reg_20k1_lock);
+	outl(GPIOCTL, hw->io_base + 0x0);
+	dir = inl(hw->io_base + 0x4);
+	if (dir == U32_MAX)
+		return -ENODEV;
+	if ((dir & mask) != mask)
+		return -EIO; /* do not write a pin that is not configured as output */
+	outl(GPIO, hw->io_base + 0x0);
+	v = inl(hw->io_base + 0x4);
+	if (v == U32_MAX)
+		return -ENODEV;
+	want = (v & ~mask) | (value & mask);
+	if (want != v)
+		outl(want, hw->io_base + 0x4);
+	return 0;
+}
+
+int ct20k1_sb055x_input(struct hw *hw, bool line, bool boost)
+{
+	if (hw->model != CTSB055X)
+		return -EOPNOTSUPP;
+	/* Plain driver's analog routing: GPIO8 analog, GPIO7 mic power,
+	 * GPIO9 mic select, GPIO12 aux select, GPIO2 mic gain.
+	 * Mic boost is binary; always off on Line-In. No I2C access.
+	 */
+	return sb055x_gpio_update(hw, 0x1384,
+				   line ? 0x100 : 0x380 | (boost ? 4 : 0));
+}
+
+/*
  * Windows' input select at the end of its start: ADC to mic, no boost, GPIO7 = mic (Linux leaves line-in selected), GPIOs
  * 3/4 outputs too. Raw writes: the driver is frozen in Windows mode, hw_write_20kx would drop them.
  */
@@ -2304,13 +2344,11 @@ void ct20k1_mic_boost(struct hw *hw, unsigned int db)
 }
 
 /*
- * Windows' "automatically mute speakers": bit 11 of GPIO clears with headphones in the front panel header, and clearing
- * bit 6 silences the rear jacks while the front panel keeps playing. Measured on SB073x; SB046x (1102:0021) dumps the
- * same bit layout (issue #5), but there clearing bit 6 only attenuates the rear jacks rather than cutting them fully.
- * Gated to those two models: on SB055x the inherited mainline init drives GPIO6 the other way (hw_dac_init clears it to
- * unmute), and the front-panel bit-11 sense is unmeasured on SB055x and UAA - upstream snd-ctxfi has no front-panel
- * detection to borrow from either. To add a model, dump GPIO (0x1C6020) with the front-panel headphones out vs in
- * (src/readregs.sh): the bit that flips is the sense line. Without enabled: unmuted.
+ * Windows' Auto-Mute: GPIO11 clears on front headphone insertion.
+ * SB073x/SB046x clear GPIO6 to mute. SB0550 and SB055A profiles use
+ * alternate mute GPIO6, for which the Windows HAL reverses polarity
+ * (set to mute), matching the plain driver's unmute. SB055x is untested.
+ * UAA profiles explicitly disable this auto-mute path.
  */
 #define GPIO_FRONT_HP_OUT	0x0800
 #define GPIO_REAR_ON		0x0040
@@ -2319,6 +2357,10 @@ void ct20k1_rear_mute(struct hw *hw, bool mute)
 {
 	u32 v, want;
 
+	if (hw->model == CTSB055X) {
+		sb055x_gpio_update(hw, GPIO_REAR_ON, mute ? GPIO_REAR_ON : 0);
+		return;
+	}
 	if (hw->model != CTSB073X && hw->model != CTSB046X)
 		return;
 	v = hw_read_20kx(hw, GPIO);
@@ -2409,16 +2451,23 @@ void ct20k1_codec_reset(struct hw *hw, bool low, unsigned int dac_how)
 	ct20k1_codec_write(hw, 0x001a0080, 0x1c, 0xcf);
 }
 
-void ct20k1_auto_mute(struct hw *hw, bool enabled)
+int ct20k1_front_hp_present(struct hw *hw)
 {
 	u32 v;
 
-	if (hw->model != CTSB073X && hw->model != CTSB046X)
-		return;
+	if (hw->model == CTSB055X) {
+		v = hw_read_20kx(hw, GPIOCTL);
+		if (v == U32_MAX)
+			return -ENODEV;
+		if (v & GPIO_FRONT_HP_OUT)
+			return -EIO; /* GPIO11 must be an input */
+	} else if (hw->model != CTSB073X && hw->model != CTSB046X) {
+		return -EOPNOTSUPP;
+	}
 	v = hw_read_20kx(hw, GPIO);
 	if (v == 0xffffffff)
-		return;
-	ct20k1_rear_mute(hw, enabled && !(v & GPIO_FRONT_HP_OUT));
+		return -ENODEV;
+	return !(v & GPIO_FRONT_HP_OUT);
 }
 
 u32 ct20k1_reg_read(struct hw *hw, u32 reg)

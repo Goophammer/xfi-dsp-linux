@@ -13,6 +13,7 @@
 #                                  volume moves the DSP's master volume after the effects, as in Windows):
 #                                  ~/.local/share/xfi-dsp/xfi-dsp.conf (ACP profile set: X-Fi DSP + Analog Stereo)
 #                                  ~/.local/share/xfi-dsp/xfi-dsp-output.conf (its mixer path: DSP Master)
+#                                  ~/.local/share/xfi-dsp/xfi-dsp-headphones.conf (Front Headphones port, 20K1 jack)
 #                                  ~/.local/share/xfi-dsp/xfi-dsp-input.conf (mic "X-Fi DSP Mic" = device 7)
 #                                  ~/.config/wireplumber/wireplumber.conf.d/xfi-dsp.conf (selects it for the X-Fi)
 # Tests afterwards: ./src/xfi_test.sh loads the build in src/ (insmod - ignores this install) with the TEST firmware
@@ -34,8 +35,8 @@
 #   Every mode that can be built is installed too: the tray app's menu switches between them (/usr/local/sbin/
 #   xfi-dsp-mode via pkexec; /etc/polkit-1/rules.d/49-xfi-dsp.rules allows that for you without a password).
 #   Other Titanium boards (SB0880 subsystem 0041/0042, or 0043 not revision 03/04): the driver keeps their DSP mode off. The
-#   install asks whether to try it anyway (XFI_ANY_BOARD=1 / =0 answers without asking): the driver then still needs the
-#   tested board's RAM straps (/etc/modprobe.d/xfi-dsp-anyboard.conf, w2_force_board=1). Untested, at your own risk.
+#   install asks whether to try experimental strap-selected RAM (XFI_ANY_BOARD=1 / =0 answers without asking).
+#   The known cold-state and aperture checks still apply. Untested, at your own risk.
 #   To try something without installing: ./src/xfi_test.sh
 #   Secure Boot (untested): the module is signed (DKMS does it, or src/xfi_secureboot.sh) and the key queued for
 #   enrollment; confirm it in the blue MOK Manager screen at the next boot. See src/xfi_secureboot.sh.
@@ -70,8 +71,8 @@ FW=/lib/firmware/ctxfi/xfi20k1-dsp.bin
 CONF=/etc/modprobe.d/xfi-dsp.conf		# old autostart (winmode_autostart=1, before 2026-11-01) - removed
 SVC=/etc/systemd/system/xfi-dsp.service
 DEPMODC=/etc/depmod.d/xfi-dsp.conf
-ANYBOARD=/etc/modprobe.d/xfi-dsp-anyboard.conf	# w2_force_board=1: the DSP mode tried on an unqualified SB0880 (asked at install)
-DKMS_VER=2026.12.04.3	# + the X-Fi Titanium (20K2), hp surround detection on the Titanium; 11.30: per-channel levels, .2: 4 GB VMEM fix + board gate (0043 rev 03/04), .3: Titanium Bass Boost Cutoff + EAX switches, .4: EAX voice feed only while recording, .5: Codex final review fixes, .6: Titanium reg_access for the SVM block (measurement), .7: SVM Strength (both cards), .8: Crystalizer Level 0-150 % (hp firmware), .9: SVM Scout Mode (both cards) + reload sets PipeWire up for its mode, .10: Mic Monitor level (both cards), .11: Scout release as fast as the attack, .12: stock controls greyed on the Titanium, EAX Mod + Voice controls hidden, .13: Codex recheck CA749EBF fixes (reg_access lock + lifetime, profile check), .14: opt-in DSP mode on other SB0880 boards (w2_force_board), .15: Codex recheck 0C0C71FE fixes, .16: a refused load keeps the running mode's status; 12.01: Codex recheck 01ED0EB1 fixes, .2: its follow-up (control writes checked, DSP Master required, safe-unload marker), .3: SVM Strength slider 0-100 (150 only via Scout); 12.04: Titanium rear mic + front-jack mute + Mic Jack Auto + Line-In, voice chain (both cards), Mic Monitor Level x voice, autostart voice Off, tray 5.1 speaker test, mode switch no longer restarts pipewire-pulse (PulseAudio apps keep playing); .2: Codex recheck BF99D36F mode switch (upmix only on X-Fi streams + restore, tray C locale), Titanium switch stops WirePlumber during the DSP load (silent DSP), read-only silent20k2 diagnostic; .3: Codex recheck CAA6C108 (Titanium switch refused while the X-Fi's devices are open), ent51 Crystalizer Level 0-100 (was 0-95: 5 missing steps), shutdown hook (DSP + 20K1 card stopped at power-off: the XtremeGamer PC did not power off)
+ANYBOARD=/etc/modprobe.d/xfi-dsp-anyboard.conf	# w2_force_board / w2_adaptive_ram opt-in
+DKMS_VER=2026.12.18.1	# + the X-Fi Titanium (20K2), hp surround detection on the Titanium; 11.30: per-channel levels, .2: 4 GB VMEM fix + board gate (0043 rev 03/04), .3: Titanium Bass Boost Cutoff + EAX switches, .4: EAX voice feed only while recording, .5: Codex final review fixes, .6: Titanium reg_access for the SVM block (measurement), .7: SVM Strength (both cards), .8: Crystalizer Level 0-150 % (hp firmware), .9: SVM Scout Mode (both cards) + reload sets PipeWire up for its mode, .10: Mic Monitor level (both cards), .11: Scout release as fast as the attack, .12: stock controls greyed on the Titanium, EAX Mod + Voice controls hidden, .13: Codex recheck CA749EBF fixes (reg_access lock + lifetime, profile check), .14: opt-in DSP mode on other SB0880 boards (w2_force_board), .15: Codex recheck 0C0C71FE fixes, .16: a refused load keeps the running mode's status; 12.01: Codex recheck 01ED0EB1 fixes, .2: its follow-up (control writes checked, DSP Master required, safe-unload marker), .3: SVM Strength slider 0-100 (150 only via Scout); 12.04: Titanium rear mic + front-jack mute + Mic Jack Auto + Line-In, voice chain (both cards), Mic Monitor Level x voice, autostart voice Off, tray 5.1 speaker test, mode switch no longer restarts pipewire-pulse (PulseAudio apps keep playing); .2: Codex recheck BF99D36F mode switch (upmix only on X-Fi streams + restore, tray C locale), Titanium switch stops WirePlumber during the DSP load (silent DSP), read-only silent20k2 diagnostic; .3: Codex recheck CAA6C108 (Titanium switch refused while the X-Fi's devices are open), ent51 Crystalizer Level 0-100 (was 0-95: 5 missing steps), shutdown hook (DSP + 20K1 card stopped at power-off: the XtremeGamer PC did not power off); 12.18: SB055x (experimental) + 8 more SB046x IDs (Codex), DSP Auto-Mute on 20K1, opt-in strap-selected RAM on other SB0880 (w2_adaptive_ram), 'Front Headphone Jack' (20K1 + Titanium) + PipeWire ports Rear Output / Front Headphones, tray: switch to hp with front headphones, Rear Output with headphones in = speakers (Titanium: front off, GPIO 12), 20K1 mode switch with one WirePlumber gap + Auto-Mute kept across the reload
 AUTO=/usr/local/sbin/xfi-dsp-autostart
 TRAY=/usr/local/bin/xfi-tray
 UPMIX=/usr/local/bin/xfi-upmix		# the old PipeWire Stereo Upmix (gone 2026-11-27): removed from older installs
@@ -247,7 +248,7 @@ pw_install() {
 	[ -e "$PWC" ] && units="$units pipewire pipewire-pulse"
 	as_user rm -f "$PWC"
 	as_user mkdir -p "$(dirname "$PSET")" "$(dirname "$WPC")"
-	as_user cp src/xfi-dsp-output.conf src/xfi-dsp-input.conf src/xfi-dsp-mic.conf src/xfi-dsp-wuh.conf src/xfi-dsp-linein.conf "$(dirname "$PSET")/"
+	as_user cp src/xfi-dsp-output.conf src/xfi-dsp-headphones.conf src/xfi-dsp-input.conf src/xfi-dsp-mic.conf src/xfi-dsp-wuh.conf src/xfi-dsp-linein.conf "$(dirname "$PSET")/"
 	P=$(dirname "$PSET")
 	case $MODE in
 	hp) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right	# Entertainment + Headphones
@@ -257,7 +258,7 @@ pw_install() {
 	*) OUT_MAP=left,right; IN_PATHS="$P/xfi-dsp-input" ;;
 	esac
 	OUT_MAP=${XFI_OUT_MAP:-$OUT_MAP}	# test firmwares with another channel layout, e.g. front-left,front-right,rear-left,rear-right
-	as_user sh -c "sed 's|@PATHS_DIR@|$(dirname "$PSET")|; s|@OUT_MAP@|$OUT_MAP|; s|@IN_PATHS@|$IN_PATHS|' src/xfi-dsp-profile.conf > '$PSET'
+	as_user sh -c "sed 's|@PATHS_DIR@|$(dirname "$PSET")|g; s|@OUT_MAP@|$OUT_MAP|; s|@IN_PATHS@|$IN_PATHS|' src/xfi-dsp-profile.conf > '$PSET'
 		sed -n '/^\[Mapping analog-stereo\]/,/^#/p' /usr/share/alsa-card-profile/mixer/profile-sets/default.conf >> '$PSET'"
 	as_user sh -c "sed 's|@PROFILE_SET@|$PSET|' src/wireplumber-xfi-dsp.conf > '$WPC'"
 	# 5.1 speakers: PipeWire would upmix stereo itself and put the full-range mix on the sub (its lfe-cutoff is 0); as on
@@ -284,7 +285,7 @@ pw_remove() {
 	[ -e "$PWC" ] && units="wireplumber pipewire pipewire-pulse"	# not for the upmix files (see pw_install)
 	upmix_live restore
 	as_user rm -f $UPMIXC
-	as_user rm -f "$PWC" "$PSET" "$WPC" "$(dirname "$PSET")/xfi-dsp-output.conf" "$(dirname "$PSET")/xfi-dsp-input.conf" "$(dirname "$PSET")/xfi-dsp-mic.conf" "$(dirname "$PSET")/xfi-dsp-wuh.conf" "$(dirname "$PSET")/xfi-dsp-linein.conf"
+	as_user rm -f "$PWC" "$PSET" "$WPC" "$(dirname "$PSET")/xfi-dsp-output.conf" "$(dirname "$PSET")/xfi-dsp-headphones.conf" "$(dirname "$PSET")/xfi-dsp-input.conf" "$(dirname "$PSET")/xfi-dsp-mic.conf" "$(dirname "$PSET")/xfi-dsp-wuh.conf" "$(dirname "$PSET")/xfi-dsp-linein.conf"
 	pw_restart "$units"
 }
 
@@ -304,51 +305,57 @@ sb0880_unqualified() {
 		sd=$(cat "$d/subsystem_device" 2>/dev/null); rev=$(cat "$d/revision" 2>/dev/null)
 		case "$sd" in
 		0x0041|0x0042) ;;
-		0x0043) case "$rev" in 0x03|0x04) continue ;; esac ;;
+		0x0043) if [ "${1:-}" != all ]; then case "$rev" in 0x03|0x04) continue ;; esac; fi ;;
 		*) continue ;;
 		esac
 		echo "1102:${sd#0x} rev ${rev#0x} ($(basename "$d"))"
 	done
 }
-# install: the DSP mode on an unqualified SB0880 anyway? XFI_ANY_BOARD=1/0 answers; otherwise an earlier yes is kept, and on a
-# terminal the question is asked (default no). Only DECIDES (ANYBOARD_SET, ANYBOARD_DESC): anyboard_commit writes or removes
-# $ANYBOARD once the driver is installed (Codex recheck 0C0C71FE #4: a failed install changed the next boot's board policy)
+# 0 = off, 1 = previous consent to the legacy RAM profile only, 2 = adaptive.
+# A previous yes must not silently authorize a different RAM calibration.
+# Commit only after successful install.
 ANYBOARD_SET=0; ANYBOARD_DESC=
 anyboard_decide() {
 	local b ans force=0
 	b=$(sb0880_unqualified)
+	# Explicit opt-in also allows a revision 03/04 with unexpected straps.
+	if [ "${XFI_ANY_BOARD:-}" = 1 ] || [ -e "$ANYBOARD" ]; then
+		b=$(sb0880_unqualified all)
+	fi
 	if [ -n "$b" ]; then
 		case "${XFI_ANY_BOARD:-}" in
-		1) force=1 ;;
+		1) force=2 ;;
 		0) force=0 ;;
-		*)	if [ -e "$ANYBOARD" ]; then
-				force=1; echo "(kept from an earlier install: the DSP mode is tried on this board - XFI_ANY_BOARD=0 turns it off)"
-			elif [ -t 0 ]; then
-				echo
-				echo "This X-Fi Titanium is not a qualified board: $b."
-				echo "The DSP mode was set up and tested on subsystem 1102:0043 revision 03 (revision 04 is accepted with the same"
-				echo "settings, untested); on this board the driver keeps it off and the card plays as a plain sound card. You can"
-				echo "try it anyway:"
-				echo " - the driver still checks the card's RAM settings (straps) at every start and refuses if they differ from"
-				echo "   the tested board's, and it does not touch a RAM controller in a state it doesn't know;"
-				echo " - untested: the DSP may not start or may play nothing; in the worst case the card hangs and the PC with it -"
-				echo "   save your work before the first start; a full power-off (not only a reboot) brings the card back;"
-				echo " - XFI_ANY_BOARD=0 with the next install, or uninstall, turns it off again."
-				read -r -p "Try the DSP mode on this board anyway? [y/N] " ans || ans=	# (end of input = no; set -e)
-				case "$ans" in [yY]|[yY][eE][sS]) force=1 ;; esac
+		*)	if [ -e "$ANYBOARD" ] && grep -qw 'w2_adaptive_ram=1' "$ANYBOARD"; then
+				force=2; echo "(kept experimental SB0880 opt-in; XFI_ANY_BOARD=0 turns it off)"
 			else
-				echo "(an unqualified SB0880 Titanium: $b - the DSP mode stays off; sudo env XFI_ANY_BOARD=1 ... install tries it)"
+				if [ -e "$ANYBOARD" ]; then
+					force=1
+					echo "(previous opt-in kept for the original RAM settings only)"
+				fi
+				if [ -t 0 ]; then
+					echo
+					echo "X-Fi Titanium: $b. Try experimental DSP support with strap-selected RAM settings?"
+					echo " - only supported RAM types/sizes, adequate BAR4, and the known cold controller state are accepted;"
+					echo " - untested: the DSP may not start, or the card may hang the PC until a full power-off."
+					echo "   Save your work before the first start. XFI_ANY_BOARD=0 with the next install disables opt-in."
+					read -r -p "Try experimental DSP support anyway? [y/N] " ans || ans=
+					case "$ans" in [yY]|[yY][eE][sS]) force=2 ;; esac
+				else
+					echo "(sudo env XFI_ANY_BOARD=1 ... install opts into experimental SB0880 RAM support)"
+				fi
 			fi ;;
 		esac
 	fi
 	ANYBOARD_SET=$force
 	ANYBOARD_DESC=$(echo $b)
 }
-anyboard_commit() {	# after the driver is installed
-	if [ "$ANYBOARD_SET" = 1 ]; then
-		# (modprobe.d: a comment only on its own line - after 'options' it would be passed on as a parameter)
-		printf '%s\n' "# xfi_dsp_install.sh: the DSP mode tried on an unqualified SB0880 ($ANYBOARD_DESC) - untested, own risk" \
-			"options snd_ctxfi w2_force_board=1" > "$ANYBOARD"
+anyboard_commit() {
+	local opts="w2_force_board=1"
+	if [ "$ANYBOARD_SET" != 0 ]; then
+		[ "$ANYBOARD_SET" = 2 ] && opts+=" w2_adaptive_ram=1"
+		printf '%s\n' "# xfi_dsp_install.sh: experimental SB0880 ($ANYBOARD_DESC) - untested, own risk" \
+			"options snd_ctxfi $opts" > "$ANYBOARD"
 		echo "== the DSP mode will be TRIED on this board (untested, at your own risk): $ANYBOARD"
 	else
 		rm -f "$ANYBOARD"
@@ -395,14 +402,14 @@ reload_ti() {
 		[ "$(cat /sys/bus/pci/devices/"$pci"/device 2>/dev/null)" = 0x000b ] || { echo "ALSA card XFi is not the Titanium"; exit 1; }
 		case "$(cat /sys/kernel/xfi_dsp/winmode20k2 2>/dev/null)" in
 		*"not qualified"*|*"not available"*)
-			# Only an option WAITING to be applied is a reason to reload (Codex recheck 0C0C71FE #2): $ANYBOARD written, the
-			# running module loaded WITHOUT w2_force_board (Y = applied: its refusal - straps or aperture - is final), and THIS
-			# card (the one the driver runs) an unqualified SB0880. Decided here, before anything stops
-			if [ -e "$ANYBOARD" ] && [ "$(cat /sys/module/snd_ctxfi/parameters/w2_force_board 2>/dev/null)" != Y ] &&
-			   sb0880_unqualified | grep -qF "($pci)"; then
+			# Only a newly requested opt-in waiting to be applied is a reason to reload a refused board.
+			if [ -e "$ANYBOARD" ] && { [ "$(cat /sys/module/snd_ctxfi/parameters/w2_force_board 2>/dev/null)" != Y ] ||
+			   { grep -qw 'w2_adaptive_ram=1' "$ANYBOARD" &&
+			     [ "$(cat /sys/module/snd_ctxfi/parameters/w2_adaptive_ram 2>/dev/null)" != Y ]; }; } &&
+			   sb0880_unqualified all | grep -qF "($pci)"; then
 				echo "(the DSP mode is TRIED on this board: the reload loads the driver with $ANYBOARD)"
 			elif [ "$(cat /sys/module/snd_ctxfi/parameters/w2_force_board 2>/dev/null)" = Y ]; then
-				echo "this Titanium board was refused even with w2_force_board=1 (its card RAM settings differ from the tested board's):"
+				echo "this Titanium board was refused with its current opt-in settings:"
 				echo "  $(cat /sys/kernel/xfi_dsp/winmode20k2 2>/dev/null) - it plays as a plain card; nothing to reload"
 				exit 1
 			else
@@ -576,7 +583,7 @@ install)
 	install -D -m 755 src/xfi-dsp-mode.sh "$SWITCH"
 	for f in rearm.sh unstick.sh xfi_secureboot.sh; do install -D -m 755 "src/$f" "/usr/local/share/xfi-dsp/$f"; done
 	for f in xfi_dsp_install.sh xfi_profile.sh xfi_card_check.sh; do install -D -m 755 "src/$f" "/usr/local/share/xfi-dsp/src/$f"; done
-	for f in xfi-dsp-output.conf xfi-dsp-input.conf xfi-dsp-mic.conf xfi-dsp-wuh.conf xfi-dsp-linein.conf xfi-dsp-profile.conf wireplumber-xfi-dsp.conf; do
+	for f in xfi-dsp-output.conf xfi-dsp-headphones.conf xfi-dsp-input.conf xfi-dsp-mic.conf xfi-dsp-wuh.conf xfi-dsp-linein.conf xfi-dsp-profile.conf wireplumber-xfi-dsp.conf; do
 		install -D -m 644 "src/$f" "/usr/local/share/xfi-dsp/src/$f"
 	done
 	if [ -d /etc/polkit-1 ]; then

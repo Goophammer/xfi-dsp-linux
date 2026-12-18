@@ -2064,8 +2064,46 @@ static void jack_auto(void)
 #define FX_JACK_MS	1000
 static bool fx_auto_mute, fx_mute_added;
 static int fx_spk_on = -1;		/* what the poll last wrote, -1 = nothing yet */
+/* "DSP Front Headphones Playback Switch" (2026-12-18): output 12, the front panel's headphones; the tray turns it off while
+ * the PipeWire port 'Rear Output' is picked with headphones in (speakers only). On by default; written by the poll. */
+static bool fx_fhp_want = true, fx_fhp_added;
+static int fx_fhp_on = -1;		/* what the poll last wrote, -1 = nothing yet */
 static void jack_fn(struct work_struct *w);
 static DECLARE_DELAYED_WORK(jack_work, jack_fn);
+/*
+ * "Front Headphone Jack" (issue #6, as on the 20K1: ct_winmode.c): input 13 as a standard ALSA jack control (iface CARD,
+ * read-only) for PipeWire's Front Headphones port (xfi-dsp-headphones.conf) and the tray's ent51 -> hp switch. Created with
+ * the card (ct_w2play_create): PipeWire probes jacks once, at boot maybe before the DSP runs. Off until the poll runs; the
+ * poll runs while the DSP is live, Auto-Mute on or off.
+ */
+static bool fx_hp_jack;
+static struct snd_kcontrol *fx_hp_jack_kctl;
+
+static int hp_jack_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(fx_hp_jack);
+	return 0;
+}
+
+static const struct snd_kcontrol_new fx_hp_jack_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+	.name = "Front Headphone Jack",
+	.access = SNDRV_CTL_ELEM_ACCESS_READ,
+	.info = snd_ctl_boolean_mono_info,
+	.get = hp_jack_get,
+};
+
+void ct_w2fx_jack_create(struct ct_atc *atc)
+{
+	struct snd_kcontrol *k = snd_ctl_new1(&fx_hp_jack_ctl, NULL);
+
+	if (!k || snd_ctl_add(atc->card, k)) {		/* (snd_ctl_add frees it on failure) */
+		dev_warn(atc->card->dev, "X-Fi 20K2: Front Headphone Jack control not created\n");
+		return;
+	}
+	WRITE_ONCE(fx_hp_jack, false);
+	fx_hp_jack_kctl = k;
+}
 
 static void jack_fn(struct work_struct *w)
 {
@@ -2078,6 +2116,16 @@ static void jack_fn(struct work_struct *w)
 	d = ct20k2_gpio_data(fx.atc->hw);
 	if (d == 0xFFFFFFFF)
 		return;				/* the card stopped answering: no more polls */
+	if (!(d & (1 << 13)) != READ_ONCE(fx_hp_jack)) {	/* input 13 low = front headphones in */
+		WRITE_ONCE(fx_hp_jack, !(d & (1 << 13)));
+		if (fx_hp_jack_kctl)
+			snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &fx_hp_jack_kctl->id);
+	}
+	if (READ_ONCE(fx_fhp_want) != fx_fhp_on) {
+		ct20k2_front_hp(fx.atc->hw, READ_ONCE(fx_fhp_want));
+		fx_fhp_on = READ_ONCE(fx_fhp_want);
+		dev_info(fx.atc->card->dev, "X-Fi 20K2: front headphones output %s\n", fx_fhp_on ? "on" : "off");
+	}
 	on = !(READ_ONCE(fx_auto_mute) && !(d & (1 << 13)));
 	if (on != fx_spk_on) {
 		ct20k2_speakers(fx.atc->hw, on);
@@ -2128,6 +2176,32 @@ static int mute_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		mod_delayed_work(system_wq, &jack_work, 0);
 	return 1;
 }
+
+static int fhp_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(fx_fhp_want);
+	return 0;
+}
+
+static int fhp_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	bool v = !!uv->value.integer.value[0];
+
+	if (v == READ_ONCE(fx_fhp_want))
+		return 0;
+	WRITE_ONCE(fx_fhp_want, v);
+	if (fx.atc && !READ_ONCE(fx.gone) && READ_ONCE(fx.live))
+		mod_delayed_work(system_wq, &jack_work, 0);
+	return 1;
+}
+
+static const struct snd_kcontrol_new fx_fhp_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "DSP Front Headphones Playback Switch",
+	.info = snd_ctl_boolean_mono_info,
+	.get = fhp_get,
+	.put = fhp_put,
+};
 
 static const struct snd_kcontrol_new fx_mute_ctl = {
 	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
@@ -2897,7 +2971,12 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 			fx_mute_added = true;
 			added++;
 		}
+		if (!fx_fhp_added && !snd_ctl_add(fx.atc->card, snd_ctl_new1(&fx_fhp_ctl, NULL))) {
+			fx_fhp_added = true;
+			added++;
+		}
 		fx_spk_on = -1;			/* the load / a resume may have reset GPIO 11: write it again */
+		fx_fhp_on = -1;			/* ... and 12 */
 		mutex_lock(&fx.lock);
 		fx_auto_first = true;		/* Mic Jack Auto: the first poll after a load decides at once */
 		fx_auto_seen = -1;
@@ -3026,6 +3105,12 @@ void ct_w2fx_free(void)
 	if (fx_spk_on == 0)			/* don't leave the plain driver with silent speakers */
 		ct20k2_speakers(fx.atc->hw, true);
 	fx_spk_on = -1;
+	if (fx_fhp_on == 0)			/* nor with a silent front panel */
+		ct20k2_front_hp(fx.atc->hw, true);
+	fx_fhp_on = -1;
+	fx_fhp_want = true;
+	fx_hp_jack_kctl = NULL;			/* (the control goes with the card; the poll is stopped) */
+	fx_hp_jack = false;
 	mutex_lock(&fx.lock);
 	for (unsigned int i = 0; i < fx.n; i++)
 		free_ctl(&fx.c[i]);	/* the ALSA controls stay until the card goes; their callbacks see 'gone' / no states */
@@ -3034,7 +3119,7 @@ void ct_w2fx_free(void)
 	memset(fx.c, 0, sizeof(fx.c));
 	fx.n = 0;
 	fx.mismatch = false;
-	fx_boost_added = fx_jack_added = fx_mute_added = fx_rtest_added = fx_ttest_added = fx_cutoff_added = false;
+	fx_boost_added = fx_jack_added = fx_mute_added = fx_fhp_added = fx_rtest_added = fx_ttest_added = fx_cutoff_added = false;
 	fx_inuse_added = false;
 	WRITE_ONCE(fx_inuse_kctl, NULL);
 	fx_front_plug = fx_rear_jack = fx_auto_seen = -1;

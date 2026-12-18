@@ -14,6 +14,7 @@ void ct_w2fx_stream_started(void);	/* a playback converter verified running: the
 void ct_w2fx_stream_stopping(void);	/* before a converter start: receiver 5 off */
 void ct_w2fx_offline(void);	/* before a load / halt: no register writes from the controls */
 void ct_w2fx_free(void);
+void ct_w2fx_jack_create(struct ct_atc *atc);	/* 'Front Headphone Jack', at card creation (ct_w2play_create) */
 bool ct_w2fx_rec_mono(void);	/* the recording source is the mic (ct_w2rec.c) */
 bool ct_w2fx_route_input(void);	/* the firmware routes stereo vs multichannel input (ct_w2play.c, lock-free) */
 void ct_w2fx_surround(bool on);	/* multichannel sound seen (atomic context ok) */

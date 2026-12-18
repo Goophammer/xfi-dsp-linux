@@ -48,25 +48,15 @@
  * firmware's controls replace the old set (ct_w2fx.c). The status line ends with ' (mode <name>)' once a load finished.
  */
 /*
- * Board gate (Codex task 6 R/B1, 2026-11-29; task 8, 2026-11-30): the prelude writes the card RAM controller values of ONE
- * board - SB0880 subsystem 0043, RAM straps type T = (0x1b70b0 >> 4) & 3 = 0, size code S = 0x1b9014 & 7 = 5 (64 MiB; XP
- * read 06102301 / 5 at its init). The DSP mode runs on 0043 revision 03 (Fatal1ty Champion, tested) and 04 (Fatal1ty
- * Professional): Creative's HAL picks the RAM values only by the straps and treats revisions 3 and 4 alike (its PLL step
- * differs only for 1 and 2, and our prelude has no PLL step), so with these straps both get the same writes (user,
- * 2026-11-30: enabled by default). Everything else is refused; w2_any_board=1 only logs the candidate RAM profile there
- * (the 'fresh from power-on' word our calibration decision needs is known only for 0043, Codex task 8).
+ * Default: the tested SB0880 0043 rev 03/04 with T=0, S=5. Other SB0880 IDs/revisions
+ * require opt-in. A separate opt-in permits the strap-selected RAM settings recovered
+ * from the XP 2.17 HAL (88ca4-88de1), still only on a known cold controller.
+ * T=1 has a different PLL path and is excluded. Other model families need I/O
+ * qualification as well as RAM qualification.
  */
 static bool w2_any_board;
 module_param(w2_any_board, bool, 0444);
 MODULE_PARM_DESC(w2_any_board, "20K2 Windows mode: log candidate DDR settings on unqualified boards (diagnostic only)");
-/*
- * Opt-in (2026-11-30, user: an 'install anyway'): the DSP mode on the other SB0880 boards too - subsystem 1102:0041 / 0042 /
- * 0043, any revision - but ONLY with the qualified board's RAM straps (T=0, S=5) and aperture: Creative's HAL picks the RAM
- * controller values by the straps alone, so the prelude's writes are the ones Creative would make there. Other straps stay
- * refused (no values). The calibration decision is unchanged: the done word for these straps is the same (0x1dc7e64d);
- * if the board's power-on word is not 0043's, the load reads 'unexpected state' and touches nothing. Untested on such a
- * board; the installer asks first (XFI_ANY_BOARD=1, /etc/modprobe.d/xfi-dsp-anyboard.conf).
- */
 /*
  * Read-only marker for xfi_dsp_install.sh reload (Codex recheck 01ED0EB1 'reloading older development modules'): this build
  * stops the card safely when it unloads (card stop + DSP halt + DMA users off before the buffers go; the Codex final review
@@ -85,6 +75,9 @@ static bool w2_force_board;
 module_param(w2_force_board, bool, 0444);
 MODULE_PARM_DESC(w2_force_board, "20K2 Windows mode on other SB0880 boards (1102:0041/0042/0043, any revision) with the "
 		 "qualified RAM straps (T=0 S=5) - untested, at your own risk");
+static bool w2_adaptive_ram;
+module_param(w2_adaptive_ram, bool, 0444);
+MODULE_PARM_DESC(w2_adaptive_ram, "20K2 experimental strap-selected DDR on SB0880 (requires w2_force_board=1, T!=1, S=1..5)");
 static char w2_mode[16] = "hp";
 module_param_string(w2_mode, w2_mode, sizeof(w2_mode), 0644);
 MODULE_PARM_DESC(w2_mode, "20K2 Windows mode: the mode the next 'load' takes: ctxfi/xfi20k2-dsp-<mode>.bin (hp, ent51)");
@@ -120,13 +113,17 @@ static struct {
 	u32 cap;			/* firmware header +0x1c: recording converter | channels << 16 (0 = none; channels 0 = 2) */
 	u32 run_cap;			/* the recording converter the card runs (set up by the last load) */
 	bool loaded;			/* a load finished */
-	bool had_load;			/* this module instance has run the card RAM step once (reload detection) */
+	bool had_load;			/* this instance attempted card RAM calibration */
+	bool ddr_ready;			/* calibration completed successfully in this instance */
 	bool owned;			/* this instance took the chip over (freeze, GIE 0) at least once: unload undoes the DSP */
 	bool want_dsp;			/* a load was asked for and no 'halt' since: every resume loads again (Codex B5) */
 	bool suspended;			/* between suspend and resume: sysfs commands refused */
 	u64 ram_bytes;			/* usable upper bound: strap capacity clamped to BAR4 */
-	bool board_ok;			/* ct_wm20k2_init: the RAM straps match the prelude's values (w2_board_check) */
-	bool board_forced;		/* board_ok only through w2_force_board (an SB0880 that is not 0043 rev 03/04) */
+	bool board_ok;
+	bool board_forced;
+	bool adaptive_ram;		/* replace the firmware's legacy DDR prelude */
+	u8 ram_type, ram_size;
+	u32 ddr_base;
 	char fw_name[48];		/* the file this load takes (start_load, from w2_mode) */
 	char mode[16], mode_loaded[16];
 	/* milestone 2 'tone': address list + loop in one coherent buffer, mapped into the 20K2's VMEM */
@@ -383,6 +380,126 @@ static int run(const __le32 *p, u32 n, bool halt)
 #define VMEM_PTPAL2(i)	(0x1C6300 + 16 * (i))
 #define VMEM_PTPAH2(i)	(0x1C6304 + 16 * (i))
 #define VMEM_CTL2	0x1C7000
+
+/* The native HAL selects the controller base from T and S, not the PCI
+ * subsystem. Only non-T=1 RAM types are admitted: Linux already set the PLL,
+ * whereas Windows skips its PLL path for T=1. S=0 cannot fit our VMEM layout.
+ */
+#define W2_DDR_COLD 0xFBE76640u
+static u32 w2_ddr_base(unsigned int t, unsigned int s)
+{
+	if (t > 3 || t == 1 || s < 1 || s > 5)
+		return 0;
+	return s < 4 ? 0x1DC7E520 : 0x1DC7E640;
+}
+
+static bool w2_ram_fits(struct pci_dev *pci, u64 bytes)
+{
+	u64 bus = pci_bus_address(pci, 4);
+	unsigned long flags = pci_resource_flags(pci, 4);
+
+	return bytes >= VC_BAR4_END && (flags & IORESOURCE_MEM) &&
+	       !(flags & IORESOURCE_UNSET) && bus <= U32_MAX - VC_BAR4_END;
+}
+
+/* Recheck the straps and reachable aperture before every takeover. */
+static int w2_ram_check(void)
+{
+	struct pci_dev *pci = w2.atc->pci;
+	u32 st = rd(0x1B70B0), sz = rd(0x1B9014);
+
+	if (st == U32_MAX || sz == U32_MAX || card_gone())
+		return -ENODEV;
+	if (((st >> 4) & 3) != w2.ram_type || (sz & 7) != w2.ram_size ||
+	    w2_ddr_base(w2.ram_type, w2.ram_size) != w2.ddr_base ||
+	    !w2_ram_fits(pci, min_t(u64, pci_resource_len(pci, 4),
+				    (2ULL << 20) << w2.ram_size)))
+		return -EINVAL;
+	return 0;
+}
+
+/* Read-only inventory, including on boards that will never run the DSP. */
+static bool w2_ddr_read(u32 state[5])
+{
+	if (card_gone())
+		return false;
+	for (unsigned int i = 0; i < 5; i++) {
+		state[i] = rd(0x1B8000 + 4 * i);
+		if (state[i] == U32_MAX)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * New RAM profiles only. Reuse the engine sequence from the validated
+ * prelude, but use live DDR pulse values (as in the HAL's PLL-stage RMWs)
+ * and the strap-specific calibration words. Do NOT change the Linux PLL.
+ * The exact cold word is known only on the tested board: accepting it on an
+ * opted-in board is experimental. Never run this on a warm controller.
+ */
+static int w2_ddr_adaptive_start(const __le32 *ops)
+{
+	u32 state[5], base = w2.ddr_base;
+	unsigned int spacing = ct_winmode_spacing_us();
+
+	halt_dsp();
+	if (!w2_ddr_read(state))
+		return -ENODEV;
+	if (state[0] != W2_DDR_COLD) {
+		set_msg("card RAM controller changed state (%#x) - calibration refused", state[0]);
+		return -EAGAIN;
+	}
+	for (unsigned int i = 0; i < 19; i++) {
+		u32 reg = le32_to_cpu(ops[2 * i]) & 0x0FFFFFFF;
+		u32 val = le32_to_cpu(ops[2 * i + 1]);
+
+		if (kthread_should_stop())
+			return -EINTR;
+		if (card_gone())
+			return -ENODEV;
+		switch (i) {
+		case 0: val = state[0] | 0x1000; break;
+		case 1:
+			val = rd(reg);
+			if (val == U32_MAX)
+				return -ENODEV;
+			val &= ~0x1000u;
+			break;
+		case 2:
+			state[4] = rd(reg);
+			if (state[4] == U32_MAX)
+				return -ENODEV;
+			val = state[4] | 0x02000000;
+			break;
+		case 3: val = state[4] & ~0x02000000u; break;
+		case 4:
+			state[2] = rd(reg);
+			if (state[2] == U32_MAX)
+				return -ENODEV;
+			val = (state[2] & ~0x3F80u) | 0x100;
+			break;
+		case 5: val = state[2]; break;
+		case 12: val = base; break;
+		case 13: val = base | 0xC; break;
+		case 18:
+			/* Native HAL delays before starting calibration. The exact
+			 * helper units are unknown; allow a bounded 4 ms pause here.
+			 */
+			usleep_range(4000, 5000);
+			if (kthread_should_stop())
+				return -EINTR;
+			if (card_gone())
+				return -ENODEV;
+			val = base | 0x8000000D;
+			break;
+		}
+		wr(reg, val);
+		if (spacing)
+			udelay(spacing);
+	}
+	return 0; /* caller must observe exact done word BEFORE any BAR4 access */
+}
 
 static struct {
 	void __iomem *bar4;
@@ -910,7 +1027,7 @@ static int thread_fn(void *unused)
 			set_msg("%s: no card RAM prelude at its start - convert it again (fw_20k1_to_20k2.py)", w2.fw_name);
 			goto rel;
 		}
-		/* the card RAM prelude exactly as fw_20k1_to_20k2.py writes it - the values of the one board the gate admits (Codex
+		/* the card RAM prelude exactly as fw_20k1_to_20k2.py writes it - the legacy board template, also used to validate adaptive loads (Codex
 		 * final B4, 2026-11-30: a different prefix = another board's settings or a damaged file) */
 		static const u32 prelude[20][2] = {
 			{ 0x101B8000, 0xFBE75500 }, { 0x101B8000, 0xFBE74500 }, { 0x101B8010, 0x02A00404 }, { 0x101B8010, 0x00A00404 },
@@ -928,7 +1045,7 @@ static int thread_fn(void *unused)
 		}
 		for (u32 i = 0; i <= k; i++)
 			if (le32_to_cpu(ops[2 * i]) != prelude[i][0] || le32_to_cpu(ops[2 * i + 1]) != prelude[i][1]) {
-				set_msg("%s: its card RAM prelude differs from this board's (op %u) - not loaded", w2.fw_name, i);
+				set_msg("%s: its card RAM prelude differs from the known template (op %u) - not loaded", w2.fw_name, i);
 				goto rel;
 			}
 		/* every opcode, and every register a write or wait touches inside that window, word-aligned (Codex recheck B6 / final
@@ -940,7 +1057,13 @@ static int thread_fn(void *unused)
 				set_msg("%s: bad opcode %u at op %u - not loaded", w2.fw_name, op, i);
 				goto rel;
 			}
-			if (op != OP_DELAY && ((a & 3) || a + 4 > win)) {
+			if (i > k && op != OP_DELAY && a < 0x1B9000 &&
+			    (u64)a + 4ULL * (op == OP_WAITZ ? le32_to_cpu(ops[2 * i + 1]) : 1) > 0x1B8000) {
+				set_msg("%s: op %u touches the RAM controller outside its prelude - not loaded", w2.fw_name, i);
+				goto rel;
+			}
+			if (op != OP_DELAY && ((a & 3) || a + 4 > win ||
+			    (op == OP_WAITZ && (u64)a + 4ULL * le32_to_cpu(ops[2 * i + 1]) > win))) {
 				set_msg("%s: op %u addresses %#x, outside the chip's registers - not loaded", w2.fw_name, i, a);
 				goto rel;
 			}
@@ -965,16 +1088,27 @@ static int thread_fn(void *unused)
 	 * flickers (2026-11-28 14:16, and 11-29: one read missed it): up to 10 reads; the power-on value 0xfbe76640 never reads
 	 * as done. Nothing writes the controller between here and the decision below.
 	 */
-	bool calibrated = false, cold = false, gone = false;
-	u32 v0 = 0;
+	bool calibrated = false, cold = false, gone = false, all_cold = true;
+	u32 v0 = 0, done = w2.ddr_base | 0xD;
 
+	int ram_err = w2_ram_check();
+
+	if (ram_err) {
+		dead = ram_err == -ENODEV;
+		set_msg(dead ? "card stopped answering during RAM strap check - load abandoned" :
+			"card RAM straps or aperture changed - not touching it");
+		goto rel;
+	}
 	for (int i = 0; i < 10 && !calibrated; i++) {
 		u32 v = rd(0x1B8000);
 
 		gone = gone || v == 0xFFFFFFFF;
-		calibrated = v == 0x1DC7E64D;
-		cold = cold || v == 0xFBE76640;
+		calibrated = v == done;
+		cold = cold || v == W2_DDR_COLD;
+		all_cold = all_cold && v == W2_DDR_COLD;
 		v0 = v;
+		if (gone)
+			break;
 		if (!calibrated)
 			udelay(100);
 	}
@@ -983,17 +1117,19 @@ static int thread_fn(void *unused)
 		set_msg("the card stopped answering (all-ones) - the DSP FAILED, load abandoned; a reboot (power-off) brings it back");
 		goto rel;			/* no more MMIO */
 	}
+	if (w2.adaptive_ram)
+		cold = cold && all_cold; /* no mixed/ambiguous cold observations */
 	if (READ_ONCE(w2_test_ddr_refuse))
 		calibrated = cold = false;	/* (test: the refusal below, as for an unknown power-on word) */
-	if (calibrated && !w2.had_load) {
+	if (calibrated && !w2.ddr_ready) {
 		/*
 		 * Calibrated, but this module never loaded = a module reload or rebind on a card that was not power-cycled (PM and
 		 * bus reset leave the 20K2's core as it was, 2026-11-29). Until 2026-11-30 a quiet + full prelude ran here, after
 		 * the takeover: no proof the controller lost power, a re-setup of a live controller hung the PC before, and a warm
 		 * card plays nothing through the DSP anyway (its core only resets without power).
 		 */
-		set_msg("the card was not power-cycled since an earlier driver ran its DSP - not touching it; "
-			"xfi_dsp_install.sh reload (S3 sleep) or a reboot power-cycles it");
+		set_msg("card RAM is calibrated without a completed calibration by this driver - not touching it; "
+			"a full power cycle is needed");
 		goto rel;
 	}
 	if (!calibrated && (!cold || (w2.had_load && !READ_ONCE(w2.settle_was)))) {
@@ -1008,6 +1144,19 @@ static int thread_fn(void *unused)
 			v0, w2.had_load && !READ_ONCE(w2.settle_was) ? " during a running session" : "",
 			READ_ONCE(w2_test_ddr_refuse) ? " [w2_test_ddr_refuse]" : "");
 		goto rel;
+	}
+	if (!calibrated && w2.adaptive_ram) {
+		u32 state[5];
+
+		if (!w2_ddr_read(state)) {
+			dead = true;
+			set_msg("card RAM registers read all-ones - load abandoned");
+			goto rel;
+		}
+		if (state[0] != W2_DDR_COLD) {
+			set_msg("card RAM controller changed state (%#x) - not touching it", state[0]);
+			goto rel;
+		}
 	}
 	w2.stream = get_unaligned_le32(d + 16);
 	w2.cap = get_unaligned_le32(d + 28);
@@ -1045,7 +1194,7 @@ static int thread_fn(void *unused)
 	{
 		/*
 		 * The firmware starts with the 20K2 prelude (fw_20k1_to_20k2.py PRELUDE): card RAM controller setup + calibration,
-		 * ending with WAITEQ 0x1b8000 == 0x1dc7e64d. Card RAM must not be touched before that (Windows writes it only
+		 * ending with the profile-specific done word (legacy 0x1dc7e64d). Card RAM must not be touched before that (Windows writes it only
 		 * after the calibration), and the tank must be mapped before the rest (the firmware sets its pools up during the
 		 * load): prelude -> vc_setup -> the rest.
 		 */
@@ -1088,21 +1237,50 @@ static int thread_fn(void *unused)
 		} else {
 			set_msg("prelude: %u ops (card RAM controller, %#x) ...", k + 1, rd(0x1B8000));
 			w2.had_load = true;
-			if (run(ops, k + 1, true))
+			w2.ddr_ready = false;
+			if (w2.adaptive_ram) {
+				int err;
+
+				set_msg("experimental card RAM calibration T=%u S=%u, base %#x, expecting %#x",
+					w2.ram_type, w2.ram_size, w2.ddr_base, done);
+				err = w2_ddr_adaptive_start(ops);
+				if (err == -ENODEV) {
+					dead = true;
+					set_msg("card stopped answering during RAM setup - load abandoned");
+					goto rel;
+				}
+				if (err) {
+					if (err == -EINTR)
+						set_msg("experimental RAM calibration cancelled - not touching card RAM");
+					goto fail;
+				}
+			} else if (run(ops, k + 1, true)) {
 				goto fail;
+			}
 		}
 		{
 			/* the prelude's WAITEQ saw the done value, but one read right after it can catch a flickering status bit
 			 * (2026-11-28 14:16: 'did not finish (0x1b8000 = 0x1dc7e64d)') - poll up to 100 ms */
-			ktime_t end = ktime_add_ms(ktime_get(), 100);
+			ktime_t end = ktime_add_ms(ktime_get(), w2.adaptive_ram ? 200 : 100);
 			u32 v;
 
-			while ((v = rd(0x1B8000)) != 0x1DC7E64D && ktime_before(ktime_get(), end))
+			while ((v = rd(0x1B8000)) != done && v != U32_MAX &&
+			       ktime_before(ktime_get(), end) && !kthread_should_stop())
 				usleep_range(1000, 2000);
-			if (v != 0x1DC7E64D) {
+			if (v == U32_MAX) {
+				w2.ddr_ready = false;
+				dead = true;
+				set_msg("card stopped answering during RAM calibration - load abandoned");
+				goto rel;
+			}
+			if (v != done) {
+				w2.ddr_ready = false;
 				set_msg("card RAM calibration did not finish (0x1b8000 = %#x) - not touching card RAM", v);
 				goto fail;
 			}
+			w2.ddr_ready = true;
+			if (w2.adaptive_ram && !calibrated)
+				set_msg("experimental card RAM calibration complete (%#x)", v);
 		}
 		halt_dsp();			/* (again: on a cold card the prelude's halt came before the controller woke) */
 		reg_dump(READ_ONCE(w2.settle_was) ? "resume-before" : "load-before");
@@ -1186,6 +1364,7 @@ rel:
 	release_firmware(fw);
 out:
 	if (dead) {
+		w2.ddr_ready = false;
 		/*
 		 * The card answers all-ones: whatever ran gives no assurance it still plays - nothing counts as running (the tray
 		 * reads 'FAILED', the mode helper finds no 'stream on ... (mode X)'), the effect controls stop writing. No MMIO
@@ -1641,7 +1820,7 @@ int ct_wm20k2_init(struct ct_atc *atc, struct kobject *kobj)
 	w2.msg[0] = 0;
 	w2.note[0] = 0;
 	/* a rebind with the module loaded (Codex B3): nothing of the last card's state counts */
-	w2.owned = w2.had_load = w2.want_dsp = w2.loaded = w2.suspended = w2.resume_load = false;
+	w2.owned = w2.had_load = w2.ddr_ready = w2.want_dsp = w2.loaded = w2.suspended = w2.resume_load = false;
 	w2.busy = false;
 	w2.thread = NULL;
 	w2.mode_loaded[0] = 0;
@@ -1656,31 +1835,41 @@ int ct_wm20k2_init(struct ct_atc *atc, struct kobject *kobj)
 
 		bool sb0880 = pci->subsystem_vendor == 0x1102 && pci->subsystem_device >= 0x0041 &&
 			      pci->subsystem_device <= 0x0043;
-		bool ram, qualified;
+		bool ram, legacy, qualified;
+		u32 state[5];
 
+		w2.ram_type = t;
+		w2.ram_size = sc;
+		w2.ddr_base = valid ? w2_ddr_base(t, sc) : 0;
 		w2.ram_bytes = valid ? min_t(u64, bar_bytes, (2ULL << 20) << sc) : 0;
-		ram = valid && t == 0 && sc == 5 && w2.ram_bytes >= VC_BAR4_END &&
-		      !upper_32_bits(pci_bus_address(pci, 4) + VC_BAR4_END);
-		qualified = sub && (pci->revision == 3 || pci->revision == 4) && ram;
-		w2.board_forced = !qualified && w2_force_board && sb0880 && ram;
+		ram = w2.ddr_base && w2_ram_fits(pci, w2.ram_bytes);
+		legacy = ram && t == 0 && sc == 5;
+		qualified = sub && (pci->revision == 3 || pci->revision == 4) && legacy;
+		w2.board_forced = !qualified && w2_force_board && sb0880 && ram &&
+				  (legacy || w2_adaptive_ram);
 		w2.board_ok = qualified || w2.board_forced;
+		w2.adaptive_ram = w2.board_forced && !legacy;
 		dev_info(&pci->dev,
 			 "X-Fi 20K2: board %04x:%04x rev %02x, straps %#x/%#x T=%u S=%u, BAR4 %#llx usable <= %#llx, DSP %s\n",
 			 pci->subsystem_vendor, pci->subsystem_device, pci->revision,
 			 st, sz, t, sc, bar_bytes, w2.ram_bytes, !w2.board_ok ? "refused" :
+			 w2.adaptive_ram ? "available - EXPERIMENTAL DDR (untested, at your own risk)" :
 			 w2.board_forced ? "available - FORCED (w2_force_board=1: not a qualified board, untested, at your own risk)" :
 			 "available");
+		if (st != U32_MAX && sz != U32_MAX && w2_ddr_read(state))
+			dev_info(&pci->dev,
+				 "X-Fi 20K2: RAM state 1b8000..10: %08x %08x %08x %08x %08x; PLL 1b7080..88: %08x %08x %08x\n",
+				 state[0], state[1], state[2], state[3], state[4],
+				 rd(0x1B7080), rd(0x1B7084), rd(0x1B7088));
 		if (!w2.board_ok) {
 			if (w2_any_board && valid)
 				dev_info(&pci->dev,
 					 "DDR candidate only: nominal done %#x, timing %#x; cold state and board wiring require qualification\n",
 					 t == 1 || sc < 4 ? 0x1dc7e52d : 0x1dc7e64d, t == 1 ? 0x168 : 0x5e0);
 			if (w2_force_board && sb0880 && !ram)
-				set_msg("DSP mode not qualified: w2_force_board is set, but this board's RAM straps or aperture differ "
-					"from the tested board's - no RAM settings for them");
+				set_msg("DSP mode not qualified: unsupported RAM type/size or aperture");
 			else if (sb0880)
-				set_msg("DSP mode not qualified for this board (w2_force_board=1 tries it on SB0880 boards with the "
-					"tested RAM straps; installer: XFI_ANY_BOARD=1)");
+				set_msg("DSP mode not qualified for this board (installer: XFI_ANY_BOARD=1 enables experimental SB0880 profiles)");
 			else
 				set_msg("DSP mode not qualified for this board or RAM aperture");
 		}

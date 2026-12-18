@@ -17,7 +17,7 @@ struct ct_wm20k2_loop {
 
 int ct_wm20k2_init(struct ct_atc *atc, struct kobject *kobj);
 bool ct_wm20k2_loaded_mode(const char *mode);	/* that firmware is loaded and no command runs */
-bool ct_wm20k2_board_ok(void);	/* ct_wm20k2_init found a qualified board (0043 rev 03/04, T0/S5) */
+bool ct_wm20k2_board_ok(void);	/* ct_wm20k2_init admitted a default or explicitly opted-in board */
 /* reg_access (measurement): one SVM word of the running hp load, check + access under the loader lock; 0, -EPERM,
  * -ENODEV, -EBUSY */
 int ct_wm20k2_svm_word(u32 reg, u32 *val, bool write);

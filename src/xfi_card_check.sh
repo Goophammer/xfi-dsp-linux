@@ -13,6 +13,14 @@ for d in /sys/bus/pci/devices/*; do
 	0x0005)
 		found=1
 		[ "$sv" = 0x1102 ] && { [ "$sd" = 0x0029 ] || [ "$sd" = 0x0031 ]; } && continue
+		if [ "$sv" = 0x1102 ]; then
+			case "$sd" in
+			0x0021) echo "X-Fi SB0460: community-tested DSP support."; continue ;;
+			0x0022|0x002f) echo "X-Fi SB055x: experimental GPIO input and mute support. Please report results."; continue ;;
+			0x0023|0x0025|0x0026|0x0027|0x0028|0x002c|0x002d|0x002e)
+				echo "X-Fi SB046x: experimental support based on matching SB0460 Windows board settings."; continue ;;
+			esac
+		fi
 		echo "NOTE: this X-Fi (subsystem ${sv#0x}:${sd#0x}) is not the tested model, SB073x. It may not work and the mic may stay silent."
 		echo "      Please report whether it works, with this subsystem number." ;;
 	0x000b)
@@ -29,9 +37,9 @@ for d in /sys/bus/pci/devices/*; do
 			continue
 		fi
 		echo "NOTE: this X-Fi Titanium (subsystem ${sv#0x}:${sd#0x}) is not a supported board (1102:0043). The driver keeps its"
-		echo "      DSP mode off there: it plays as a plain sound card. Its card RAM needs settings we could not test yet."
+		echo "      DSP mode off there: it plays as a plain sound card. RAM and board-specific audio routing are not yet qualified."
 		[ "$sv" = 0x1102 ] && { [ "$sd" = 0x0041 ] || [ "$sd" = 0x0042 ]; } &&
-			echo "      It is an SB0880 like the tested one: the install asks whether to try the DSP mode anyway (untested)."
+			echo "      It is an SB0880: the install offers experimental strap-selected RAM support (untested)."
 		echo "      You can help: send the output of 'lspci -nnv -d 1102:000b' and 'journalctl -k -b | grep X-Fi'." ;;
 	esac
 done

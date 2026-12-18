@@ -100,7 +100,7 @@ an autostart service that starts the DSP after boot. It starts in `hp`; for `ent
   does it without one: the PC sleeps in S3; press a key once the screen is dark, or it wakes by itself after about 15 seconds
   (on a PC without S3 sleep it refuses - then reboot). If the output or mic isn't selected: `./src/xfi_profile.sh`.
 - **An X-Fi Titanium that isn't the tested board** ([README, Requirements](README.md#requirements)): the install asks
-  whether to try the DSP mode anyway. The default is no: the card then plays as a normal sound card.
+  whether to try experimental strap-selected RAM on another SB0880. The default is no; earlier opt-ins retain their original RAM settings unless you explicitly opt in again.
 - **Without DKMS:** `sudo ./src/xfi_dsp_install.sh install-nodkms` installs for the running kernel only. After a kernel update run
   `./build.sh` and that again; until then your distro's X-Fi driver is used (`./src/xfi_profile.sh analog` switches PipeWire back).
 - **Uninstall:** `sudo ./src/xfi_dsp_install.sh uninstall`, then reboot. It removes everything of this project (driver,

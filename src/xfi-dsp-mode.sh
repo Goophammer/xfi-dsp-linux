@@ -127,13 +127,25 @@ as_user() { runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$U")" "$@
 OLD=$(cat /etc/xfi-dsp-mode 2>/dev/null || echo hp)
 case "$OLD" in enthp|gamehp|hp71|ent) OLD=hp ;; esac	# old names (a firmware no longer installed under them)
 ERR=
+# (2026-12-18) ONE gap for the apps, as on the Titanium: WirePlumber stopped here, before the reload, and started once by the
+# PipeWire setup at the end (pw_install's restart) - rearm.sh (KEEP_AUDIO_STOPPED) and the autostart (XFI_NO_RESCAN) leave it
+# alone. Before, it came back three times during the switch (after insmod, after the DSP, after the PipeWire setup) and
+# every return was a break in the music. The EXIT trap starts it on every other way out. DSP Master is kept: the autostart's
+# alsactl restore puts back the last shutdown's value (a loud first moment when that was higher).
+MASTER=$(amixer -c XFi cget 'name=DSP Master Playback Volume' 2>/dev/null | sed -n 's/.*: values=\([0-9]*\).*/\1/p' | head -1)
+# Auto-Mute into the new driver from its start (winmode_auto_mute): from 'off' the rear jacks played for a moment after the DSP
+# start with headphones in, until the autostart's alsactl restore turned it on again (2026-12-18)
+AM=$(amixer -c XFi cget 'name=DSP Auto Mute Speakers Playback Switch' 2>/dev/null | sed -n 's/.*: values=\(on\|off\)$/\1/p' | head -1)
+AMARG=; [ "$AM" = on ] && AMARG=winmode_auto_mute=1
+trap 'as_user systemctl --user start wireplumber 2>/dev/null' EXIT
+as_user systemctl --user stop wireplumber 2>/dev/null
 start() {	# $1 = mode
 	install -m 644 "/lib/firmware/ctxfi/xfi20k1-dsp-$1.bin" /lib/firmware/ctxfi/xfi20k1-dsp.bin || { ERR="installing the firmware failed"; return 1; }
 	echo "$1" > /etc/xfi-dsp-mode
 	echo "== $1: resetting the card and loading the driver"
-	SUDO_USER=$U TESTFW=0 KO="$KO" "$S/rearm.sh" >/dev/null || { ERR="reloading the driver failed (see: journalctl -k)"; echo "$ERR"; return 1; }
+	SUDO_USER=$U TESTFW=0 KO="$KO" KEEP_AUDIO_STOPPED=1 INSMOD_ARGS="$AMARG" "$S/rearm.sh" >/dev/null || { ERR="reloading the driver failed (see: journalctl -k)"; echo "$ERR"; return 1; }
 	echo "== starting the DSP"
-	/usr/local/sbin/xfi-dsp-autostart || { ERR="the DSP did not start (see: journalctl -k)"; echo "$ERR"; return 1; }
+	XFI_NO_RESCAN=1 /usr/local/sbin/xfi-dsp-autostart || { ERR="the DSP did not start (see: journalctl -k)"; echo "$ERR"; return 1; }
 	# the autostart also exits 0 when it deliberately does not start (crash marker, noautostart, no sysfs): check
 	# (Codex review 2026-11-29)
 	case "$(cat /sys/kernel/xfi_dsp/winmode 2>/dev/null)" in
@@ -141,6 +153,7 @@ start() {	# $1 = mode
 	*) ERR="the DSP is not running ($(cat /sys/kernel/xfi_dsp/winmode 2>/dev/null || echo 'no /sys/kernel/xfi_dsp/winmode'); see: journalctl -k)"
 	   echo "$ERR"; return 1 ;;
 	esac
+	[ -n "$MASTER" ] && amixer -q -c XFi cset 'name=DSP Master Playback Volume' "$MASTER" 2>/dev/null	# the volume of before
 	echo "== PipeWire output for $1"
 	( cd "$S" && as_user env XFI_MODE="$1" ./src/xfi_dsp_install.sh pipewire >/dev/null ) ||
 		{ ERR="setting up the PipeWire output failed"; echo "$ERR"; return 1; }

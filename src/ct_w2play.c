@@ -370,6 +370,7 @@ int ct_w2play_create(struct ct_atc *atc)
 	strscpy(pcm->name, "XFi DSP (20K2)", sizeof(pcm->name));
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &w2play_ops);
 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
+	ct_w2fx_jack_create(atc);			/* with the card: PipeWire probes jacks only once */
 	ct_chlevel_create(atc, &atc->chlevel);		/* 'DSP Channel ...' levels (a failure only loses them) */
 	return 0;
 }

@@ -40,6 +40,8 @@ CMSS_TYPE = 'DSP CMSS-3D Type'		# hp (2026-11-26): Headphones (SpatialEnterHP) o
 WUH_LEVEL = 'DSP What U Hear Level Capture Volume'	# hp: before the recorder, 0..60 = -30..0 dB
 LEVEL_CTL = 'DSP Mic Capture Volume'	# the mic's level, also PipeWire's input volume
 BOOST_CTL = 'DSP Mic Boost Capture Volume'	# the input chip's gain, in dB
+BOOST_SW = 'DSP Mic Boost Capture Switch'	# SB055x: GPIO2, on/off
+ANALOG_IN = 'DSP Analog Input'	# SB055x: hardware Mic/Line-In selector, existing mono mic route
 MASTER_CTL = 'DSP Master Playback Volume'	# the taskbar volume
 SVM_CTL = 'DSP SVM Playback Switch'
 SVM_STRENGTH = 'DSP SVM Strength Playback Volume'	# 0..100 %, 100 = Creative's SVM (driver ct_svm.h; 150 only via Scout Mode)
@@ -142,6 +144,42 @@ def installed_modes():
     return [(m, d) for m, d in MODES if os.path.exists(f'/lib/firmware/ctxfi/xfi20k1-dsp-{m}.bin')]
 
 
+JACK_CTL = 'Front Headphone Jack'	# driver (20K1 + Titanium): the front-panel headphone sense, a standard ALSA jack control (issue #6)
+AUTO_HP = 'auto_hp_switch'		# settings.json: switch ent51 -> hp while front headphones are in (tray menu)
+AUTO_BACK = 'auto_hp_back'		# settings.json: the switch to hp was the plug's - unplugging goes back to ent51
+
+
+def read_jack():
+    """the front headphone jack: True plugged, False not, None no such control (DSP not running, reloading, other card)"""
+    r = run('amixer', '-c', CARD, 'cget', f'iface=CARD,name={JACK_CTL}')
+    if r is None or r.returncode:
+        return None
+    m = re.search(r': values=(on|off)', r.stdout)
+    return None if not m else m.group(1) == 'on'
+
+
+AUTOMUTE_CTL = 'DSP Auto Mute Speakers Playback Switch'	# its row gets the 'Switch to headphone mode' box under it
+FHP_CTL = 'DSP Front Headphones Playback Switch'	# Titanium: the front panel's headphones on/off (GPIO 12)
+REAR_PORT = 'xfi-dsp-output'		# PipeWire port 'Rear Output' (xfi-dsp-output.conf)
+REAR_TIP = ('Rear Output is picked in the sound settings: the speakers play while headphones are in{}.\n'
+            'Pick Front Headphones (or unplug) and this setting applies again.')
+
+
+def xfi_port():
+    """the X-Fi DSP sink's active PipeWire port, None if there is none"""
+    r = run('pactl', '--format=json', 'list', 'sinks')
+    try:
+        sinks = json.loads(r.stdout) if r and not r.returncode else []
+    except ValueError:
+        return None
+    return next((s.get('active_port') for s in sinks if s.get('name', '').endswith('.xfi-dsp')), None)
+
+
+def cget_bool(name):
+    """a boolean control's value now (amixer), None if it does not exist"""
+    r = run('amixer', '-c', CARD, 'cget', f'name={name}')
+    m = re.search(r': values=(on|off)', r.stdout) if r and not r.returncode else None
+    return None if not m else m.group(1) == 'on'
 SHARE = '/usr/local/share/xfi-dsp'	# the installer's copy of xfi_dsp_install.sh / xfi_profile.sh (src/)
 PSET = os.path.expanduser('~/.local/share/xfi-dsp/xfi-dsp.conf')	# PipeWire profile set, its channel layout per mode
 OUT_MAP = {'gamehp': 'front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right',
@@ -206,7 +244,9 @@ LAYOUT = [
     ('EQ', EQ_CTL, 'Preset', 'DSP EQ Level Playback Volume'),
     ('Microphone', LEVEL_CTL, 'Mic Level', None),
     ('Microphone', MIC_JACK, 'Mic jack', None),			# Titanium: rear, front-panel mic, or Auto
+    ('Microphone', ANALOG_IN, 'Analog input', None),
     ('Microphone', BOOST_CTL, 'Mic Boost', None),
+    ('Microphone', BOOST_SW, 'Mic Boost', None),
     ('Microphone', WUH_LEVEL, 'What U Hear level', None),
     ('Microphone', LINE_LEVEL, 'Line-In level', None),	# Titanium: + the 'Hear Line-In' box under it (add_control)
     ('Microphone', 'DSP Mic Monitor Playback Switch', 'Mic Monitor', MON_LEVEL),
@@ -2324,6 +2364,8 @@ class Panel(QWidget):
         self.pw_checked = False
         self.pw_proc = None
         self.notify = None		# the tray's message (Tray sets it): for failures the panel finds on its own
+        self.on_auto_hp = None		# Tray sets it where both hp and ent51 are installed: the 'Switch to headphone mode' box
+        self.rear_override = False	# Tray.port_tick: Rear Output picked with headphones in (Auto-Mute row greyed meanwhile)
         self.switching = None		# the mode the tray is switching to (Tray.switch_mode)
         self.on_switch = None		# Tray.switch_mode, for the Mode box
         self.dimmed = False
@@ -2792,6 +2834,14 @@ class Panel(QWidget):
             else:
                 g.addWidget(self.switch(name, label), row, 0, 1, 2)
             row += 1
+            if name == AUTOMUTE_CTL and self.on_auto_hp:	# (issue #6) right under Auto-Mute: the mode follows the front jack
+                box = self.auto_hp_box = QCheckBox('Switch to headphone mode when headphones are in')
+                box.setToolTip('Front-panel headphones in: switches ent51 to hp (about 10 s).\n'
+                               'Out again: back to ent51, unless you picked a mode yourself meanwhile.')
+                box.setChecked(bool(self.conf.get(AUTO_HP)))
+                box.toggled.connect(self.on_auto_hp)
+                g.addWidget(box, row, 0, 1, 2)
+                row += 1
             for lv in subs(level) + tuple(x for n in pair for _, m, _, l in LAYOUT if m == n for x in subs(l)):
                 if lv in self.ctls:
                     self.labels[lv] = QLabel(SUB_LABEL.get(lv, 'Level'))
@@ -3153,6 +3203,10 @@ class Panel(QWidget):
                     w.setEnabled(on)
             if self.eax_del is not None:
                 self.eax_del.setEnabled(on and self.eax_user() is not None)
+        if AUTOMUTE_CTL in self.ctls:		# Rear Output picked with headphones in: the speakers play (Tray.port_tick)
+            self.row_state(AUTOMUTE_CTL, not self.rear_override,
+                           REAR_TIP.format(' (the front panel off)' if FHP_CTL in self.ctls else ' (and the front panel: one output on this card)')
+                           if self.rear_override else '')
         # the recording source decides which mic rows do something - the whole row dims, name and value too (2026-11-30, user:
         # with What U Hear the mic rows still looked bright and could be moved)
         src = self.ctls.get(SOURCE_CTL)
@@ -3178,6 +3232,11 @@ class Panel(QWidget):
                                 if line else 'Only for Line-In (Record from)')
             for name in (BOOST_CTL, MIC_JACK):
                 self.row_state(name, used, (JACK_TIP if name == MIC_JACK else '') if used else off)
+            if ANALOG_IN in self.ctls:
+                analog_line = bool(self.ctls[ANALOG_IN]['value'])
+                self.row_state(ANALOG_IN, used, 'Line-In is recorded through the existing mono Mic path' if used else off)
+                self.row_state(BOOST_SW, used and not analog_line,
+                               'Mic Boost only applies to Mic' if analog_line else '' if used else off)
             if line:
                 self.row_state(MONITOR_CTL, False, 'Line-In: the mic is off - "Hear Line-In" plays the line')
                 if MON_LEVEL in self.widgets:
@@ -3758,6 +3817,26 @@ class Tray:
         self.modes.menuAction().setVisible(bool(self.mode_group.actions()))
         self.modes.aboutToShow.connect(self.tick_mode)
         self.proc = None
+        # (issue #6) Windows' Audio Console: front headphones in -> Headphones, out -> back to the speakers. Here: ent51 ->
+        # hp on plug-in, and back to ent51 on unplug only if the plug made that switch. Only on a change of the jack the
+        # driver reports (never at the tray's start), read twice in a row (1 s apart) before acting
+        # The box sits in the panel under 'Mute speakers with headphones in' (Panel.on_auto_hp); both cards: the driver's jack
+        # (20K1 GPIO 11, Titanium input 13)
+        self.jack, self.jack_seen = None, None	# the last jack state acted on / the last read (for the second read)
+        self.port_checked = False
+        self.rear_seen = False		# port_tick: Rear Output + headphones seen on the last tick (needs two in a row)
+        # (2026-12-18) PipeWire's events end the Rear Output override AT ONCE: picking Front Headphones applies its (higher)
+        # volume immediately, and the 1 s tick left the rear speakers playing at it until then. Starting the override keeps
+        # the two-tick check (WirePlumber's detour over Rear Output after every DSP start).
+        self.pw_events, self.pw_pending = None, False
+        self.pw_watch()
+        self.jack_timer = QTimer(interval=1000)
+        self.jack_timer.timeout.connect(self.jack_tick)
+        if {'hp', 'ent51'} <= {m for m, _ in installed_modes()}:
+            self.panel.on_auto_hp = self.set_auto_hp
+            self.panel.layout_key = None	# the panel was built before: again, with the box
+            self.panel.refresh()
+        self.jack_timer.start()			# the port (Rear Output with headphones in) on every install; the mode switch if ticked
         a = QAction('Use system colors', self.menu, checkable=True)
         a.setChecked(self.panel.system)
         a.toggled.connect(self.panel.set_theme)
@@ -3779,10 +3858,97 @@ class Tray:
             a.setChecked(a.data() == self.panel.mode)
             a.setEnabled(self.proc is None)
 
-    def switch_mode(self, m):
+    def set_auto_hp(self, on):
+        self.panel.conf[AUTO_HP] = on
+        self.panel.conf.pop(AUTO_BACK, None)
+        save_settings(self.panel.conf)
+        self.jack = self.jack_seen = None	# from the next change on, not the current state
+
+    def set_auto_back(self, on):
+        if bool(self.panel.conf.get(AUTO_BACK)) != on:
+            self.panel.conf[AUTO_BACK] = on
+            save_settings(self.panel.conf)
+
+    def pw_watch(self):
+        """pactl subscribe for the whole session (restarted if it ends): sink/card changes end the override at once"""
+        p = self.pw_events = QProcess()
+        p.readyReadStandardOutput.connect(self.pw_event)
+        p.finished.connect(lambda *_: QTimer.singleShot(3000, self.pw_watch))
+        p.start('pactl', ['subscribe'])
+
+    def pw_event(self):
+        data = bytes(self.pw_events.readAllStandardOutput())
+        if self.panel.rear_override and not self.pw_pending and (b' sink #' in data or b' card #' in data):
+            self.pw_pending = True		# one check for a burst of events
+            QTimer.singleShot(0, self.pw_check)
+
+    def pw_check(self):
+        self.pw_pending = False
+        if self.panel.rear_override and self.proc is None:
+            self.port_tick(read_jack())		# leaving Rear Output (or unplugged): the override ends now
+
+    def port_tick(self, jack):
+        """(option B, 2026-12-18) PipeWire's port picks the outputs while front headphones are in: Rear Output = the speakers
+        (Auto-Mute's rear mute lifted; Titanium: the front panel off), Front Headphones = your Auto-Mute setting, front on. The
+        override writes the controls directly - your saved Auto-Mute stays as it is and comes back when it ends."""
+        want = bool(jack) and xfi_port() == REAR_PORT
+        # only a port YOU picked: seen on two ticks in a row (~1 s). After every DSP start WirePlumber creates the sink on
+        # Rear Output for ~0.16 s before it moves to Front Headphones (XtremeGamer log 2026-12-18 01:38): one tick in that
+        # window turned Auto-Mute off and the rear speakers blasted until the next tick
+        if want and not self.panel.rear_override and not self.rear_seen:
+            self.rear_seen = True
+            return
+        self.rear_seen = want
+        if not want and not self.panel.rear_override and self.port_checked:
+            return				# headphones out, or their own port: nothing to do (no amixer every second)
+        self.port_checked = True		# (once at the start: a front panel a crashed tray left off comes back)
+        am, fhp = cget_bool(AUTOMUTE_CTL), cget_bool(FHP_CTL)
+        if want:
+            if am:
+                write_control(AUTOMUTE_CTL, 0)
+            if fhp:
+                write_control(FHP_CTL, 0)
+        else:
+            if self.panel.rear_override and am is not None:
+                mine = self.panel.saved.get(AUTOMUTE_CTL)
+                if mine is not None and bool(mine) != am:
+                    write_control(AUTOMUTE_CTL, int(bool(mine)))
+            if fhp is False:
+                write_control(FHP_CTL, 1)
+        if want != self.panel.rear_override:
+            self.panel.rear_override = want
+            self.panel.refresh()
+
+    def jack_tick(self):
+        if self.proc is not None or self.panel.state != 'running':
+            return
+        j = read_jack()
+        if j is not None:
+            self.port_tick(j)
+        if not self.panel.conf.get(AUTO_HP):
+            return
+        if j is None or j != self.jack_seen:	# no control (reloading) or not yet the same twice
+            self.jack_seen = j
+            return
+        last, self.jack = self.jack, j
+        if last is None or last == j:
+            return
+        mode = loaded_mode(self.panel.ctls) if self.panel.ctls else None	# the firmware running now (panel.mode lags a switch)
+        if j and mode == 'ent51':
+            self.set_auto_back(True)
+            self.switch_mode('hp', auto=True)
+        elif not j:
+            back = self.panel.conf.get(AUTO_BACK)
+            self.set_auto_back(False)
+            if back and mode == 'hp':
+                self.switch_mode('ent51', auto=True)
+
+    def switch_mode(self, m, auto=False):
         """another firmware, without a reboot (about 10 s of silence); the next boot starts it too"""
         if self.proc is not None or m == self.panel.mode:
             return
+        if not auto:
+            self.set_auto_back(False)	# chosen by hand: an unplug no longer switches back
         self.proc = QProcess()
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.finished.connect(lambda code, _status, m=m: self.mode_done(m, code))
@@ -3792,7 +3958,8 @@ class Tray:
         self.panel.switching = m
         self.panel.refresh()
         self.tray.setToolTip(f'X-Fi DSP: switching to {m}')
-        self.tray.showMessage('X-Fi DSP', f'Switching to {m} - about 10 seconds', make_icon(False), 4000)
+        self.tray.showMessage('X-Fi DSP', f'{"Headphones " + ("in" if m == "hp" else "out") + ": s" if auto else "S"}witching '
+                             f'to {m} - about 10 seconds', make_icon(False), 4000)
 
     def mode_failed(self, m, err):
         if err != QProcess.ProcessError.FailedToStart:

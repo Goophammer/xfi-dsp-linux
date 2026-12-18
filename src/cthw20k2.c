@@ -1905,6 +1905,29 @@ void ct20k2_speakers(struct hw *hw, bool on)
 	mutex_unlock(&hw20k2_owner_lock);
 }
 
+/*
+ * Output 12, the front-panel headphones ON (2026-12-18, issue #6 'Rear Output'): Windows sets it on every headphone plug and
+ * clears it on unplug (jack trace 23:17); the stock SB1270 code drives bits 11/12 as its line/headphone mutes. Its direction
+ * is Windows' (GPIO_CTRL 0xd802, bit 12 an output): set here if missing. The plain init leaves it set (front panel on).
+ */
+void ct20k2_front_hp(struct hw *hw, bool on)
+{
+	u32 data, ctl;
+
+	mutex_lock(&hw20k2_owner_lock);
+	WRITE_ONCE(hw20k2_owner, current);
+	ctl = hw_read_20kx(hw, GPIO_CTRL);
+	data = hw_read_20kx(hw, GPIO_DATA);
+	if (ctl != 0xFFFFFFFF && data != 0xFFFFFFFF) {
+		if (!(ctl & (1 << 12)))
+			hw_write_20kx(hw, GPIO_CTRL, ctl | (1 << 12));
+		if (!!(data & (1 << 12)) != on)
+			hw_write_20kx(hw, GPIO_DATA, on ? data | (1 << 12) : data & ~(1u << 12));
+	}
+	WRITE_ONCE(hw20k2_owner, NULL);
+	mutex_unlock(&hw20k2_owner_lock);
+}
+
 static int hw_adc_input_select(struct hw *hw, enum ADCSRC type)
 {
 	u32 data;

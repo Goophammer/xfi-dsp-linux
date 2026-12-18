@@ -26,6 +26,7 @@ void ct20k2_set_freeze(struct hw *hw, bool on);
 void ct20k2_mic_boost(struct hw *hw, unsigned int db);
 void ct20k2_adc_input(struct hw *hw, bool line, int db);
 u32 ct20k2_gpio_data(struct hw *hw);			/* SB0880: bit 13 low = front headphones plugged */
-void ct20k2_speakers(struct hw *hw, bool on);		/* SB0880: GPIO 11, the speakers, also while frozen */
+void ct20k2_speakers(struct hw *hw, bool on);
+void ct20k2_front_hp(struct hw *hw, bool on);		/* SB0880: GPIO 12, the front-panel headphones, also while frozen */		/* SB0880: GPIO 11, the speakers, also while frozen */
 
 #endif /* CTHW20K2_H */
