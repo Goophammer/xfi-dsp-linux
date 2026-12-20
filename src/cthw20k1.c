@@ -1388,7 +1388,7 @@ static void i2c_write(struct hw *hw, u32 device, u32 addr, u32 data)
 /* DAC operations */
 
 /*
- * Quiet init (SB073x, 2026-11-12): the DAC (CS4382) comes up powered down (mode register bit 0) with its volume at
+ * Quiet init (SB073x 2026-11-12, SB046x 2026-12-18: issue #6, tested on an SB0460 by its reporter): the DAC (CS4382) comes up powered down (mode register bit 0) with its volume at
  * minimum and the rear jacks muted, and stays so until Windows mode is running (ct_winmode.c powers it up once, after
  * the DSP start). Each power switch of the DAC pops slightly and the DSP start hisses through anything else, so the
  * fewer switches the better; before this, boot and reset powered it up, the start down, and up again. Without a
@@ -1396,13 +1396,13 @@ static void i2c_write(struct hw *hw, u32 device, u32 addr, u32 data)
  */
 static bool winmode_quiet_init = true;
 module_param(winmode_quiet_init, bool, 0644);
-MODULE_PARM_DESC(winmode_quiet_init, "SB073x: keep the outputs muted from the card's init until the DSP runs (on)");
+MODULE_PARM_DESC(winmode_quiet_init, "SB073x/SB046x: keep the outputs muted from the card's init until the DSP runs (on)");
 static bool dac_muted;			/* defined with the codec helpers below */
 static u32 dac_mode1;
 
 static bool dac_quiet(struct hw *hw)
 {
-	return hw->model == CTSB073X && winmode_quiet_init;
+	return (hw->model == CTSB073X || hw->model == CTSB046X) && winmode_quiet_init;
 }
 
 static int hw_reset_dac(struct hw *hw)
@@ -2249,10 +2249,34 @@ int ct20k1_codec_write(struct hw *hw, u32 device, u32 reg, u32 data)
 	return codec_write_raw(hw, device, reg, data);
 }
 
+/*
+ * (Codex review 2026-12-19) Windows-mode codec and GPIO access come from several threads: the DSP start, the jack poll
+ * (Auto-Mute), control puts (Mic Boost, Line-In, Rear Override) and resume. One codec write is a multi-step I2C transaction:
+ * whole writes are serialized here. GPIO read-modify-writes go through gpio_rmw() (the indexed register lock over the read
+ * AND the write), so a jack's rear mute and an input select can no longer undo each other's bits.
+ */
+static DEFINE_MUTEX(ct20k1_i2c_mutex);
+
+static int gpio_rmw(struct hw *hw, u32 clear, u32 set)
+{
+	u32 v, want;
+
+	guard(spinlock_irqsave)(&container_of(hw, struct hw20k1, hw)->reg_20k1_lock);
+	outl(GPIO, hw->io_base + 0x0);
+	v = inl(hw->io_base + 0x4);
+	if (v == U32_MAX)
+		return -ENODEV;			/* card gone */
+	want = (v & ~clear) | set;
+	if (want != v)
+		outl(want, hw->io_base + 0x4);
+	return 0;
+}
+
 static int codec_write_raw(struct hw *hw, u32 device, u32 reg, u32 data)
 {
 	int i;
 
+	guard(mutex)(&ct20k1_i2c_mutex);
 	if (i2c_unlock(hw))
 		return -EIO;
 	hw_write_pci(hw, 0xEC, 0x05);			/* i2c status control: write */
@@ -2324,10 +2348,10 @@ void ct20k1_mic_select(struct hw *hw)
 	if (hw->model == CTSB046X) {
 		/* SB046x: use the tested GPIO directions from issue #6; GPIO8 enables the analog ADC, GPIO7 selects mic. */
 		hw_write_20kx_raw(hw, GPIOCTL, 0x01fe);
-		hw_write_20kx_raw(hw, GPIO, (hw_read_20kx(hw, GPIO) & ~0x180u) | 0x180u);
+		gpio_rmw(hw, 0x180u, 0x180u);
 	} else {
 		hw_write_20kx_raw(hw, GPIOCTL, 0x00fe);
-		hw_write_20kx_raw(hw, GPIO, hw_read_20kx(hw, GPIO) | (0x1 << 7));
+		gpio_rmw(hw, 0, 0x1u << 7);
 	}
 	ct20k1_codec_write(hw, 0x001a0080, 0x1c, 0xcf);
 }
@@ -2336,6 +2360,35 @@ void ct20k1_mic_select(struct hw *hw)
  * Mic boost: the ADC's gain register 0x1c (the mic's channel) in 0.5 dB steps, 0xcf = 0 dB. The stock driver uses
  * 0xe7 (+12 dB) and 0xf7 (+20 dB). db = 0..20.
  */
+/*
+ * Line-In (issue #7, 2026-12-18; the ADC part from the SB0460 reporter's patch, the same as the stock driver's
+ * adc_input_select_SBx ADC_LINEIN): the rear combo jack at line level - mic bias off (GPIO7 low, GPIO8 high keeps the ADC on),
+ * WM8775 input AIN2, both channels' gain db (-12..+24 dB, 0 = the stock line level). Off: the right channel's gain back to
+ * 0 dB; the caller then selects the mic (ct20k1_mic_select) and its boost. SB073x/SB046x. Raw writes (frozen driver).
+ */
+void ct20k1_line_in(struct hw *hw, bool on, int db)
+{
+	u32 gain = 0xcf + 2 * clamp(db, -12, 24);
+
+	if (hw->model != CTSB073X && hw->model != CTSB046X)
+		return;
+	if (!on) {
+		ct20k1_codec_write(hw, 0x001a0080, 0x1e, 0xcf);
+		return;
+	}
+	if (hw->model == CTSB046X) {
+		hw_write_20kx_raw(hw, GPIOCTL, 0x01fe);
+		gpio_rmw(hw, 0x180u, 0x100u);
+	} else {
+		hw_write_20kx_raw(hw, GPIOCTL, 0x00fe);
+		gpio_rmw(hw, 0x1u << 7, 0);
+	}
+	ct20k1_codec_write(hw, 0x001a0080, 0x2a, 0x02);
+	ct20k1_codec_write(hw, 0x001a0080, 0x2b, 0x02);
+	ct20k1_codec_write(hw, 0x001a0080, 0x1c, gain);
+	ct20k1_codec_write(hw, 0x001a0080, 0x1e, gain);
+}
+
 void ct20k1_mic_boost(struct hw *hw, unsigned int db)
 {
 	if (hw->model != CTSB073X && hw->model != CTSB046X)	/* the same ADC register on both */
@@ -2355,20 +2408,13 @@ void ct20k1_mic_boost(struct hw *hw, unsigned int db)
 
 void ct20k1_rear_mute(struct hw *hw, bool mute)
 {
-	u32 v, want;
-
 	if (hw->model == CTSB055X) {
 		sb055x_gpio_update(hw, GPIO_REAR_ON, mute ? GPIO_REAR_ON : 0);
 		return;
 	}
 	if (hw->model != CTSB073X && hw->model != CTSB046X)
 		return;
-	v = hw_read_20kx(hw, GPIO);
-	if (v == 0xffffffff)	/* card gone */
-		return;
-	want = mute ? v & ~GPIO_REAR_ON : v | GPIO_REAR_ON;
-	if (want != v)
-		hw_write_20kx_raw(hw, GPIO, want);
+	gpio_rmw(hw, mute ? GPIO_REAR_ON : 0, mute ? 0 : GPIO_REAR_ON);	/* (card gone: -ENODEV, nothing written) */
 }
 
 /*
@@ -2413,7 +2459,6 @@ void ct20k1_dac_mute(struct hw *hw, unsigned int how)
 void ct20k1_codec_reset(struct hw *hw, bool low, unsigned int dac_how)
 {
 	static const u8 mix[] = { 0x06, 0x09, 0x0C, 0x0F };
-	u32 v;
 
 	/* SB046x: the reporter's tested sequence reconfigures only the ADC after the clock switch (issue #6), without
 	 * pulsing GPIO1 or resetting the DAC. Keep the proven full reset below for SB073x. */
@@ -2428,15 +2473,14 @@ void ct20k1_codec_reset(struct hw *hw, bool low, unsigned int dac_how)
 	}
 	if (hw->model != CTSB073X)
 		return;
-	v = hw_read_20kx(hw, GPIO);
-	if (v == 0xffffffff)
-		return;
 	if (low) {
-		hw_write_20kx_raw(hw, GPIO, v & ~2u);
+		if (gpio_rmw(hw, 2u, 0))
+			return;
 		usleep_range(10000, 11000);
 		return;
 	}
-	hw_write_20kx_raw(hw, GPIO, v | 2);
+	if (gpio_rmw(hw, 0, 2u))
+		return;
 	usleep_range(100, 150);
 	ct20k1_codec_write(hw, DAC_DEV, DAC_MODE1, 0x80);	/* + power-down while muted */
 	ct20k1_codec_write(hw, DAC_DEV, 0x02, 0x10);		/* the sound format */

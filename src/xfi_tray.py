@@ -23,11 +23,11 @@ import wave
 import cmath
 import math
 
-from PyQt6.QtCore import QPointF, QProcess, QRectF, QSize, QSocketNotifier, Qt, QTimer
+from PyQt6.QtCore import QPointF, QProcess, QRectF, QSize, QSocketNotifier, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                          QRadialGradient)
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDial, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout,
-                             QMenu, QPushButton, QRadioButton, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QInputDialog, QMessageBox)
+                             QMenu, QPushButton, QRadioButton, QSizePolicy, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QInputDialog, QMessageBox)
 
 CARD = 'XFi'
 CONF = os.path.expanduser('~/.config/xfi-dsp/settings.json')
@@ -158,21 +158,12 @@ def read_jack():
     return None if not m else m.group(1) == 'on'
 
 
-AUTOMUTE_CTL = 'DSP Auto Mute Speakers Playback Switch'	# its row gets the 'Switch to headphone mode' box under it
-FHP_CTL = 'DSP Front Headphones Playback Switch'	# Titanium: the front panel's headphones on/off (GPIO 12)
-REAR_PORT = 'xfi-dsp-output'		# PipeWire port 'Rear Output' (xfi-dsp-output.conf)
+AUTOMUTE_CTL = 'DSP Auto Mute Speakers Playback Switch'	# its row gets the 'Headphones in: switch to Stereo mode' box under it
+# (2026-12-18) PipeWire's port 'Rear Output' sets it, 'Front Headphones' clears it (xfi-dsp-output/-headphones.conf); the
+# driver then plays the speakers despite Auto-Mute (Titanium: front panel off). The tray only shows it.
+REAR_OVR = 'DSP Rear Override Playback Switch'
 REAR_TIP = ('Rear Output is picked in the sound settings: the speakers play while headphones are in{}.\n'
             'Pick Front Headphones (or unplug) and this setting applies again.')
-
-
-def xfi_port():
-    """the X-Fi DSP sink's active PipeWire port, None if there is none"""
-    r = run('pactl', '--format=json', 'list', 'sinks')
-    try:
-        sinks = json.loads(r.stdout) if r and not r.returncode else []
-    except ValueError:
-        return None
-    return next((s.get('active_port') for s in sinks if s.get('name', '').endswith('.xfi-dsp')), None)
 
 
 def cget_bool(name):
@@ -214,7 +205,7 @@ def loaded_mode(ctls):
 # Master is the knob below the tabs, Output sits next to it.
 LAYOUT = [
     ('Master', MASTER_CTL, 'Master Volume', None),
-    ('Output', 'DSP Auto Mute Speakers Playback Switch', 'Mute speakers with headphones in', None),
+    ('Output', 'DSP Auto Mute Speakers Playback Switch', 'Headphones in: mute speakers', None),
     ('Effects', CMSS_CTL, 'CMSS-3D', CMSS_LEVEL),
     ('Effects', CMSS_MODE, 'CMSS-3D mode', None),
     ('Effects', CMSS_TYPE, 'CMSS-3D for', None),
@@ -242,13 +233,13 @@ LAYOUT = [
     ('Voice', VOICE_MON, 'Apply to Mic Monitor', None),
     ('Voice', VOICE_REC, 'Apply to recording', None),
     ('EQ', EQ_CTL, 'Preset', 'DSP EQ Level Playback Volume'),
-    ('Microphone', LEVEL_CTL, 'Mic Level', None),
     ('Microphone', MIC_JACK, 'Mic jack', None),			# Titanium: rear, front-panel mic, or Auto
+    ('Microphone', LEVEL_CTL, 'Mic Level', None),
     ('Microphone', ANALOG_IN, 'Analog input', None),
     ('Microphone', BOOST_CTL, 'Mic Boost', None),
     ('Microphone', BOOST_SW, 'Mic Boost', None),
     ('Microphone', WUH_LEVEL, 'What U Hear level', None),
-    ('Microphone', LINE_LEVEL, 'Line-In level', None),	# Titanium: + the 'Hear Line-In' box under it (add_control)
+    ('Microphone', LINE_LEVEL, 'Line-In level', None),	# Titanium, SB073x/SB046x: + the 'Line-In Monitor' box under it (add_control)
     ('Microphone', 'DSP Mic Monitor Playback Switch', 'Mic Monitor', MON_LEVEL),
     ('Microphone', 'DSP EAX Playback Volume', 'EAX', None),
     ('Microphone', 'DSP Mic Environment Playback Volume', 'Mic FX', None),
@@ -276,7 +267,53 @@ XFI = dict(accent='#8cc8de', accent_lo='#3d7ea3', accent_mid='#6fb3cf', fill_hi=
            groove='#0d141e', groove_edge='#2a3d55', panel_a='#18222f', panel_b='#141d29', panel_c='#111925', win_a='#0e141d',
            win_b='#131b26', tab_a='#18222f', tab_b='#151e2a', tab_on_a='#2b587a', tab_on_b='#224763', tab_text='#a7b9cb',
            pill='#1b2737', pill_edge='#2f4458', menu='#18222f', knob_a='#f2f5f8', knob_b='#b3bec9', knob_c='#66737f',
-           knob_edge='#c3d4e2', led='#55d68c', amber='#e2ae55', coral='#d96a5f', meter='#5fb3cf', close_hover='#b3433a')
+           knob_edge='#c3d4e2', led='#55d68c', amber='#e2ae55', coral='#d96a5f', meter='#5fb3cf', close_hover='#b3433a',
+           knob_rim='#1c2a3c', line='#3a5068', toggle_off='#121b27', toggle_off_edge='#3a5068', on_text='#ffffff',
+           peak='#e8eef4', word_top='#ffffff', flat='')
+# (2026-12-18, user: 'a skin named Claude, completely your style') warm instead of cool: charcoal surfaces, cream text, one clay
+# accent, sage for 'running'; flat - no gloss, no glow, solid fills; sentence-case headings (STYLE_CLAUDE). Same layout.
+CLAUDE = dict(accent='#d97757', accent_lo='#c4633f', accent_mid='#d97757', fill_hi='#e08a6a', text='#f0eee6', label='#c2c0b6',
+              muted='#9c9a92', dim='#5f5e5a', edge='#34332f', ctl='#2b2a27', ctl_edge='#403f3a', hover='#56544e',
+              track='#3a3935', groove='#3a3935', groove_edge='#3a3935', panel_a='#262624', panel_b='#262624',
+              panel_c='#262624', win_a='#1f1e1d', win_b='#1f1e1d', tab_a='#1f1e1d', tab_b='#1f1e1d', tab_on_a='#33312d',
+              tab_on_b='#33312d', tab_text='#b5b3aa', pill='#33312d', pill_edge='#33312d', menu='#2b2a27', knob_a='#f0eee6',
+              knob_b='#f0eee6', knob_c='#d8d5ca', knob_edge='#f0eee6', led='#8fbf8a', amber='#e3a857', coral='#e5534b',
+              meter='#c9c5b8', close_hover='#c4633f', knob_rim='#403f3a', line='#56544e', toggle_off='#3a3935',
+              toggle_off_edge='#3a3935', on_text='#f0eee6', peak='#f0eee6', word_top='#f0eee6', flat='1',
+              # layout options (skin_opt; absent = the X-Fi / system layout): no page heading under the chosen tab, CMSS-3D's
+              # slider as a normal row (name left, value box right), rows of the
+              # unused recording sources hidden instead of dimmed, mode names without the short code, named Test buttons
+              no_page_titles='1', cmss_row='1', hide_unused='1', short_modes='1', test_names='1',
+              # studio: its own arrangement - effects as a two-column grid of tiles with a line on what each does, and a
+              # 'Listening' column at the right (a ring dial for the master volume, the mode as two buttons, the output
+              # switches, slim channel bars) instead of the bottom row; serif headings (STYLE_CLAUDE)
+              studio='1')
+# what each effect does, one plain line (the studio skin's tiles)
+EFFECT_NOTES = {CMSS_CTL: 'Places the sound around you instead of inside your head.',
+                'DSP Crystalizer Playback Switch': 'Brings back the detail and punch that compression flattened.',
+                'DSP SVM Playback Switch': 'Evens out loud and quiet moments, so you can hear both.',
+                'DSP Bass Boost Playback Switch': 'Adds weight below the cutoff.',
+                BR_CTL: "Moves the speakers' bass to the subwoofer."}
+# Codex: an instrument-style console. Graphite, phosphor green, and numerical readouts.
+# The output strip stays visible beside every page; the master is a fader, not a rotary knob.
+CODEX = dict(accent='#b6e585', accent_lo='#7fb64e', accent_mid='#9ace69', fill_hi='#b6e585',
+             text='#e0e8e2', label='#b5c6bb', muted='#8c9e94', dim='#617269', edge='#303d36',
+             ctl='#202b26', ctl_edge='#3d4d44', hover='#52695a', track='#32463a',
+             groove='#111b16', groove_edge='#3a5042', panel_a='#18211c', panel_b='#18211c',
+             panel_c='#18211c', win_a='#101713', win_b='#101713',
+             tab_a='#18211c', tab_b='#18211c', tab_on_a='#26382b', tab_on_b='#26382b',
+             tab_text='#a9bab0', pill='#141d18', pill_edge='#34493a', menu='#202b26',
+             knob_a='#dfefdd', knob_b='#d0e0cb', knob_c='#9ab297', knob_edge='#b6e585',
+             led='#9cdb73', amber='#e5b765', coral='#ef8076', meter='#a2d975',
+             close_hover='#633d36', knob_rim='#34493a', line='#415a49', toggle_off='#29372f',
+             toggle_off_edge='#45584b', on_text='#b6e585', peak='#e5f2df', word_top='#e0e8e2', flat='1',
+             console='1', cmss_row='1', short_modes='1', test_names='1',
+             enum_buttons='1', mode_buttons='1')
+SKINS = {'xfi': dict(XFI, mode_buttons='1', enum_buttons='1'), 'claude': dict(CLAUDE, enum_buttons='1'), 'codex': CODEX}
+# settings.json "theme"; no "theme" = the desktop's colours. X-Fi: the mode as joined buttons; X-Fi + Claude: also the short
+# CMSS-3D choices (2026-12-19)
+SEG_ENUMS = (CMSS_TYPE, CMSS_MODE)	# two-choice menus shown as joined buttons (enum_buttons; System colors too)
+SKIN_NAMES = (('system', 'System colors'), ('xfi', 'X-Fi'), ('claude', 'Claude'), ('codex', 'Codex'))
 
 
 def xc(role, alpha=None):
@@ -314,6 +351,14 @@ QPushButton[tab="true"] { color: @tab_text@; font-weight: bold; text-align: left
 QPushButton[tab="true"]:hover { border-color: @hover@; }
 QPushButton[tab="true"]:checked { color: #ffffff; border: 1px solid @accent_mid@;
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @tab_on_a@, stop:1 @tab_on_b@); }
+QPushButton#Seg { color: @tab_text@; font-weight: bold; padding: 6px 14px; border: 1px solid @edge@; border-radius: 0px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @tab_a@, stop:1 @tab_b@); }
+QPushButton#Seg[first="true"] { border-top-left-radius: 9px; border-bottom-left-radius: 9px; }
+QPushButton#Seg[last="true"] { border-top-right-radius: 9px; border-bottom-right-radius: 9px; }
+QPushButton#Seg:hover { border-color: @hover@; color: @text@; }
+QPushButton#Seg:checked { color: #ffffff; border: 1px solid @accent_mid@;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @tab_on_a@, stop:1 @tab_on_b@); }
+QPushButton#Seg:disabled { color: @dim@; }
 QCheckBox, QRadioButton { spacing: 9px; }
 QCheckBox::indicator { width: 38px; height: 20px; image: url(@TOFF@); }
 QCheckBox::indicator:checked { image: url(@TON@); }
@@ -368,9 +413,154 @@ QPushButton[tab="true"] { font-weight: bold; text-align: left; padding: 9px 12px
     border: 1px solid palette(mid); border-radius: 8px; background: palette(button); color: palette(button-text); }
 QPushButton[tab="true"]:hover { border-color: palette(highlight); }
 QPushButton[tab="true"]:checked { background: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }
+QPushButton#Seg { font-weight: bold; padding: 6px 14px; border: 1px solid palette(mid); border-radius: 0px; background: palette(button);
+    color: palette(button-text); }
+QPushButton#Seg[first="true"] { border-top-left-radius: 8px; border-bottom-left-radius: 8px; }
+QPushButton#Seg[last="true"] { border-top-right-radius: 8px; border-bottom-right-radius: 8px; }
+QPushButton#Seg:hover { border-color: palette(highlight); }
+QPushButton#Seg:checked { background: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }
 QPushButton#Close { border: none; border-radius: 4px; font-size: 13pt; padding: 0px 8px; background: transparent; }
 QPushButton#Close:hover { color: #ffffff; background: #c4161c; }
 '''
+
+
+STYLE_CLAUDE = '''
+QWidget#Panel { background: @win_a@; border: 1px solid @edge@; }
+QWidget { color: @text@; font-size: 10pt; }
+QPushButton { border: 1px solid @ctl_edge@; border-radius: 8px; padding: 5px 12px; background: @ctl@; color: @text@; }
+QPushButton:hover { background: @tab_on_a@; border-color: @hover@; }
+QPushButton:checked { background: @accent@; border-color: @accent@; color: @win_a@; }
+QPushButton:disabled { color: @dim@; border-color: @edge@; }
+QPushButton#Close { border: none; border-radius: 6px; color: @muted@; font-size: 13pt; padding: 0px 8px; background: transparent; }
+QPushButton#Close:hover { color: @text@; background: @close_hover@; }
+QFrame#Glass { border: 1px solid @edge@; border-radius: 14px; background: @panel_a@; }
+QFrame#Card { border: none; border-radius: 12px; background: @ctl@; }
+QLabel#PageTitle { color: @text@; font-family: "Noto Serif", "Source Serif 4", "DejaVu Serif", serif; font-size: 15pt; }
+QLabel#BoxTitle { color: @text@; font-family: "Noto Serif", "Source Serif 4", "DejaVu Serif", serif; font-size: 13pt; }
+QLabel#KnobTitle { color: @muted@; font-weight: 600; }
+QLabel#TileNote { color: @muted@; font-size: 9pt; }
+QLabel#Caption { color: @muted@; font-size: 8.5pt; letter-spacing: 0.5px; }
+QFrame#Rule { background: @edge@; max-height: 1px; min-height: 1px; border: none; }
+QPushButton#Seg { border: 1px solid @ctl_edge@; border-radius: 0px; padding: 6px 10px; background: transparent; color: @label@; }
+QPushButton#Seg[first="true"] { border-top-left-radius: 9px; border-bottom-left-radius: 9px; }
+QPushButton#Seg[last="true"] { border-top-right-radius: 9px; border-bottom-right-radius: 9px; }
+QPushButton#Seg:hover { background: @ctl@; color: @text@; }
+QPushButton#Seg:checked { background: @accent@; border-color: @accent@; color: @win_a@; font-weight: 600; }
+QPushButton#Seg:disabled { color: @dim@; }
+QLabel#Status, QLabel#Hint { color: @muted@; }
+QLabel#Hint { font-size: 9pt; }
+QLabel#KnobValue { color: @text@; font-weight: 600; font-size: 11pt; }
+QLabel#Value { color: @text@; font-weight: 600; background: @pill@; border: none; border-radius: 7px; padding: 2px 9px; }
+QLabel#Value:disabled { color: @dim@; }
+QCheckBox#CardTitle { font-family: "Noto Serif", "Source Serif 4", "DejaVu Serif", serif; font-size: 12pt; }
+QPushButton[tab="true"] { color: @tab_text@; font-weight: 500; text-align: left; padding: 9px 12px; min-width: 128px;
+    border: none; border-radius: 9px; background: transparent; }
+QPushButton[tab="true"]:hover { background: @ctl@; color: @text@; }
+QPushButton[tab="true"]:checked { color: @text@; background: @tab_on_a@; border-left: 3px solid @accent@;
+    border-top-left-radius: 3px; border-bottom-left-radius: 3px; }
+QCheckBox, QRadioButton { spacing: 9px; }
+QCheckBox::indicator { width: 38px; height: 20px; image: url(@TOFF@); }
+QCheckBox::indicator:checked { image: url(@TON@); }
+QCheckBox::indicator:disabled { image: url(@TOFFD@); }
+QCheckBox::indicator:checked:disabled { image: url(@TOND@); }
+QRadioButton::indicator { width: 12px; height: 12px; border: 2px solid @hover@; border-radius: 8px; background: transparent; }
+QRadioButton::indicator:checked { border: 2px solid @accent@;
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5, stop:0 @accent@, stop:0.55 @accent@, stop:0.6 transparent); }
+QCheckBox:disabled, QLabel:disabled, QRadioButton:disabled { color: @dim@; }
+QSlider:horizontal { min-height: 20px; }
+QSlider:vertical { min-width: 20px; }
+QSlider::groove:horizontal { height: 4px; border-radius: 2px; background: @groove@; }
+QSlider::sub-page:horizontal { border-radius: 2px; background: @accent@; }
+QSlider::sub-page:horizontal:disabled { background: @hover@; }
+QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; background: @knob_a@; }
+QSlider::handle:horizontal:disabled { background: @hover@; }
+QSlider::groove:vertical { width: 4px; border-radius: 2px; background: @groove@; }
+QSlider::add-page:vertical { border-radius: 2px; background: @accent@; }
+QSlider::add-page:vertical:disabled { background: @hover@; }
+QSlider::handle:vertical { width: 14px; height: 14px; margin: 0 -5px; border-radius: 7px; background: @knob_a@; }
+QSlider::handle:vertical:disabled { background: @hover@; }
+QComboBox { border: 1px solid @ctl_edge@; border-radius: 8px; padding: 4px 9px; background: @ctl@; color: @text@; min-width: 150px; }
+QComboBox:hover { border-color: @hover@; }
+QComboBox:disabled { color: @dim@; border-color: @edge@; }
+QComboBox::drop-down { border: none; width: 22px; }
+QComboBox::down-arrow { image: url(@ARROW@); width: 10px; height: 6px; }
+QComboBox QAbstractItemView { background: @menu@; color: @text@; selection-background-color: @tab_on_a@; border: 1px solid @ctl_edge@;
+    outline: none; }
+QToolTip { background: @menu@; color: @text@; border: 1px solid @ctl_edge@; border-radius: 6px; padding: 4px; }
+'''
+STYLE_CODEX = """
+QWidget#Panel { background: @win_a@; border: 1px solid @edge@; }
+QWidget { color: @text@; font-size: 10pt; }
+QFrame#Glass { background: @panel_a@; border: 1px solid @edge@; border-radius: 7px; }
+QFrame#Card { background: @ctl@; border: 1px solid @edge@; border-radius: 5px; }
+QLabel#PageTitle { font-size: 17pt; font-weight: 600; color: @text@; }
+QLabel#BoxTitle { font-size: 10pt; font-weight: 600; color: @label@; }
+QLabel#Hint, QLabel#Status { color: @muted@; font-size: 9pt; }
+QLabel#Value { background: @pill@; border: 1px solid @pill_edge@; border-radius: 3px;
+    font-family: monospace; font-size: 9pt; color: @accent@; padding: 3px 6px; }
+QLabel#MasterReadout { font-size: 26pt; font-weight: 600; font-family: monospace; color: @accent@; }
+QLabel#KnobTitle { color: @label@; font-weight: 600; }
+QLabel#KnobValue { color: @accent@; font-family: monospace; }
+QPushButton, QComboBox { background: @ctl@; border: 1px solid @ctl_edge@; border-radius: 4px;
+    padding: 5px 9px; color: @text@; }
+QPushButton:hover, QComboBox:hover { border-color: @accent_lo@; background: @tab_on_a@; }
+QPushButton:checked { background: @tab_on_a@; color: @accent@; border-color: @accent_lo@; }
+QPushButton:disabled, QComboBox:disabled { color: @dim@; border-color: @edge@; }
+QPushButton#Close { border: none; background: transparent; color: @muted@; font-size: 14pt; padding: 3px 8px; }
+QPushButton#Close:hover { background: @close_hover@; color: @text@; }
+QPushButton[tab="true"] { color: @tab_text@; background: @panel_a@; padding: 9px 12px;
+    border: 1px solid @edge@; border-radius: 4px; font-weight: 500; }
+QPushButton[tab="true"]:hover { background: @ctl@; color: @text@; border-color: @hover@; }
+QPushButton[tab="true"]:checked { color: @accent@; background: @tab_on_a@;
+    border: 1px solid @accent_lo@; border-bottom: 3px solid @accent@; padding-bottom: 7px; }
+QPushButton#Seg { background: @groove@; color: @label@; border: 1px solid @ctl_edge@;
+    border-radius: 0; padding: 5px 10px; }
+QPushButton#Seg[first="true"] { border-top-left-radius: 4px; border-bottom-left-radius: 4px; }
+QPushButton#Seg[last="true"] { border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
+QPushButton#Seg:hover { background: @ctl@; color: @text@; }
+QPushButton#Seg:checked { background: @tab_on_a@; border-color: @accent_lo@; color: @accent@; font-weight: 600; }
+QPushButton#Seg:disabled { color: @dim@; border-color: @edge@; }
+QCheckBox#CardTitle { font-size: 11pt; font-weight: 600; }
+QCheckBox, QRadioButton { spacing: 8px; }
+QCheckBox::indicator { width: 38px; height: 20px; image: url(@TOFF@); }
+QCheckBox::indicator:checked { image: url(@TON@); }
+QCheckBox::indicator:disabled { image: url(@TOFFD@); }
+QCheckBox::indicator:checked:disabled { image: url(@TOND@); }
+QRadioButton::indicator { width: 12px; height: 12px; border: 1px solid @hover@; border-radius: 7px; background: @groove@; }
+QRadioButton::indicator:checked { border: 2px solid @accent@; background: @accent_lo@; }
+QCheckBox:disabled, QLabel:disabled, QRadioButton:disabled { color: @dim@; }
+QSlider:horizontal { min-height: 24px; }
+QSlider:vertical { min-width: 22px; }
+QSlider::groove:horizontal { height: 6px; border-radius: 2px; background: @groove@; border: 1px solid @edge@; }
+QSlider::sub-page:horizontal { background: @accent_lo@; border-radius: 2px; }
+QSlider::handle:horizontal { width: 11px; margin: -6px 0; border: 1px solid @accent@;
+    border-radius: 2px; background: @knob_a@; }
+QSlider::groove:vertical { width: 6px; background: @groove@; border: 1px solid @edge@; border-radius: 2px; }
+QSlider::add-page:vertical { background: @accent_lo@; border-radius: 2px; }
+QSlider::handle:vertical { height: 11px; margin: 0 -6px; border-radius: 2px; background: @knob_a@; border: 1px solid @accent@; }
+QSlider::handle:disabled { background: @dim@; border-color: @dim@; }
+QSlider::sub-page:horizontal:disabled, QSlider::add-page:vertical:disabled { background: @hover@; }
+QSlider#MasterFader { min-height: 34px; }
+QSlider#MasterFader::groove:horizontal { height: 10px; }
+QSlider#MasterFader::handle:horizontal { width: 15px; margin: -8px 0; }
+QComboBox { min-width: 110px; padding-right: 22px; }
+QComboBox::drop-down { border: none; width: 22px; }
+QComboBox::down-arrow { image: url(@ARROW@); width: 10px; height: 6px; }
+QComboBox QAbstractItemView { background: @menu@; color: @text@; selection-background-color: @tab_on_a@;
+    selection-color: @accent@; border: 1px solid @ctl_edge@; outline: none; }
+QToolTip { background: @menu@; color: @text@; border: 1px solid @ctl_edge@; padding: 5px; }
+"""
+STYLES = {'xfi': STYLE, 'claude': STYLE_CLAUDE, 'codex': STYLE_CODEX}
+
+
+def skin_opt(key):
+    """a skin's layout option (CLAUDE's no_page_titles, cmss_row, ...): only in that skin, never with the system colours"""
+    return bool(XFI.get(key)) and not getattr(QApplication.instance(), 'xfi_system', False)
+
+
+def title(text):
+    """a page / box heading: capitals in the X-Fi look and the system colours, as written in a flat skin (Claude)"""
+    return text if XFI.get('flat') and not getattr(QApplication.instance(), 'xfi_system', False) else text.upper()
 
 
 class Knob(QDial):
@@ -392,26 +582,155 @@ class Knob(QDial):
         # the ring: dim track, lit part up to the level (270 degrees, from bottom left round to bottom right)
         pal = self.palette()
         track, lit = (pal.mid().color(), pal.highlight().color()) if self.system else (xc('track'), xc('fill_hi'))
+        if XFI['flat'] and not self.system:
+            lit = xc('accent')
         p.setPen(QPen(track, 5, cap=Qt.PenCapStyle.RoundCap))
         p.drawArc(r, -45 * 16, 270 * 16)
         p.setPen(QPen(lit if self.isEnabled() else track, 5, cap=Qt.PenCapStyle.RoundCap))
         p.drawArc(r, 225 * 16, -int(270 * f) * 16)
-        # the metal cap
         k = r.adjusted(9, 9, -9, -9)
+        a = math.radians(225 - 270 * f)
+        if XFI['flat'] and not self.system:	# Claude: a plain disc and a short pointer line
+            p.setPen(QPen(xc('knob_rim'), 1))
+            p.setBrush(xc('ctl'))
+            p.drawEllipse(k)
+            d0, d1 = k.width() / 2 - 16, k.width() / 2 - 6
+            p.setPen(QPen(xc('accent') if self.isEnabled() else xc('dim'), 3, cap=Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(c.x() + d0 * math.cos(a), c.y() - d0 * math.sin(a)),
+                       QPointF(c.x() + d1 * math.cos(a), c.y() - d1 * math.sin(a)))
+            p.end()
+            return
+        # the metal cap
         g = QRadialGradient(QPointF(k.left() + k.width() * 0.35, k.top() + k.height() * 0.3), k.width() * 0.8)
         g.setColorAt(0, xc('knob_a'))
         g.setColorAt(0.55, xc('knob_b'))
         g.setColorAt(1, xc('knob_c'))
-        p.setPen(QPen(QColor('#1c2a3c'), 1.5))
+        p.setPen(QPen(xc('knob_rim'), 1.5))
         p.setBrush(g)
         p.drawEllipse(k)
         # the pointer dot
-        a = math.radians(225 - 270 * f)
         d = k.width() / 2 - 9
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(pal.highlight().color() if self.system else xc('accent_lo'))
         p.drawEllipse(QPointF(c.x() + d * math.cos(a), c.y() - d * math.sin(a)), 4, 4)
         p.end()
+
+
+class RingDial(QDial):
+    """the studio skin's master volume: a broad ring, the level as a clay arc, the number large in the middle (drag, wheel
+    and keys as on any dial). text(value) gives what it shows"""
+    def __init__(self, text):
+        super().__init__()
+        self.text = text
+        self.setFixedSize(168, 168)
+        self.setNotchesVisible(False)
+        self.setWrapping(False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(10, 10, -10, -10)
+        span = self.maximum() - self.minimum()
+        f = (self.value() - self.minimum()) / span if span else 0
+        p.setPen(QPen(xc('track'), 10, cap=Qt.PenCapStyle.RoundCap))
+        p.drawArc(r, -45 * 16, 270 * 16)
+        if f > 0:
+            p.setPen(QPen(xc('accent') if self.isEnabled() else xc('dim'), 10, cap=Qt.PenCapStyle.RoundCap))
+            p.drawArc(r, 225 * 16, -int(270 * f) * 16)
+        num = QFont('Noto Serif')
+        num.setStyleHint(QFont.StyleHint.Serif)
+        num.setPointSizeF(30)
+        p.setFont(num)
+        p.setPen(xc('text'))
+        t = self.text(self.value()).replace('%', '').strip()
+        p.drawText(QRectF(r.left(), r.center().y() - 30, r.width(), 44), Qt.AlignmentFlag.AlignCenter, t)
+        cap = QFont(self.font())
+        cap.setPointSizeF(8.5)
+        cap.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.0)
+        p.setFont(cap)
+        p.setPen(xc('muted'))
+        p.drawText(QRectF(r.left(), r.center().y() + 14, r.width(), 18), Qt.AlignmentFlag.AlignCenter,
+                   'percent' if '%' in self.text(self.value()) else '')
+        p.end()
+
+
+class ModeSegments(QWidget):
+    """the installed modes as joined buttons (studio skin) with the combo box's few calls the panel uses: findData,
+    currentIndex, setCurrentIndex. A click asks for the switch (pick); the panel moves the selection when the mode runs"""
+    def __init__(self, modes, current, pick):
+        super().__init__()
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        self.data, self.btns = [], []
+        names = {'hp': 'Stereo', 'ent51': '5.1 speakers'}	# (hp = headphones or stereo speakers: CMSS-3D for picks; user 2026-12-19)
+        for i, (m, d) in enumerate(modes):
+            b = QPushButton(names.get(m, d))
+            b.setObjectName('Seg')
+            b.setCheckable(True)
+            b.setProperty('first', i == 0)
+            b.setProperty('last', i == len(modes) - 1)
+            b.setToolTip(f'{d} (mode {m}): about 10 s without sound; the next boot starts it too')
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _, m=m: (self.setCurrentIndex(self.findData(current())), pick(m)))
+            h.addWidget(b, 1)
+            self.data.append(m)
+            self.btns.append(b)
+        self.setCurrentIndex(self.findData(current()))
+
+    def findData(self, m):
+        return self.data.index(m) if m in self.data else -1
+
+    def currentIndex(self):
+        return next((i for i, b in enumerate(self.btns) if b.isChecked()), -1)
+
+    def setCurrentIndex(self, i):
+        for k, b in enumerate(self.btns):
+            b.setChecked(k == i)
+
+
+class EnumSegments(QWidget):
+    """a short choice control (CMSS-3D for: Headphones | Speakers, CMSS-3D mode: Xpand | Surround) as joined buttons, with the
+    combo box's calls the panel uses: currentIndex, setCurrentIndex and currentIndexChanged (blockSignals blocks it too)"""
+    currentIndexChanged = pyqtSignal(int)
+
+    def __init__(self, items, order=None):
+        super().__init__()
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        self.btns = []
+        self.cur = -1
+        self.order = list(range(len(items))) if order is None else order
+        for i, index in enumerate(self.order):
+            item = items[index]
+            b = QPushButton(item)
+            b.setObjectName('Seg')
+            b.setCheckable(True)
+            b.setProperty('first', i == 0)
+            b.setProperty('last', i == len(items) - 1)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setMinimumWidth(b.fontMetrics().horizontalAdvance(item) + 40)
+            b.clicked.connect(lambda _, index=index: self.pick(index))
+            h.addWidget(b)
+            self.btns.append(b)
+
+    def pick(self, i):
+        # (bug 2026-12-19, user: 'Headphones' did nothing in hp) Qt checks the clicked button BEFORE this runs, so the
+        # buttons can't tell what was selected: compare with the index kept here
+        changed = i != self.cur
+        self.setCurrentIndex(i)
+        if changed:
+            self.currentIndexChanged.emit(i)
+
+    def currentIndex(self):
+        return self.cur
+
+    def setCurrentIndex(self, i):
+        self.cur = i
+        for k, b in zip(self.order, self.btns):
+            b.setChecked(k == i)
 
 
 def cache_file(name):
@@ -592,15 +911,21 @@ class Wordmark(QWidget):
         system = self.panel.system
         pal = self.palette()
         path = QPainterPath()
-        path.addText(QPointF(4, 26), self.word, 'X-Fi')
+        word = self.word
+        if skin_opt('studio'):			# the Claude skin's serif italic (Codex keeps the sans)
+            word = QFont('Noto Serif')
+            word.setStyleHint(QFont.StyleHint.Serif)
+            word.setPointSizeF(17)
+            word.setItalic(True)
+        path.addText(QPointF(4, 26), word, 'X-Fi')
         hi = pal.highlight().color() if system else xc('accent')
-        if not system:				# a faint glow, as the old look's, much softer
+        if not system and not XFI['flat']:	# a faint glow, as the old look's, much softer
             for w, a in ((6, 12), (3, 24)):
                 p.setPen(QPen(xc('fill_hi', a), w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 p.drawPath(path)
         g = QLinearGradient(QPointF(0, 8), QPointF(0, 28))
-        g.setColorAt(0, pal.text().color() if system else QColor('#ffffff'))
-        g.setColorAt(1, hi)
+        g.setColorAt(0, pal.text().color() if system else xc('word_top'))
+        g.setColorAt(1, hi if system or not XFI['flat'] else xc('word_top'))
         p.fillPath(path, g)
         p.setFont(self.small)
         muted = QColor(pal.text().color()) if system else xc('muted')
@@ -696,6 +1021,33 @@ class MeterBank(QWidget):
         f.setPointSizeF(7.5)
         f.setBold(True)
         p.setFont(f)
+        if XFI['flat'] and not system:		# flat skin: one rounded bar per channel, warm colours only near the top
+            n_ = max(1, len(self.names))
+            pitch = (self.width() - 10) / n_	# (the studio column stretches the meter: bars follow its width)
+            bw = max(8.0, min(18.0, pitch * 0.5))
+            for i, n in enumerate(self.names):
+                x = 5 + i * pitch + (pitch - bw) / 2 - 1
+                bar = QRectF(x + 1, 2, bw, h - 2)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(xc('track'))
+                p.drawRoundedRect(bar, bw / 2, bw / 2)
+                frac = max(0.0, min(1.0, (self.level[i] + self.RANGE) / self.RANGE))
+                if frac > 0:
+                    g = QLinearGradient(QPointF(0, bar.bottom()), QPointF(0, bar.top()))
+                    g.setColorAt(0, xc('meter'))
+                    g.setColorAt(0.78, xc('meter'))
+                    g.setColorAt(0.9, xc('amber'))
+                    g.setColorAt(1, xc('coral'))
+                    p.setBrush(g)
+                    p.drawRoundedRect(QRectF(bar.left(), bar.bottom() - bar.height() * frac, bw, bar.height() * frac), bw / 2, bw / 2)
+                if self.peak[i] > -self.RANGE:
+                    pk = max(0.0, min(1.0, (self.peak[i] + self.RANGE) / self.RANGE))
+                    p.setBrush(xc('accent'))
+                    p.drawRoundedRect(QRectF(bar.left(), bar.bottom() - bar.height() * pk - 1, bw, 2.5), 1, 1)
+                p.setPen(xc('muted'))
+                p.drawText(QRectF(bar.center().x() - pitch / 2, h + 3, pitch, 13), Qt.AlignmentFlag.AlignCenter, n)
+            p.end()
+            return
         for i, n in enumerate(self.names):
             x = 5 + i * 19
             lit = max(0, min(self.SEGS, round((self.level[i] + self.RANGE) / self.RANGE * self.SEGS)))
@@ -707,10 +1059,56 @@ class MeterBank(QWidget):
                 p.drawRoundedRect(QRectF(x, h - (k + 1) * sh + 1, 10, sh - 2), 1.5, 1.5)
             if self.peak[i] > -self.RANGE:
                 k = max(0, min(self.SEGS - 1, round((self.peak[i] + self.RANGE) / self.RANGE * self.SEGS) - 1))
-                p.setBrush(self.palette().text().color() if system else QColor('#e8eef4'))
+                p.setBrush(self.palette().text().color() if system else xc('peak'))
                 p.drawRect(QRectF(x, h - (k + 1) * sh + 1, 10, 2))
             p.setPen(self.palette().text().color() if system else xc('muted'))
             p.drawText(QRectF(x - 9, h + 3, 28, 13), Qt.AlignmentFlag.AlignCenter, n)
+        p.end()
+
+
+class ConsoleMeters(MeterBank):
+    """Horizontal dBFS meters with an explicit scale and per-channel peak markers."""
+    def __init__(self, panel, names):
+        super().__init__(panel, names)
+        self.setMinimumSize(250, 30 + 18 * len(names))
+        self.setMaximumSize(16777215, 30 + 18 * len(names))
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        f = QFont(self.font())
+        f.setFamily('monospace')
+        f.setPointSizeF(8)
+        p.setFont(f)
+        x, right = 35, self.width() - 14
+        length = right - x
+        # Same -54..0 dBFS range as the original meter, with ticks to make levels readable.
+        pos = lambda db: x + length * max(0.0, min(1.0, (db + self.RANGE) / self.RANGE))
+        p.setPen(xc('muted'))
+        for db in (-54, -36, -18, 0):
+            label = str(db)
+            w = p.fontMetrics().horizontalAdvance(label)
+            p.drawText(QPointF(pos(db) - w / 2, 12), label)
+        p.setPen(QPen(xc('edge'), 1))
+        for db in (-54, -36, -18, 0):
+            p.drawLine(QPointF(pos(db), 18), QPointF(pos(db), self.height() - 5))
+        for i, name in enumerate(self.names):
+            y = 24 + i * 18
+            p.setPen(xc('label'))
+            p.drawText(QPointF(1, y + 10), name)
+            p.setPen(Qt.PenStyle.NoPen)
+            count = 27
+            step = length / count
+            for k in range(count):
+                db = -self.RANGE + (k + 1) * self.RANGE / count
+                col = xc('coral' if db >= -3 else 'amber' if db >= -12 else 'meter')
+                if self.level[i] < db:
+                    col.setAlpha(32)
+                p.setBrush(col)
+                p.drawRect(QRectF(x + k * step, y, max(1, step - 2), 11))
+            if self.peak[i] > -self.RANGE:
+                p.setBrush(xc('peak'))
+                p.drawRect(QRectF(min(right - 2, pos(self.peak[i])), y - 1, 2, 13))
         p.end()
 
 
@@ -931,6 +1329,35 @@ def xfi_sink(channels=False):
     return (None, 0) if channels else None
 
 
+def kde_port_nudge():
+    """(2026-12-18) KDE's sound applet re-reads a sink's ports only on a sink event. A jack change while Rear Output stays the
+    active port (picked by hand) sends only a card event, and after the replug KDE showed Rear Output although Front Headphones
+    played, until the next replug (log analysis/modeswitch/kde_ports_20261218_204639.log; pavucontrol was right). Same-value
+    writes send no event: the volume 1 % down and back to the exact old values = two sink events, nothing audible."""
+    r = run('pactl', '--format=json', 'list', 'sinks')
+    try:
+        s = next((x for x in json.loads(r.stdout) if x.get('name', '').endswith('.xfi-dsp')), None) if r and not r.returncode else None
+    except ValueError:
+        return
+    if not s or s.get('active_port') != 'xfi-dsp-output':
+        return
+    vals = [str(c.get('value')) for c in (s.get('volume') or {}).values() if isinstance(c, dict) and 'value' in c]
+    if not vals:
+        return
+    run('pactl', 'set-sink-volume', s['name'], '-1%')
+    # (Codex review 2026-12-19) put the old volume back only if nothing else changed it meanwhile: every channel exactly
+    # 0 < old - now <= 1 % (655 of 65536) lower, and still on Rear Output - else the user's (or WirePlumber's) change stays
+    r = run('pactl', '--format=json', 'list', 'sinks')
+    try:
+        now = next((x for x in json.loads(r.stdout) if x.get('name') == s['name']), None) if r and not r.returncode else None
+    except ValueError:
+        return
+    cur = [c.get('value') for c in ((now or {}).get('volume') or {}).values() if isinstance(c, dict) and 'value' in c]
+    if (now and now.get('active_port') == 'xfi-dsp-output' and len(cur) == len(vals)
+            and all(isinstance(c, int) and 0 < int(o) - c <= 660 for o, c in zip(vals, cur))):
+        run('pactl', 'set-sink-volume', s['name'], *vals)
+
+
 WM_STATE = '/sys/kernel/xfi_dsp/winmode'	# the driver's own word: idle, loading, running, failed
 STATE_TEXT = {'loading': 'The X-Fi DSP is starting...',
               'failed': 'The X-Fi DSP failed to start (journalctl -b -u xfi-dsp.service, Titanium: -u xfi-ti-dev.service)'}
@@ -958,6 +1385,7 @@ def dsp_state():
         return 'not loaded'		# our driver isn't loaded, e.g. another kernel
 
 
+BASS_SW = 'DSP Bass Boost Playback Switch'
 BASS_LEVEL = 'DSP Bass Boost Level Playback Volume'
 BASS_CUTOFF = 'DSP Bass Boost Cutoff Playback Volume'
 CRYST_LEVEL = 'DSP Crystalizer Level Playback Volume'	# 0..100 = Creative's steps, 101..150 ours (hp recipe; ent51: 0..100)
@@ -1259,9 +1687,9 @@ def heli_angle(t):
 CH_TEST_S = 2.0		# s of noise per channel test
 
 
-def channel_noise(path, lanes, lane, lfe):
+def channel_noise(path, lanes, lane, lfe, paired_lane=None):
     """CH_TEST_S of pink noise at -20 dBFS RMS on one lane of a lanes-channel WAV, faded in/out (no clicks); the LFE lane
-    gets it below ~120 Hz, as speaker setups test a subwoofer"""
+    gets it below ~120 Hz, as speaker setups test a subwoofer. A paired lane makes a phantom center at equal power."""
     n = int(48000 * CH_TEST_S)
     rnd = random.Random(7 + lane)
     b0 = b1 = b2 = lp = 0.0
@@ -1277,11 +1705,16 @@ def channel_noise(path, lanes, lane, lfe):
             v = lp
         x.append(v)
     k = 0.1 * 32767 / (math.sqrt(sum(v * v for v in x) / n) or 1.0)
+    if paired_lane is not None:
+        k /= math.sqrt(2)	# equal power across the two rear channels
     fade = 960					# 20 ms
     a = array.array('h', bytes(2 * n * lanes))
     for i, v in enumerate(x):
         f = min(1.0, i / fade, (n - 1 - i) / fade)
-        a[i * lanes + lane] = max(-32767, min(32767, int(v * k * f)))
+        sample = max(-32767, min(32767, int(v * k * f)))
+        a[i * lanes + lane] = sample
+        if paired_lane is not None:
+            a[i * lanes + paired_lane] = sample
     w = wave.open(path, 'wb')
     w.setnchannels(lanes)
     w.setsampwidth(2)
@@ -1308,6 +1741,8 @@ class ChannelTest:
         return (getattr(self.panel, 'ch_buttons', None) or {}).get(name)
 
     def start(self, name):
+        if self.panel.test is not None:
+            self.panel.test.stop()
         sink = xfi_sink()
         cmap = OUT_MAP.get(self.panel.mode or '')
         lanes = len(cmap.split(',')) if cmap else 0
@@ -1347,33 +1782,131 @@ class ChannelTest:
             self.label(n)
 
 
+# The eight arrows clockwise from the nose. 7.1 has no rear-center channel:
+# the back arrow uses both rear channels at equal power, not the LFE lane.
+CMSS_DIRECTIONS = (('Front Center', ('front-center',)), ('Front Right', ('front-right',)),
+                   ('Side Right', ('side-right',)), ('Rear Right', ('rear-right',)),
+                   ('Rear Center', ('rear-left', 'rear-right')), ('Rear Left', ('rear-left',)),
+                   ('Side Left', ('side-left',)), ('Front Left', ('front-left',)))
+
+
 class CmssTest(QWidget):
     """the headphone modes' test, as in Creative's console: a head with the eight directions of CMSS-3D (off: only the
     headphones), lit where the helicopter is, and a Test button. The same sound either way: the card makes the difference"""
-    def __init__(self, panel):
+    def __init__(self, panel, compact=False):
         super().__init__()
         self.panel = panel
+        self.compact = compact		# False, True (the bottom bars: 0.62) or a scale (the studio strip)
+        self.k = 0.62 if compact is True else (compact or 1)
         self.proc = None
         self.t0 = None
+        self.target = None
+        self.files = None
+        self.setMouseTracking(True)
+        self.setToolTip('Click an ear for its voice; with CMSS-3D on, click an arrow for directional noise')
         v = QVBoxLayout(self)
-        v.setContentsMargins(16, 0, 0, 0)
-        v.addSpacing(136)		# the picture's place
-        self.btn = QPushButton('Test')
+        v.setContentsMargins(0 if compact else 16, 0, 0, 0)
+        if compact:
+            v.setSpacing(3)
+        v.addSpacing(round(129 * self.k) if compact else 136)		# the picture's place
+        self.idle = 'Test CMSS-3D' if skin_opt('test_names') else 'Test'
+        self.btn = QPushButton(self.idle)
         self.btn.setToolTip('A helicopter flies round you (7.1 sound, 45 s). Switch CMSS-3D while it plays to hear the difference')
         self.btn.clicked.connect(lambda: self.stop() if self.proc else self.start())
         v.addWidget(self.btn)
-        self.setFixedWidth(152)
+        self.setFixedWidth(max(120, round(152 * self.k)) if compact else 152)
         self.tick = QTimer(self, interval=40)
         self.tick.timeout.connect(self.update)
 
+    def cmss_on(self):
+        return bool((self.panel.ctls.get(CMSS_CTL) or {}).get('value'))
+
+    def diagram_origin(self):
+        return (self.width() / 2, 64.5 * self.k, self.k) if self.compact else ((self.width() + 16) / 2, 66, 1)
+
+    def at(self, pos):
+        cx, cy, scale = self.diagram_origin()
+        x, y = (pos.x() - cx) / scale, (pos.y() - cy) / scale
+        for side in (-1, 1):
+            if abs(x - side * 23) <= 9 and abs(y) <= 15:
+                return ('ear', side)
+        if self.cmss_on():
+            for k in range(8):
+                a = math.radians(45 * k)
+                if math.hypot(x - 53 * math.sin(a), y + 53 * math.cos(a)) <= 14:
+                    return ('arrow', k)
+        return None
+
+    def mouseMoveEvent(self, e):
+        target = self.at(e.position())
+        if target:
+            kind, n = target
+            if kind == 'ear':
+                desc = ('Front Left' if n == -1 else 'Front Right') + ' voice'
+            else:
+                desc = CMSS_DIRECTIONS[n][0] + ' noise'
+            self.setToolTip(desc)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.setToolTip('Click an ear for its voice; with CMSS-3D on, click an arrow for directional noise')
+            self.unsetCursor()
+        super().mouseMoveEvent(e)
+
+    def mousePressEvent(self, e):
+        target = self.at(e.position()) if e.button() == Qt.MouseButton.LeftButton else None
+        if target:
+            if self.proc and self.target == target:
+                self.stop()
+            else:
+                self.play_target(target)
+        else:
+            super().mousePressEvent(e)
+
+    def say(self, text):
+        self.btn.setText(text)
+        QTimer.singleShot(3000, lambda: self.btn.setText('Stop' if self.proc else self.idle))
+
+    def play_target(self, target):
+        self.stop()
+        self.panel.chtest.stop()
+        sink, ch = xfi_sink(channels=True)
+        if not sink or ch != 8:
+            self.say('No 7.1 output')
+            return
+        kind, n = target
+        if kind == 'arrow' and not self.cmss_on():
+            return
+        order = HELI_MAP.split(',')
+        if self.files is None:
+            self.files = tempfile.TemporaryDirectory(prefix='xfi-hptest-')
+        f = os.path.join(self.files.name, f'{kind}-{n}.wav')
+        if not os.path.exists(f):
+            if kind == 'ear':
+                name = 'front-left' if n == -1 else 'front-right'
+                snd = spk_sound(name)
+                if snd is None:
+                    self.say('Voices missing')
+                    return
+                samples, rate = snd
+                spk_wav(f, 8, [(order.index(name), samples)], rate)
+            else:
+                lanes = [order.index(name) for name in CMSS_DIRECTIONS[n][1]]
+                channel_noise(f, 8, lanes[0], False, paired_lane=lanes[1] if len(lanes) == 2 else None)
+        self.target = target
+        self.play_file(sink, f)
+
     def start(self):
+        self.stop()
+        self.panel.chtest.stop()
         sink, ch = xfi_sink(channels=True)
         here = os.path.dirname(os.path.realpath(__file__))
         f = next((p for p in (os.path.join(here, HELI), os.path.join(SHARE, HELI)) if os.path.exists(p)), None)
-        if not f or ch != 8:
-            self.btn.setText('Sound file missing' if not f else 'No 7.1 output')
-            QTimer.singleShot(3000, lambda: self.btn.setText('Stop' if self.proc else 'Test'))
+        if not f or not sink or ch != 8:
+            self.say('Sound file missing' if not f else 'No 7.1 output')
             return
+        self.play_file(sink, f)
+
+    def play_file(self, sink, f):
         self.proc = QProcess(self)
         self.proc.finished.connect(self.stop)
         self.proc.errorOccurred.connect(self.stop)
@@ -1387,29 +1920,31 @@ class CmssTest(QWidget):
 
     def stop(self, *_):
         p, self.proc, self.t0 = self.proc, None, None
+        self.target = None
         self.tick.stop()
         if p is not None:
             p.blockSignals(True)
             p.kill()
             p.waitForFinished(500)
             p.deleteLater()
-        self.btn.setText('Test')
+        self.btn.setText(self.idle)
         self.update()
 
     def paintEvent(self, _):
-        sw = self.panel.ctls.get(CMSS_CTL)
-        on = bool(sw and sw['value'])
-        t = None if self.t0 is None else time.monotonic() - self.t0
+        on = self.cmss_on()
+        t = None if self.t0 is None or self.target is not None else time.monotonic() - self.t0
         where = heli_angle(t) if t is not None and 0 <= t <= 45 else None
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         pal = self.palette()
-        line, lit = (pal.mid().color(), pal.highlight().color()) if self.panel.system else (QColor('#3a5068'), xc('accent'))
+        line, lit = (pal.mid().color(), pal.highlight().color()) if self.panel.system else (xc('line'), xc('accent'))
 
         def shade(w):
             """between the dim colour and the lit one"""
             return QColor(*(round(a + (b - a) * w) for a, b in ((line.red(), lit.red()), (line.green(), lit.green()), (line.blue(), lit.blue()))))
-        p.translate((self.width() + 16) / 2, 66)
+        cx, cy, scale = self.diagram_origin()
+        p.translate(cx, cy)
+        p.scale(scale, scale)
         # the head from above, its nose to the front, and the headphones
         p.setPen(QPen(line, 2))
         p.drawPolyline(QPolygonF([QPointF(-4, -19), QPointF(0, -25), QPointF(4, -19)]))
@@ -1418,12 +1953,16 @@ class CmssTest(QWidget):
         side = 0 if where is None or on else math.sin(math.radians(where))	# CMSS-3D off: only left and right
         for s in (-1, 1):
             w = 0.5 if on or where is None else 0.5 + 0.5 * s * side
+            if self.target and self.target[0] == 'ear':
+                w = 1.0 if self.target == ('ear', s) else 0.25
             p.setPen(QPen(shade(w), 1.5))
             p.setBrush(shade(w * 0.8))
             p.drawRoundedRect(QRectF(s * 23 - 4, -10, 8, 20), 4, 4)
         if on:
             for k in range(8):
                 w = 0 if where is None else max(0.0, 1 - abs((where - 45 * k + 180) % 360 - 180) / 45)
+                if self.target == ('arrow', k):
+                    w = 1.0
                 p.save()
                 p.rotate(45 * k)
                 p.setPen(QPen(shade(0.35 + 0.65 * w), 1.5))
@@ -1508,23 +2047,28 @@ class SpeakerTest(QWidget):
     so the card's effects (Bass Redirection, ...) and the Channels tab's levels apply, as for any sound"""
     R = 50			# the speakers' distance from the listener, px
 
-    def __init__(self, panel):
+    def __init__(self, panel, compact=False):
         super().__init__()
         self.panel = panel
+        self.compact = compact		# False, True (the bottom bars: 0.62) or a scale (the studio strip)
+        self.k = 0.62 if compact is True else (compact or 1)
         self.proc = None
         self.t0 = None
         self.spans = []		# [(start, end, speaker)] of what plays, for the lit speaker
         self.made = {}		# file -> its spans (the files are made once per tray run)
         self.dir = None
         v = QVBoxLayout(self)
-        v.setContentsMargins(16, 0, 0, 0)
-        v.addSpacing(136)		# the picture's place
-        self.btn = QPushButton('Test')
+        v.setContentsMargins(0 if compact else 16, 0, 0, 0)
+        if compact:
+            v.setSpacing(3)
+        v.addSpacing(round(129 * self.k) if compact else 136)		# the picture's place
+        self.idle = 'Speaker test' if skin_opt('test_names') else 'Test'
+        self.btn = QPushButton(self.idle)
         self.btn.setToolTip('Each speaker says its name, round the room, then the subwoofer rumbles.\n'
                             'Click a speaker to hear only it')
         self.btn.clicked.connect(lambda: self.stop() if self.proc else self.play([n for n, _, _ in SPK_51]))
         v.addWidget(self.btn)
-        self.setFixedWidth(152)
+        self.setFixedWidth(max(120, round(152 * self.k)) if compact else 152)
         self.setMouseTracking(True)
         self.setToolTip('Click a speaker to hear it')
         self.tick = QTimer(self, interval=40)
@@ -1532,7 +2076,7 @@ class SpeakerTest(QWidget):
 
     def spots(self):
         """each speaker's centre in the widget: [(PipeWire channel, QPointF)]"""
-        cx, cy = (self.width() + 16) / 2, 66
+        cx, cy = (84 if self.compact else (self.width() + 16) / 2), 66
         out = []
         for name, ang, _ in SPK_51:
             if ang is None:
@@ -1544,6 +2088,9 @@ class SpeakerTest(QWidget):
 
     def at(self, pos):
         """the speaker under pos, or None"""
+        if self.compact:  # invert the painter transform, so each miniature speaker stays clickable
+            pos = QPointF((pos.x() - self.width() / 2) / self.k + 84,
+                          (pos.y() - 64.5 * self.k) / self.k + 66)
         name, pt = min(self.spots(), key=lambda s: (s[1] - pos).manhattanLength())
         return name if (pt - pos).manhattanLength() <= 16 else None
 
@@ -1563,10 +2110,11 @@ class SpeakerTest(QWidget):
 
     def say(self, text):
         self.btn.setText(text)
-        QTimer.singleShot(3000, lambda: self.btn.setText('Stop' if self.proc else 'Test'))
+        QTimer.singleShot(3000, lambda: self.btn.setText('Stop' if self.proc else self.idle))
 
     def play(self, names):
         self.stop()
+        self.panel.chtest.stop()
         sink, ch = xfi_sink(channels=True)
         cmap = OUT_MAP.get(self.panel.mode or '')
         order = cmap.split(',') if cmap else []
@@ -1608,7 +2156,7 @@ class SpeakerTest(QWidget):
             p.kill()
             p.waitForFinished(500)
             p.deleteLater()
-        self.btn.setText('Test')
+        self.btn.setText(self.idle)
         self.update()
 
     def lit(self):
@@ -1623,8 +2171,11 @@ class SpeakerTest(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         pal = self.palette()
-        line, lit = (pal.mid().color(), pal.highlight().color()) if self.panel.system else (QColor('#3a5068'), xc('accent'))
-        cx, cy = (self.width() + 16) / 2, 66
+        line, lit = (pal.mid().color(), pal.highlight().color()) if self.panel.system else (xc('line'), xc('accent'))
+        cx, cy = (84 if self.compact else (self.width() + 16) / 2), 66
+        if self.compact:
+            p.translate(self.width() / 2 - 84 * self.k, (64.5 - 66) * self.k)
+            p.scale(self.k, self.k)
         # the listener from above, the nose to the front
         p.setPen(QPen(line, 2))
         p.drawPolyline(QPolygonF([QPointF(cx - 4, cy - 17), QPointF(cx, cy - 23), QPointF(cx + 4, cy - 17)]))
@@ -2175,9 +2726,10 @@ class EqPage(QWidget):
         v = QVBoxLayout(self)
         v.setContentsMargins(4, 0, 4, 0)
         v.setSpacing(8)
-        t = QLabel('EQ')
+        t = QLabel(title('EQ'))
         t.setObjectName('PageTitle')
         v.addWidget(t)
+        t.setVisible(not skin_opt('no_page_titles'))
         top = QHBoxLayout()
         top.addWidget(QLabel('Preset'))
         self.combo = QComboBox()
@@ -2352,7 +2904,7 @@ class Panel(QWidget):
         # theme at the top. self.saved = the running mode's part, chosen when the DSP comes up
         self.conf = self.saved = load_settings()
         self.mode = None
-        self.apply_style(self.conf.get('theme') != 'xfi')		# default: the desktop theme's colours
+        self.apply_style(self.conf.get('theme', 'system'))		# default: the desktop theme's colours
         # no system frame: our own title strip with a close button, dragged to move the window
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.tab = TABS[0]		# the tab shown, kept across rebuilds
@@ -2364,8 +2916,8 @@ class Panel(QWidget):
         self.pw_checked = False
         self.pw_proc = None
         self.notify = None		# the tray's message (Tray sets it): for failures the panel finds on its own
-        self.on_auto_hp = None		# Tray sets it where both hp and ent51 are installed: the 'Switch to headphone mode' box
-        self.rear_override = False	# Tray.port_tick: Rear Output picked with headphones in (Auto-Mute row greyed meanwhile)
+        self.on_auto_hp = None		# Tray sets it where both hp and ent51 are installed: the 'Headphones in: switch to Stereo mode' box
+        self.rear_override = False	# Tray.jack_tick: Rear Output picked with headphones in (a tooltip on the Auto-Mute row)
         self.switching = None		# the mode the tray is switching to (Tray.switch_mode)
         self.on_switch = None		# Tray.switch_mode, for the Mode box
         self.dimmed = False
@@ -2432,30 +2984,40 @@ class Panel(QWidget):
         self.saved[EQ_SETTINGS] = e
         save_settings(self.conf)
 
-    def apply_style(self, system):
-        """the X-Fi look, or the same layout in the desktop theme's colours"""
-        self.system = system
+    def apply_style(self, skin):
+        """a skin (SKINS: 'xfi', 'claude'), or 'system' = the same layout in the desktop theme's colours"""
+        skin = skin if skin in SKINS else 'system'
+        self.skin = skin
+        self.system = system = skin == 'system'
+        QApplication.instance().xfi_system = system	# title() reads it
+        if not system:
+            XFI.clear()
+            XFI.update(SKINS[skin])		# the painted parts read XFI (xc) when they paint
         if system:
             pal = QApplication.palette()
             hl, base, mid = pal.highlight().color(), pal.base().color(), pal.mid().color()
             t = toggle_files(hl.darker(115).name(), hl.lighter(120).name(), hl.lighter(140).name(), base.name(), mid.name())
             css = STYLE_SYSTEM
         else:
-            t = toggle_files(XFI['accent_lo'], XFI['fill_hi'], XFI['knob_edge'], '#121b27', '#3a5068',
-                             XFI['knob_a'], XFI['knob_c'], XFI['knob_edge'])
-            css = STYLE.replace('@ARROW@', arrow_file())
+            if XFI['flat']:			# flat switches: the accent, a plain light knob
+                t = toggle_files(XFI['accent'], XFI['accent'], XFI['accent'], XFI['toggle_off'], XFI['toggle_off_edge'],
+                                 XFI['knob_a'], XFI['knob_a'], XFI['knob_a'])
+            else:
+                t = toggle_files(XFI['accent_lo'], XFI['fill_hi'], XFI['knob_edge'], XFI['toggle_off'], XFI['toggle_off_edge'],
+                                 XFI['knob_a'], XFI['knob_c'], XFI['knob_edge'])
+            css = STYLES[skin].replace('@ARROW@', arrow_file())
             for k, v in XFI.items():
                 css = css.replace(f'@{k}@', v)
         for k, v in (('TOFF', t['off']), ('TON', t['on']), ('TOFFD', t['offd']), ('TOND', t['ond'])):
             css = css.replace(f'@{k}@', v)
         self.setStyleSheet(css)
 
-    def set_theme(self, system):
-        self.apply_style(system)
-        if system:
+    def set_theme(self, skin):
+        self.apply_style(skin)
+        if self.skin == 'system':
             self.conf.pop('theme', None)
         else:
-            self.conf['theme'] = 'xfi'
+            self.conf['theme'] = self.skin
         save_settings(self.conf)
         self.layout_key = None		# rebuild: the knob takes its colours when it is made
         self.refresh()
@@ -2507,6 +3069,12 @@ class Panel(QWidget):
             key = ('ti-' if titanium() else '') + self.mode	# the Titanium's settings apart from the XtremeGamer's
             self.saved = self.conf if self.mode == 'gamehp' else self.conf.setdefault('modes', {}).setdefault(key, {})
             self.convert_tone_entry()
+            # Bass Boost is remembered per mode, but only once it was changed in that mode: before that the mode kept the
+            # last one's (alsactl restore), e.g. ent51's for the speakers on the headphones after the switch (issue #6,
+            # 2026-12-18). A mode without its own setting starts with it off.
+            if BASS_SW in self.ctls and BASS_SW not in self.saved:
+                self.saved[BASS_SW] = False
+                save_settings(self.conf)
             restore(self.ctls, self.saved)
             if BANK_CTL in self.ctls:
                 apply_eq(eq_state(self.saved))	# the driver starts with the recorded preset: the page's EQ on top
@@ -2586,6 +3154,7 @@ class Panel(QWidget):
     def build(self):
         if self.body is not None:
             self.outer.removeWidget(self.body)
+            self.body.hide()  # remove the old skin immediately, before Qt's deferred deletion (Codex)
             self.body.deleteLater()
         self.monitor.stop()
         self.bank = None
@@ -2622,16 +3191,18 @@ class Panel(QWidget):
         th = QHBoxLayout(top)
         th.setContentsMargins(14, 14, 14, 14)
         th.setSpacing(14)
-        tabs = QVBoxLayout()
-        tabs.setSpacing(8)
+        console = skin_opt('console')	# Codex: navigation above the workspace, an output strip beside it
+        bottom_test = not console and not skin_opt('studio')
+        tabs = QHBoxLayout() if console else QVBoxLayout()
+        tabs.setSpacing(6 if console else 8)
         self.stack = QStackedWidget()
-        self.stack.setMinimumWidth(560)		# height: the tallest page decides (the EQ page); wide enough for the cards + CMSS-3D test
+        self.stack.setMinimumWidth(560)		# height: the tallest page decides (the EQ page)
         group = QButtonGroup(self.body)
         shown = None
         for tab in TABS:
             items = [(n, l, lv) for t, n, l, lv in LAYOUT if t == tab and n in self.ctls]
-            if tab == 'Microphone' and SOURCE_CTL in self.ctls:
-                items.append((SOURCE_CTL, None, None))
+            if tab == 'Microphone' and SOURCE_CTL in self.ctls:	# first: the source determines which rows below matter
+                items.insert(0, (SOURCE_CTL, None, None))
             if tab == 'Channels':		# the driver has eight; the mode uses as many as its output has (hp 8, ent51 6)
                 items = items[:len(OUT_MAP.get(self.mode or '', 'left,right').split(','))]
             if not items:
@@ -2646,29 +3217,74 @@ class Panel(QWidget):
                 g.setContentsMargins(4, 0, 4, 0)
                 g.setVerticalSpacing(8)
                 g.setColumnStretch(1, 1)
-                t = QLabel(tab.upper())
-                t.setObjectName('PageTitle')
-                g.addWidget(t, 0, 0, 1, 2)
-                row = 1
+                row = top_row = 0 if skin_opt('no_page_titles') else 1	# the chosen tab already names the page
+                if top_row:
+                    t = QLabel(title(tab))
+                    t.setObjectName('PageTitle')
+                    g.addWidget(t, 0, 0, 1, 2)
                 cg = None			# the card the next controls go into: a new one at each effect's switch
+                cmss_grid = first_grid = None
+                tiles = skin_opt('studio') and tab == 'Effects'	# studio: the cards as a two-column grid
+                tile = 0
+                if tiles:
+                    g.setColumnStretch(0, 1)
+                    g.setColumnStretch(1, 1)
+                    g.setHorizontalSpacing(10)
                 for name, label, level in items:
                     if BESIDE.get(name) in [n for n, _, _ in items]:
                         continue		# its partner's row shows it
                     if cg is None or name in CARD_HEADS:
-                        card, cg = self.card()
-                        g.addWidget(card, row, 0, 1, 2)
-                        row += 1
+                        card, cg = self.card(tile=tiles)
+                        if first_grid is None:
+                            first_grid = cg
+                        if name == CMSS_CTL:
+                            cmss_grid = cg
+                        if tiles:
+                            g.addWidget(card, top_row + tile // 2, tile % 2)
+                            tile += 1
+                            row = top_row + (tile + 1) // 2
+                        else:
+                            g.addWidget(card, row, 0, 1, 2)
+                            row += 1
                         crow = 0
+                    self.tile_ctx = tiles
                     crow = self.add_control(cg, crow, name, label, level)
+                    self.tile_ctx = False
                     w = self.widgets.get(name)
                     if name in CARD_HEADS and isinstance(w, QCheckBox):
                         w.setObjectName('CardTitle')	# the effect's switch is the card's title
-                if tab == 'Effects' and CMSS_CTL in self.ctls and OUT_MAP.get(self.mode) == HELI_MAP:
-                    self.test = CmssTest(self)
-                    g.addWidget(self.test, 1, 2, max(1, row - 1), 1, Qt.AlignmentFlag.AlignTop)
-                elif tab == 'Effects' and len((OUT_MAP.get(self.mode) or '').split(',')) == 6:	# 5.1: the speaker test
-                    self.test = SpeakerTest(self)
-                    g.addWidget(self.test, 1, 2, max(1, row - 1), 1, Qt.AlignmentFlag.AlignTop)
+                if tab == 'Effects' and not bottom_test:
+                    self.test = self.make_audio_test(compact=True if console else 0.8 if tiles else False)
+                if tab == 'Effects' and self.test is not None and tiles:	# studio: the test is a tile of its own
+                    # (2026-12-19) a strip across both columns, not a fifth tile (it left an empty cell beside it):
+                    # the diagram with its button | the heading and what the test does, centred beside it
+                    card, cg2 = self.card(tile=True)
+                    cg2.setColumnMinimumWidth(0, 0)
+                    cg2.setHorizontalSpacing(24)
+                    cg2.addWidget(self.test, 0, 0, 4, 1, Qt.AlignmentFlag.AlignVCenter)
+                    hd = QLabel('Try it')
+                    hd.setObjectName('BoxTitle')
+                    note = QLabel('A helicopter circles you for 45 s. Switch CMSS-3D while it flies to hear the difference. '
+                                  'Click an ear for one side, or with CMSS-3D on an arrow for one direction.'
+                                  if isinstance(self.test, CmssTest) else
+                                  'Each speaker says its name, round the room, then the subwoofer rumbles. '
+                                  'Click a speaker to hear only it.')
+                    note.setObjectName('Hint')
+                    note.setWordWrap(True)
+                    cg2.setRowStretch(0, 1)
+                    cg2.addWidget(hd, 1, 1)
+                    cg2.addWidget(note, 2, 1)
+                    cg2.setRowStretch(3, 1)
+                    row = top_row + (tile + 1) // 2
+                    g.addWidget(card, row, 0, 1, 2)
+                    row += 1
+                elif tab == 'Effects' and self.test is not None and console:
+                    # The mini spatial diagram and test button live in the same card as CMSS-3D.
+                    # No full-page column and no separate test row.
+                    test_grid = cmss_grid if cmss_grid is not None else first_grid
+                    test_grid.addWidget(self.test, 0, 2, test_grid.rowCount(), 1, Qt.AlignmentFlag.AlignVCenter)
+                elif tab == 'Effects' and self.test is not None:
+                    g.addWidget(self.test, top_row, 2, max(1, row - top_row), 1, Qt.AlignmentFlag.AlignTop)
                 if tab == 'Voice':
                     self.voice_pages = {fx: VoiceSliders(self, fx) for fx in VOICE_SLIDERS if voice_control(fx) in self.ctls}
                     for w in self.voice_pages.values():		# in the effect's card, under its controls
@@ -2687,21 +3303,45 @@ class Panel(QWidget):
             b.setProperty('tab', True)
             pal = self.palette()
             b.setIcon(tab_icon(tab, pal.buttonText().color().name() if self.system else XFI['tab_text'],
-                               pal.highlightedText().color().name() if self.system else '#ffffff'))
+                               pal.highlightedText().color().name() if self.system else XFI['on_text']))
             b.setIconSize(QSize(20, 20))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _, i=idx, n=tab: self.pick(i, n))
             group.addButton(b)
-            tabs.addWidget(b)
+            tabs.addWidget(b, 1 if console else 0)
             if tab == self.tab or shown is None:
                 shown = (idx, b)
-        tabs.addStretch()
-        th.addLayout(tabs)
-        th.addWidget(self.stack, 1)
-        v.addWidget(top)
+        if console:
+            v.addLayout(tabs)
+            th.addWidget(self.stack, 1)
+            workspace = QHBoxLayout()
+            workspace.setSpacing(10)
+            workspace.addWidget(top, 1)
+            v.addLayout(workspace)
+        else:
+            tabs.addStretch()
+            th.addLayout(tabs)
+            th.addWidget(self.stack, 1)
         if shown:
             self.stack.setCurrentIndex(shown[0])
             shown[1].setChecked(True)
+        if console:
+            self.build_console_output(workspace)
+            self.adjustSize()
+            if self.isVisible() and self.ctls and not self.dimmed:
+                self.monitor.start()
+            return
+        if skin_opt('studio'):			# the 'Listening' column beside, no bottom row
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            row.addWidget(top, 1)
+            row.addWidget(self.studio_side())
+            v.addLayout(row)
+            self.adjustSize()
+            if self.isVisible() and self.ctls and not self.dimmed:
+                self.monitor.start()
+            return
+        v.addWidget(top)
         # bottom: what is running, and the master knob
         bottom = QHBoxLayout()
         bottom.setSpacing(10)
@@ -2712,7 +3352,7 @@ class Panel(QWidget):
         ih = QVBoxLayout()			# the mode and the output switches; the channel meter to their right
         ih.setSpacing(8)
         io.addLayout(ih, 1)
-        t = QLabel('OUTPUT')
+        t = QLabel(title('Output'))
         t.setObjectName('BoxTitle')
         ih.addWidget(t)
         mode = self.mode or ''
@@ -2720,17 +3360,21 @@ class Panel(QWidget):
         if modes and mode:			# (without installed modes the header's badge shows the mode)
             mh = QHBoxLayout()
             mh.addWidget(QLabel('Mode'))
-            cb = QComboBox()
-            if mode not in [m for m, _ in modes]:
-                cb.addItem(f'{mode}  \u2013  test firmware', mode)	# xfi_test.sh: not an installed one
-            for m, d in modes:
-                cb.addItem(f'{m}  \u2013  {d}', m)
-            cb.setCurrentIndex(cb.findData(mode))
-            cb.setToolTip('Switch the X-Fi to another mode (about 10 s without sound); the next boot starts it too')
-            cb.activated.connect(lambda i, cb=cb: self.pick_mode(cb.itemData(i)))
-            mh.addWidget(cb, 1)
+            if (skin_opt('mode_buttons') or self.system) and mode in [m for m, _ in modes]:	# (X-Fi + System: joined buttons, as the tabs)
+                self.mode_box = ModeSegments(modes, lambda: self.mode, self.pick_mode)
+            else:
+                cb = QComboBox()
+                if mode not in [m for m, _ in modes]:
+                    cb.addItem(f'{mode}  \u2013  test firmware', mode)	# xfi_test.sh: not an installed one
+                for m, d in modes:
+                    cb.addItem(d if skin_opt('short_modes') else f'{m}  \u2013  {d}', m)
+                    cb.setItemData(cb.count() - 1, f'mode {m}', Qt.ItemDataRole.ToolTipRole)
+                cb.setCurrentIndex(cb.findData(mode))
+                cb.setToolTip('Switch the X-Fi to another mode (about 10 s without sound); the next boot starts it too')
+                cb.activated.connect(lambda i, cb=cb: self.pick_mode(cb.itemData(i)))
+                self.mode_box = cb
+            mh.addWidget(self.mode_box, 1)
             ih.addLayout(mh)
-            self.mode_box = cb
         og = QGridLayout()
         og.setColumnStretch(1, 1)
         row = 0
@@ -2739,6 +3383,10 @@ class Panel(QWidget):
                 row = self.add_control(og, row, n, l, lv)
         ih.addLayout(og)
         ih.addStretch()			# (2026-12-01) below the switches: the meter's height left a gap between Mode and them
+        # System and X-Fi: the test stays visible on every tab, beside the output meters.
+        self.test = self.make_audio_test(compact=True)
+        if self.test is not None:
+            io.addWidget(self.test, 0, Qt.AlignmentFlag.AlignVCenter)
         self.bank = MeterBank(self, [CH_SHORT.get(c, '?') for c in OUT_MAP.get(mode, 'left,right').split(',')])
         io.addWidget(self.bank, 0, Qt.AlignmentFlag.AlignBottom)
         bottom.addWidget(info, 1)
@@ -2748,7 +3396,7 @@ class Panel(QWidget):
             kv = QVBoxLayout(knob)
             kv.setContentsMargins(14, 8, 14, 8)
             kv.setSpacing(2)
-            kt = QLabel('MASTER')
+            kt = QLabel(title('Master'))
             kt.setObjectName('KnobTitle')
             kv.addWidget(kt, 0, Qt.AlignmentFlag.AlignHCenter)
             d = Knob(self.system)
@@ -2766,17 +3414,156 @@ class Panel(QWidget):
         if self.isVisible() and self.ctls and not self.dimmed:
             self.monitor.start()		# the meter of this layout (the channel count may have changed)
 
-    def card(self):
-        """a rounded box on a tab page: one effect's switch and its controls (CARD_HEADS)"""
+    def make_audio_test(self, compact=False):
+        if CMSS_CTL in self.ctls and OUT_MAP.get(self.mode) == HELI_MAP:
+            return CmssTest(self, compact=compact)
+        if len((OUT_MAP.get(self.mode) or '').split(',')) == 6:
+            return SpeakerTest(self, compact=compact)
+        return None
+
+    def build_console_output(self, workspace):
+        """Persistent output strip. All controls use the same change/refresh handlers as the other skins."""
+        rail = glass()
+        rail.setMinimumWidth(280)
+        rv = QVBoxLayout(rail)
+        rv.setContentsMargins(16, 16, 16, 16)
+        rv.setSpacing(10)
+        c = self.ctls.get(MASTER_CTL)
+        if c:
+            label = QLabel('MASTER VOLUME')
+            label.setObjectName('BoxTitle')
+            heading = QHBoxLayout()
+            heading.addWidget(label)
+            heading.addStretch()
+            lab = QLabel()
+            lab.setObjectName('MasterReadout')
+            heading.addWidget(lab)
+            rv.addLayout(heading)
+            fader = QSlider(Qt.Orientation.Horizontal)
+            fader.setObjectName('MasterFader')
+            fader.setRange(c['min'], c['max'])
+            fader.setToolTip('DSP master volume')
+            fader.setAccessibleName('Master volume')
+            fader.valueChanged.connect(lambda val, cc=c, l=lab:
+                                       (l.setText(value_text(MASTER_CTL, val, cc)), self.change(MASTER_CTL, val)))
+            rv.addWidget(fader)
+            self.widgets[MASTER_CTL] = fader
+            self.values[MASTER_CTL] = lab
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet('background: ' + XFI['edge'])
+        rv.addWidget(line)
+        label = QLabel('OUTPUT')
+        label.setObjectName('BoxTitle')
+        rv.addWidget(label)
+        mode = self.mode or ''
+        modes = installed_modes()
+        if modes and mode:
+            if skin_opt('mode_buttons') and mode in [m for m, _ in modes]:
+                self.mode_box = ModeSegments(modes, lambda: self.mode, self.pick_mode)
+            else:
+                # Keep arbitrary test firmware available even when its label isn't in the installed mode list.
+                cb = QComboBox()
+                if mode not in [m for m, _ in modes]:
+                    cb.addItem(f'{mode} – test firmware', mode)
+                for m, d in modes:
+                    cb.addItem({'hp': 'Stereo', 'ent51': '5.1 speakers'}.get(m, d), m)
+                    cb.setItemData(cb.count() - 1, f'{d} (mode {m})', Qt.ItemDataRole.ToolTipRole)
+                cb.setCurrentIndex(cb.findData(mode))
+                cb.activated.connect(lambda i, cb=cb: self.pick_mode(cb.itemData(i)))
+                self.mode_box = cb
+            self.mode_box.setAccessibleName('DSP mode')
+            rv.addWidget(self.mode_box)
+        og = QGridLayout()
+        og.setColumnStretch(1, 1)
+        row = 0
+        for t, n, l, lv in LAYOUT:
+            if t == 'Output' and n in self.ctls:
+                row = self.add_control(og, row, n, l, lv)
+        rv.addLayout(og)
+        meter_heading = QLabel('CHANNEL LEVELS  ·  dBFS')
+        meter_heading.setObjectName('BoxTitle')
+        rv.addSpacing(8)
+        rv.addWidget(meter_heading)
+        self.bank = ConsoleMeters(self, [CH_SHORT.get(c, '?') for c in OUT_MAP.get(mode, 'left,right').split(',')])
+        rv.addWidget(self.bank)
+        rv.addStretch(1)
+        workspace.addWidget(rail, 0)
+
+    def studio_side(self):
+        """the studio skin's right column: the master volume as a ring dial, the mode as two buttons, the output switches and
+        the channel bars - the same controls and handlers as the bottom row of the other skins"""
+        side = glass()
+        side.setFixedWidth(292)
+        sv = QVBoxLayout(side)
+        sv.setContentsMargins(18, 16, 18, 16)
+        sv.setSpacing(10)
+        t = QLabel('Listening')
+        t.setObjectName('BoxTitle')
+        sv.addWidget(t)
+        c = self.ctls.get(MASTER_CTL)
+        if c:
+            d = RingDial(lambda v, cc=c: value_text(MASTER_CTL, v, cc))
+            d.setRange(c['min'], c['max'])
+            d.setToolTip('Master volume (drag, scroll or arrow keys)')
+            lab = QLabel()			# (not shown: the dial paints the number; show_values writes here)
+            d.valueChanged.connect(lambda val, n=MASTER_CTL: (d.update(), self.change(n, val)))
+            sv.addWidget(d, 0, Qt.AlignmentFlag.AlignHCenter)
+            self.widgets[MASTER_CTL] = d
+            self.values[MASTER_CTL] = lab
+        mode = self.mode or ''
+        modes = installed_modes()
+        if modes and mode:
+            cap = QLabel('Output')
+            cap.setObjectName('Caption')
+            sv.addWidget(cap)
+            if mode in [m for m, _ in modes]:
+                self.mode_box = ModeSegments(modes, lambda: self.mode, self.pick_mode)
+            else:				# a test firmware: the plain box
+                cb = QComboBox()
+                cb.addItem(f'{mode}  \u2013  test firmware', mode)
+                for m, dsc in modes:
+                    cb.addItem(dsc, m)
+                cb.setCurrentIndex(0)
+                cb.activated.connect(lambda i, cb=cb: self.pick_mode(cb.itemData(i)))
+                self.mode_box = cb
+            sv.addWidget(self.mode_box)
+        og = QGridLayout()
+        og.setColumnStretch(1, 1)
+        og.setVerticalSpacing(6)
+        row = 0
+        for t_, n, l, lv in LAYOUT:
+            if t_ == 'Output' and n in self.ctls:
+                row = self.add_control(og, row, n, l, lv)
+        sv.addLayout(og)
+        rule = QFrame()
+        rule.setObjectName('Rule')
+        sv.addSpacing(4)
+        sv.addWidget(rule)
+        cap = QLabel('Channels')
+        cap.setObjectName('Caption')
+        sv.addWidget(cap)
+        self.bank = MeterBank(self, [CH_SHORT.get(c_, '?') for c_ in OUT_MAP.get(mode, 'left,right').split(',')])
+        self.bank.setMinimumSize(200, 150)		# the column's width and the height left below the switches
+        self.bank.setMaximumSize(16777215, 16777215)
+        self.bank.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        sv.addWidget(self.bank, 1)
+        return side
+
+    def card(self, tile=False):
+        """a rounded box on a tab page: one effect's switch and its controls (CARD_HEADS). tile: the studio skin's grid cell
+        (narrower columns; its rows stay at the top when a neighbour makes the grid row taller)"""
         f = QFrame()
         f.setObjectName('Card')
         g = QGridLayout(f)
-        g.setContentsMargins(12, 9, 12, 10)
-        g.setHorizontalSpacing(12)
-        g.setVerticalSpacing(9)
-        g.setColumnMinimumWidth(0, 104)
-        g.setColumnMinimumWidth(1, 200)
+        g.setContentsMargins(14 if tile else 12, 12 if tile else 9, 14 if tile else 12, 12 if tile else 10)
+        g.setHorizontalSpacing(10 if tile else 12)
+        g.setVerticalSpacing(7 if skin_opt('console') else 9)
+        g.setColumnMinimumWidth(0, 70 if tile else 104)
+        g.setColumnMinimumWidth(1, 170 if tile else 200)
         g.setColumnStretch(1, 1)
+        if tile:
+            g.setRowStretch(40, 1)		# (a row far below any control: the free space goes there)
         return f, g
 
     def fit(self):
@@ -2790,6 +3577,10 @@ class Panel(QWidget):
 
     def add_control(self, g, row, name, label, level):
         """one control (and the level slider that belongs to it) on a tab page"""
+        if skin_opt('studio') and name == AUTOMUTE_CTL:
+            label = 'Headphones in: mute speakers'	# (the narrow Listening column; the pair reads as one rule)
+        if skin_opt('console') and name == AUTOMUTE_CTL:
+            label = 'Auto-mute rear speakers'
         if name == SOURCE_CTL:
             g.addWidget(QLabel('Record from'), row, 0)
             box = QHBoxLayout()
@@ -2805,11 +3596,15 @@ class Panel(QWidget):
                 self.widgets[SOURCE_CTL].append(b)
             box.addStretch()
             g.addLayout(box, row, 1)
-            return row + 1
+            g.setRowMinimumHeight(row + 1, 6)	# a little air before the source's own rows
+            return row + 2
         c = self.ctls[name]
         if c['type'] == 'BOOLEAN':
             pair = [n for n, b in BESIDE.items() if b == name and n in self.ctls]
-            if CMSS_LEVEL in subs(level) and CMSS_LEVEL in self.ctls:	# as in Creative's console: the name above its slider, Front and Surround at the ends
+            if CMSS_LEVEL in subs(level) and CMSS_LEVEL in self.ctls and skin_opt('cmss_row'):
+                self.envelop = QLabel()		# (not shown: refresh still writes it)
+                g.addWidget(self.switch(name, label), row, 0, 1, 2)
+            elif CMSS_LEVEL in subs(level) and CMSS_LEVEL in self.ctls:	# as in Creative's console: the name above its slider, Front and Surround at the ends
                 box = QWidget()
                 h = QHBoxLayout(box)
                 h.setContentsMargins(0, 0, 0, 0)
@@ -2834,8 +3629,20 @@ class Panel(QWidget):
             else:
                 g.addWidget(self.switch(name, label), row, 0, 1, 2)
             row += 1
+            if skin_opt('studio') and name in EFFECT_NOTES:	# a tile: what the effect does, under its name
+                note = QLabel(EFFECT_NOTES[name])
+                note.setObjectName('TileNote')
+                note.setWordWrap(True)
+                note.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+                f = QFont(note.font())
+                f.setPointSizeF(9)			# (the style sheet's size, before it applies)
+                note.setMinimumHeight(2 * QFontMetrics(f).lineSpacing() + 2)	# two lines: a grid gives a wrapped label too little
+                g.addWidget(note, row, 0, 1, 2)
+                row += 1
             if name == AUTOMUTE_CTL and self.on_auto_hp:	# (issue #6) right under Auto-Mute: the mode follows the front jack
-                box = self.auto_hp_box = QCheckBox('Switch to headphone mode when headphones are in')
+                box = self.auto_hp_box = QCheckBox('Headphones in: Stereo mode' if skin_opt('studio') else
+                                                   'Auto-switch DSP mode' if skin_opt('console') else
+                                                   'Headphones in: switch to Stereo mode')
                 box.setToolTip('Front-panel headphones in: switches ent51 to hp (about 10 s).\n'
                                'Out again: back to ent51, unless you picked a mode yourself meanwhile.')
                 box.setChecked(bool(self.conf.get(AUTO_HP)))
@@ -2844,16 +3651,45 @@ class Panel(QWidget):
                 row += 1
             for lv in subs(level) + tuple(x for n in pair for _, m, _, l in LAYOUT if m == n for x in subs(l)):
                 if lv in self.ctls:
-                    self.labels[lv] = QLabel(SUB_LABEL.get(lv, 'Level'))
+                    self.labels[lv] = QLabel(self.cmss_name().replace('Stereo ', '' if skin_opt('studio') else 'Stereo ') if lv == CMSS_LEVEL and skin_opt('cmss_row')
+                                             else SUB_LABEL.get(lv, 'Level'))
+                    if getattr(self, 'tile_ctx', False):	# a studio tile: the name above, the slider across the tile
+                        g.addWidget(self.labels[lv], row, 0, 1, 2)
+                        g.addWidget(self.slider(lv, self.ctls[lv]), row + 1, 0, 1, 2)
+                        row += 2
+                        continue
                     g.addWidget(self.labels[lv], row, 0)
                     g.addWidget(self.slider(lv, self.ctls[lv]), row, 1)
                     row += 1
             return row
         if c['type'] == 'ENUMERATED':
             self.labels[name] = QLabel(label)
-            g.addWidget(self.labels[name], row, 0)
-            w = QComboBox()
+            stack = getattr(self, 'tile_ctx', False) and name not in (EAX_CTL, VOICE_CTL)	# a tile: name above, menu below
+            g.addWidget(self.labels[name], row, 0, 1, 2 if stack else 1)
+            if stack:
+                row += 1
             items = c['items']
+            if name == MIC_JACK:
+                # UI order differs from the ALSA enum (Rear, Front, Auto). Keep the real indexes.
+                order = sorted(range(len(items)), key=lambda i: ('Auto', 'Front', 'Rear').index(items[i])
+                               if items[i] in ('Auto', 'Front', 'Rear') else 3)
+                w = EnumSegments(items, order)
+                w.setAccessibleName('Mic jack')
+                w.currentIndexChanged.connect(lambda val: self.change(MIC_JACK, val))
+                self.widgets[name] = w
+                box = QWidget()
+                h = QHBoxLayout(box)
+                h.setContentsMargins(0, 0, 0, 0)
+                h.setSpacing(10)
+                h.addWidget(w)
+                self.jack_status = QLabel()
+                self.jack_status.setObjectName('Hint')
+                h.addWidget(self.jack_status)
+                h.addStretch()
+                self.rows[name] = box
+                g.addWidget(box, row, 1)
+                return row + 1
+            w = QComboBox()
             if name == EAX_CTL and EAX_RAW in self.ctls:
                 items = items + ['Custom']	# an edited room: the tray's own entry, not the card's
             if name == EQ_CTL and BANK_CTL in self.ctls:
@@ -2863,8 +3699,8 @@ class Panel(QWidget):
                 self.voice_fill()
             else:
                 w.addItems(items)
-            if name == MIC_JACK:			# Auto's entry grows '(front jack now)': the box follows its text
-                w.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+            if name in SEG_ENUMS and (skin_opt('enum_buttons') or self.system):
+                w = EnumSegments(items)		# (2026-12-19) Headphones | Speakers as joined buttons
             if name == EAX_CTL and EAX_RAW in self.ctls:
                 self.widgets[name] = w
                 self.eax_fill()
@@ -2904,7 +3740,10 @@ class Panel(QWidget):
                 g.addLayout(box, row, 1)
             else:
                 w.currentIndexChanged.connect(lambda val, n=name: self.change(n, val))
-                g.addWidget(w, row, 1, Qt.AlignmentFlag.AlignLeft)
+                if stack:
+                    g.addWidget(w, row, 0, 1, 2)
+                else:
+                    g.addWidget(w, row, 1, Qt.AlignmentFlag.AlignLeft)
             self.widgets[name] = w
             row += 1
             if name == VOICE_CTL and CHAIN_CTL in self.ctls:
@@ -2917,10 +3756,15 @@ class Panel(QWidget):
                     row += 1
             return row
         self.labels[name] = QLabel(label)
-        g.addWidget(self.labels[name], row, 0)
-        g.addWidget(self.slider(name, c), row, 1)
+        if getattr(self, 'tile_ctx', False):	# a studio tile: the name above, the slider across the tile
+            g.addWidget(self.labels[name], row, 0, 1, 2)
+            row += 1
+            g.addWidget(self.slider(name, c), row, 0, 1, 2)
+        else:
+            g.addWidget(self.labels[name], row, 0)
+            g.addWidget(self.slider(name, c), row, 1)
         if name == LINE_LEVEL:			# the line through the card while it is recorded (pw-loopback)
-            box = self.hear_box = QCheckBox('Hear Line-In through the card')
+            box = self.hear_box = QCheckBox('Line-In Monitor')
             box.setChecked(bool(self.conf.get(LINE_HEAR)))
             box.toggled.connect(self.line_hear_toggle)
             g.addWidget(box, row + 1, 0, 1, 2)
@@ -3028,10 +3872,13 @@ class Panel(QWidget):
         outer = QVBoxLayout(page)
         outer.setContentsMargins(4, 0, 4, 0)
         outer.setSpacing(8)
-        t = QLabel('CHANNELS')
+        t = QLabel(title('Channels'))
         t.setObjectName('PageTitle')
         outer.addWidget(t)
-        note = QLabel('How loud each channel of a game or movie plays, before CMSS-3D - the meter below shows them live. '
+        t.setVisible(not skin_opt('no_page_titles'))
+        note = QLabel('Channel gain before CMSS-3D. The meters on the right show live levels. '
+                      'Stereo music uses Front Left and Front Right.' if skin_opt('console') else
+                      'How loud each channel of a game or movie plays, before CMSS-3D - the meter below shows them live. '
                       'Stereo music only uses Front Left and Front Right.')
         note.setObjectName('Hint')
         note.setWordWrap(True)
@@ -3070,8 +3917,9 @@ class Panel(QWidget):
         s = QSlider(Qt.Orientation.Horizontal)
         s.setRange(c['min'], c['max'])
         lab = QLabel()
-        lab.setMinimumWidth(lab.fontMetrics().horizontalAdvance('Surround') + 18)	# the longest value: all sliders the same length
-        if name != CMSS_LEVEL:
+        lab.setMinimumWidth(lab.fontMetrics().horizontalAdvance('100 Hz' if skin_opt('studio') else 'Surround') + 18)	# the longest value: all sliders the same length
+        row_cmss = name == CMSS_LEVEL and skin_opt('cmss_row')	# a skin: a value box as on every other slider
+        if name != CMSS_LEVEL or row_cmss:
             lab.setObjectName('Value')			# a pill (the CMSS-3D slider's end label stays plain text)
             lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
         else:
@@ -3079,7 +3927,13 @@ class Panel(QWidget):
         s.valueChanged.connect(lambda v, n=name, cc=c, l=lab: (n != CMSS_LEVEL and l.setText(value_text(n, v, cc)), self.change(n, v)))
         h.addWidget(s, 1)
         h.addWidget(lab)
-        if name == CMSS_LEVEL:
+        if row_cmss:
+            s.setToolTip('Front (0 %) to surround (100 %)')
+            pct = lambda v, sl=s: f'{round(100 * v / max(1, sl.maximum()))} %'
+            lab.setText(pct(s.value()))
+            s.valueChanged.connect(lambda v, l=lab, f=pct: l.setText(f(v)))
+            s.valueChanged.connect(lambda v, sl=s: self.envelop.setText(f'{self.cmss_name()}  {round(100 * v / max(1, sl.maximum()))}%'))
+        elif name == CMSS_LEVEL:
             lab.setText('Surround')
             s.valueChanged.connect(lambda v, sl=s: self.envelop.setText(f'{self.cmss_name()}  {round(100 * v / max(1, sl.maximum()))}%'))
         self.widgets[name] = s
@@ -3103,10 +3957,10 @@ class Panel(QWidget):
             w.blockSignals(True)
             if isinstance(w, QCheckBox):
                 w.setChecked(c['value'])
-            elif isinstance(w, QComboBox):
+            elif isinstance(w, (QComboBox, EnumSegments)):
                 w.setCurrentIndex(self.eax_index() if name == EAX_CTL and EAX_RAW in self.ctls else self.voice_index() if name == VOICE_CTL else c['value'])
                 if name == MIC_JACK:
-                    self.jack_auto_text(w, c)
+                    self.jack_auto_text(c)
             elif not w.isSliderDown():
                 w.setValue(self.cmss_shown() if name == CMSS_LEVEL and self.cmss_surround() else c['value'])
             w.blockSignals(False)
@@ -3160,6 +4014,12 @@ class Panel(QWidget):
             w.setEnabled(bool(sw['value']))
             w.setToolTip('' if sw['value'] else 'Works with CMSS-3D on')
             self.envelop.setText(f'{self.cmss_name()}  {round(100 * w.value() / max(1, w.maximum()))}%')
+            if skin_opt('cmss_row') and CMSS_LEVEL in self.labels:
+                self.labels[CMSS_LEVEL].setText(self.cmss_name().replace('Stereo ', '' if skin_opt('studio') else 'Stereo '))	# (Stereo) Envelopment / Xpand / Surround
+                if CMSS_LEVEL in self.rows:
+                    v = self.rows[CMSS_LEVEL].findChild(QLabel)
+                    if v is not None:
+                        v.setText(f'{round(100 * w.value() / max(1, w.maximum()))} %')
             for x in (self.envelop, self.labels[CMSS_LEVEL], self.widgets.get(CMSS_MODE), self.labels.get(CMSS_MODE)):
                 if x is not None:
                     x.setEnabled(bool(sw['value']))
@@ -3203,15 +4063,16 @@ class Panel(QWidget):
                     w.setEnabled(on)
             if self.eax_del is not None:
                 self.eax_del.setEnabled(on and self.eax_user() is not None)
-        if AUTOMUTE_CTL in self.ctls:		# Rear Output picked with headphones in: the speakers play (Tray.port_tick)
-            self.row_state(AUTOMUTE_CTL, not self.rear_override,
-                           REAR_TIP.format(' (the front panel off)' if FHP_CTL in self.ctls else ' (and the front panel: one output on this card)')
-                           if self.rear_override else '')
+        if AUTOMUTE_CTL in self.ctls:		# Rear Output picked with headphones in: the speakers play (Tray.jack_tick)
+            self.row_state(AUTOMUTE_CTL, True,
+                           REAR_TIP.format(' (the front panel off)' if titanium() else ' (and the front panel: one output on this card)')
+                           if self.rear_override else 'Mute the rear speakers when front-panel headphones are plugged in'
+                           if skin_opt('console') else '')
         # the recording source decides which mic rows do something - the whole row dims, name and value too (2026-11-30, user:
         # with What U Hear the mic rows still looked bright and could be moved)
         src = self.ctls.get(SOURCE_CTL)
         if src and src['value'] is not None:
-            line = bool((self.ctls.get(LINE_SW) or {}).get('value'))	# Titanium: the rear jack is the line, the mic is off
+            line = bool((self.ctls.get(LINE_SW) or {}).get('value'))	# (Titanium, SB073x/SB046x) the rear jack is the line, the mic is off
             mic = src['items'][src['value']] == 'Mic' and not line
             wuh = src['items'][src['value']] != 'Mic' and not line
             used = (mic or bool((self.ctls.get(MONITOR_CTL) or {}).get('value'))) and not line	# the mic still plays through Mic Monitor
@@ -3224,8 +4085,16 @@ class Panel(QWidget):
             self.row_state(LINE_LEVEL, line, 'Only for Line-In (Record from)' if not line else
                            'The input chip\'s gain on the line (also the taskbar input volume): turn it down if loud music distorts,\n'
                            'up if a quiet source records too low. 0 dB suits most phones and players.')
+            if skin_opt('hide_unused'):		# a skin: the other sources' rows go, instead of dimming
+                for name, want in ((WUH_LEVEL, wuh), (LINE_LEVEL, line), (LEVEL_CTL, not line), (MIC_JACK, not line),
+                                   (BOOST_CTL, not line)):	# the mic's rows: gone only with Line-In (Mic Monitor still uses them)
+                    for x in (self.labels.get(name), self.rows.get(name), self.widgets.get(name), self.values.get(name)):
+                        if x is not None and not isinstance(x, list):
+                            x.setVisible(want)
             hear = getattr(self, 'hear_box', None)
             if hear is not None and LINE_LEVEL in self.ctls:
+                if skin_opt('hide_unused'):
+                    hear.setVisible(line)
                 hear.setEnabled(line)
                 hear.setToolTip('Plays the line through the card while it is recorded (PipeWire, about '
                                 f'{HEAR_LATENCY_MS} ms late: fine for music,\na console or another PC; too late to play an instrument live)'
@@ -3238,7 +4107,7 @@ class Panel(QWidget):
                 self.row_state(BOOST_SW, used and not analog_line,
                                'Mic Boost only applies to Mic' if analog_line else '' if used else off)
             if line:
-                self.row_state(MONITOR_CTL, False, 'Line-In: the mic is off - "Hear Line-In" plays the line')
+                self.row_state(MONITOR_CTL, False, 'Line-In: the mic is off - "Line-In Monitor" plays the line')
                 if MON_LEVEL in self.widgets:
                     self.row_state(MON_LEVEL, False, 'Line-In: the mic is off')
             elif MONITOR_CTL in self.widgets:
@@ -3247,17 +4116,14 @@ class Panel(QWidget):
                     self.row_state(MON_LEVEL, True, '')
         self.line_hear_sync()
 
-    def jack_auto_text(self, w, c):
-        """Mic jack: Auto's entry says which jack it records now (the driver's read-only 'In Use' control)"""
+    def jack_auto_text(self, c):
+        """Keep the buttons fixed; show the actual jack beside them while Auto is selected."""
         items, use = c['items'], self.ctls.get(MIC_JACK_USE)
-        if 'Auto' not in items or len(items) != w.count():
-            return
-        text = 'Auto'
-        if use and use['value'] is not None and use['value'] < len(use['items']):
-            text = f"Auto ({use['items'][use['value']].lower()} jack now)"
-        i = items.index('Auto')
-        if w.itemText(i) != text:
-            w.setItemText(i, text)
+        text = ''
+        if 'Auto' in items and c['value'] == items.index('Auto') and use and use['value'] is not None:
+            if 0 <= use['value'] < len(use['items']):
+                text = f"{use['items'][use['value']]} in use"
+        self.jack_status.setText(text)
 
     def row_state(self, name, on, tip=''):
         """a control's whole row usable or dimmed: its name, its slider or box, and its value"""
@@ -3820,27 +4686,25 @@ class Tray:
         # (issue #6) Windows' Audio Console: front headphones in -> Headphones, out -> back to the speakers. Here: ent51 ->
         # hp on plug-in, and back to ent51 on unplug only if the plug made that switch. Only on a change of the jack the
         # driver reports (never at the tray's start), read twice in a row (1 s apart) before acting
-        # The box sits in the panel under 'Mute speakers with headphones in' (Panel.on_auto_hp); both cards: the driver's jack
+        # The box sits in the panel under 'Headphones in: mute speakers' (Panel.on_auto_hp); both cards: the driver's jack
         # (20K1 GPIO 11, Titanium input 13)
         self.jack, self.jack_seen = None, None	# the last jack state acted on / the last read (for the second read)
-        self.port_checked = False
-        self.rear_seen = False		# port_tick: Rear Output + headphones seen on the last tick (needs two in a row)
-        # (2026-12-18) PipeWire's events end the Rear Output override AT ONCE: picking Front Headphones applies its (higher)
-        # volume immediately, and the 1 s tick left the rear speakers playing at it until then. Starting the override keeps
-        # the two-tick check (WirePlumber's detour over Rear Output after every DSP start).
-        self.pw_events, self.pw_pending = None, False
-        self.pw_watch()
+        self.jack_kde = None			# the last jack state seen, for kde_port_nudge
         self.jack_timer = QTimer(interval=1000)
         self.jack_timer.timeout.connect(self.jack_tick)
         if {'hp', 'ent51'} <= {m for m, _ in installed_modes()}:
             self.panel.on_auto_hp = self.set_auto_hp
             self.panel.layout_key = None	# the panel was built before: again, with the box
             self.panel.refresh()
-        self.jack_timer.start()			# the port (Rear Output with headphones in) on every install; the mode switch if ticked
-        a = QAction('Use system colors', self.menu, checkable=True)
-        a.setChecked(self.panel.system)
-        a.toggled.connect(self.panel.set_theme)
-        self.menu.addAction(a)
+        self.jack_timer.start()			# the Rear Output tooltip on every install; the mode switch if ticked
+        sk = self.menu.addMenu('Skin')		# (2026-12-18) was 'Use system colors' (on/off)
+        group = QActionGroup(sk)
+        for key, name in SKIN_NAMES:
+            a = QAction(name, sk, checkable=True)
+            a.setChecked(self.panel.skin == key)
+            a.triggered.connect(lambda _, k=key: self.panel.set_theme(k))
+            group.addAction(a)
+            sk.addAction(a)
         a = QAction('Quit', self.menu)
         a.triggered.connect(app.quit)
         self.menu.addAction(a)
@@ -3869,62 +4733,18 @@ class Tray:
             self.panel.conf[AUTO_BACK] = on
             save_settings(self.panel.conf)
 
-    def pw_watch(self):
-        """pactl subscribe for the whole session (restarted if it ends): sink/card changes end the override at once"""
-        p = self.pw_events = QProcess()
-        p.readyReadStandardOutput.connect(self.pw_event)
-        p.finished.connect(lambda *_: QTimer.singleShot(3000, self.pw_watch))
-        p.start('pactl', ['subscribe'])
-
-    def pw_event(self):
-        data = bytes(self.pw_events.readAllStandardOutput())
-        if self.panel.rear_override and not self.pw_pending and (b' sink #' in data or b' card #' in data):
-            self.pw_pending = True		# one check for a burst of events
-            QTimer.singleShot(0, self.pw_check)
-
-    def pw_check(self):
-        self.pw_pending = False
-        if self.panel.rear_override and self.proc is None:
-            self.port_tick(read_jack())		# leaving Rear Output (or unplugged): the override ends now
-
-    def port_tick(self, jack):
-        """(option B, 2026-12-18) PipeWire's port picks the outputs while front headphones are in: Rear Output = the speakers
-        (Auto-Mute's rear mute lifted; Titanium: the front panel off), Front Headphones = your Auto-Mute setting, front on. The
-        override writes the controls directly - your saved Auto-Mute stays as it is and comes back when it ends."""
-        want = bool(jack) and xfi_port() == REAR_PORT
-        # only a port YOU picked: seen on two ticks in a row (~1 s). After every DSP start WirePlumber creates the sink on
-        # Rear Output for ~0.16 s before it moves to Front Headphones (XtremeGamer log 2026-12-18 01:38): one tick in that
-        # window turned Auto-Mute off and the rear speakers blasted until the next tick
-        if want and not self.panel.rear_override and not self.rear_seen:
-            self.rear_seen = True
-            return
-        self.rear_seen = want
-        if not want and not self.panel.rear_override and self.port_checked:
-            return				# headphones out, or their own port: nothing to do (no amixer every second)
-        self.port_checked = True		# (once at the start: a front panel a crashed tray left off comes back)
-        am, fhp = cget_bool(AUTOMUTE_CTL), cget_bool(FHP_CTL)
-        if want:
-            if am:
-                write_control(AUTOMUTE_CTL, 0)
-            if fhp:
-                write_control(FHP_CTL, 0)
-        else:
-            if self.panel.rear_override and am is not None:
-                mine = self.panel.saved.get(AUTOMUTE_CTL)
-                if mine is not None and bool(mine) != am:
-                    write_control(AUTOMUTE_CTL, int(bool(mine)))
-            if fhp is False:
-                write_control(FHP_CTL, 1)
-        if want != self.panel.rear_override:
-            self.panel.rear_override = want
-            self.panel.refresh()
-
     def jack_tick(self):
         if self.proc is not None or self.panel.state != 'running':
             return
         j = read_jack()
+        if j is not None and self.jack_kde is not None and j != self.jack_kde:
+            QTimer.singleShot(600, kde_port_nudge)	# after WirePlumber's port decision (~0.25 s)
         if j is not None:
-            self.port_tick(j)
+            self.jack_kde = j
+        ovr = bool(j) and bool(cget_bool(REAR_OVR))
+        if ovr != self.panel.rear_override:
+            self.panel.rear_override = ovr
+            self.panel.refresh()
         if not self.panel.conf.get(AUTO_HP):
             return
         if j is None or j != self.jack_seen:	# no control (reloading) or not yet the same twice

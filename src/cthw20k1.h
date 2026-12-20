@@ -26,6 +26,7 @@ void ct20k1_mic_select(struct hw *hw);
 int ct20k1_sb055x_input(struct hw *hw, bool line, bool boost);
 void ct20k1_srcs_off(struct hw *hw);
 void ct20k1_mic_boost(struct hw *hw, unsigned int db);
+void ct20k1_line_in(struct hw *hw, bool on, int db);
 int ct20k1_front_hp_present(struct hw *hw);
 void ct20k1_rear_mute(struct hw *hw, bool mute);
 void ct20k1_codec_reset(struct hw *hw, bool low, unsigned int dac_how);

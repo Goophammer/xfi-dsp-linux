@@ -75,4 +75,29 @@ if ! wait_both; then
 fi
 pactl set-default-sink "$SINK" && pactl set-default-source "$SRC" && default_is Sink "$SINK" && default_is Source "$SRC" ||
 	{ echo "$CARD -> X-Fi DSP, but making $SINK / $SRC the defaults failed"; exit 2; }
-echo "$CARD -> X-Fi DSP (output: $SINK, mic: $SRC)"
+# (2026-12-19) the output port from the front headphone jack, not WirePlumber's remembered pick: it keeps the port last picked
+# BY HAND per card profile and restores it whenever it restarts (every mode switch) - Rear Output picked once with headphones
+# in, and every later switch came back on Rear Output with headphones in. Setting it here also replaces that memory.
+# Boards without the jack control (no Front Headphones port): nothing to do.
+# WirePlumber restores its pick a moment after the sink appears, and the driver's jack poll may not have run yet right after a
+# load: wait 1 s, then set, check 1 s later and set once more if WirePlumber moved it back; the decision goes to the journal
+# (journalctl -t xfi-profile).
+jack() { amixer -c XFi cget "iface=CARD,name=Front Headphone Jack" 2>/dev/null | sed -n 's/.*: values=\(on\|off\)$/\1/p' | head -1; }
+active() { pactl list sinks 2>/dev/null | awk -v s="$SINK" '$1 == "Name:" { n = ($2 == s) } n && /Active Port:/ { print $3; exit }'; }
+if pactl list sinks 2>/dev/null | grep -q "xfi-dsp-headphones:"; then
+	sleep 1
+	J=$(jack)
+	if [ -n "$J" ]; then
+		PORT=$([ "$J" = on ] && echo xfi-dsp-headphones || echo xfi-dsp-output)
+		WAS=$(active)
+		pactl set-sink-port "$SINK" "$PORT" 2>/dev/null || echo "(could not select the port $PORT)"
+		sleep 1
+		NOW=$(active)
+		if [ "$NOW" != "$PORT" ]; then
+			pactl set-sink-port "$SINK" "$PORT" 2>/dev/null
+			NOW="$NOW -> again: $(sleep 0.5; active)"
+		fi
+		logger -t xfi-profile "jack $J: port $WAS -> $PORT (1 s later: $NOW)" 2>/dev/null
+	fi
+fi
+echo "$CARD -> X-Fi DSP (output: $SINK${J:+, port ${PORT:-}}, mic: $SRC)"

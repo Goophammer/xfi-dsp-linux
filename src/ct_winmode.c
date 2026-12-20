@@ -105,7 +105,7 @@ unsigned int ct_winmode_spacing_us(void)
 /*
  * SB073x/SB046x: silence the DAC while the DSP starts, the front panel header too (the rear mute, GPIO bit 6, doesn't reach it).
  * 2 (default): volume down + power-down. Volume alone (1) lets the start's hiss through (it reprograms the clocks), the
- * power-down holds the outputs at rest; each power switch pops slightly, so SB073x also comes up powered down
+ * power-down holds the outputs at rest; each power switch pops slightly, so the card also comes up powered down
  * (winmode_quiet_init, cthw20k1.c) and powers up once, when the DSP runs (user 2026-11-12: "very slight pops, much like
  * in Windows"). 0 = only the rear jacks, as before.
  */
@@ -311,10 +311,39 @@ static bool wm_auto_muted;		/* the outputs as Auto-Mute last left them (wm_outpu
 static bool wm_hp_jack;
 static struct snd_kcontrol *wm_hp_jack_kctl;
 
+/*
+ * "DSP Rear Override Playback Switch" (2026-12-18): PipeWire's port sets it (xfi-dsp-output.conf 'Rear Output': on,
+ * xfi-dsp-headphones.conf 'Front Headphones': off). On = the rear jacks play despite Auto-Mute while headphones are in
+ * (the user picked the speakers). ACP writes a port's switches before WirePlumber sets the port's own volume, so leaving
+ * Rear Output mutes the rear BEFORE the headphones' (higher) volume arrives - the tray did it ~25 ms after, and the rear
+ * played at the headphone volume meanwhile (XtremeGamer 2026-12-18). Off acts at once, on only WM_OVR_ON_MS later: after
+ * every DSP start WirePlumber creates the sink on Rear Output for ~0.16 s before it moves to Front Headphones, and the
+ * autostart's alsactl restore writes the last stored value (it then writes it off): neither may unmute the rear.
+ * Created with the card (the port files need it when PipeWire probes the card); off until PipeWire sets it.
+ */
+#define WM_OVR_ON_MS	300
+/* (card test 2026-12-18 18:37, Titanium) muted 3 ms before the new volume was not enough: the mute takes ~100 ms to act
+ * (GPIO 6, WM_REAR_MUTE_MS). 'off' waits that long before the put returns, so the port's volume comes after it. */
+static bool wm_rear_ovr;		/* the control: what PipeWire set */
+static bool wm_rear_ovr_on;		/* in effect (Auto-Mute reads this one) */
+static struct snd_kcontrol *wm_rear_ovr_kctl;
+static void wm_ovr_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(wm_ovr_work, wm_ovr_fn);
+/* (Codex review 2026-12-19) the put and the delayed 'on' decide and apply under this: an 'on' already running can no longer
+ * switch the speakers back on after Front Headphones' 'off' (lock order: this, then wm_output_lock in wm_auto_mute_update) */
+static DEFINE_MUTEX(wm_ovr_lock);
+
 static void wm_auto_mute_update(bool force);
 static void wm_jack_report(void);
 static bool wm_rec_stereo;		/* "DSP Recording Source" on What U Hear */
 static unsigned int wm_mic_boost;	/* dB, "DSP Mic Boost": the ADC gain, 0 = Windows' start */
+/* Line-In (issue #7): the switch / applied / this firmware fits / registered; its ADC gain; the chain's inputs (below) */
+static bool wm_line_want, wm_line_at, wm_line_ok, wm_line_added;	/* the switch / applied / this firmware fits / registered */
+static int wm_line_db;
+static u32 wm_mic_in_fw[2];
+static bool wm_line_layout(const u8 *d, size_t off);
+static void wm_line_set(bool on);
+static void wm_line_taps(void);
 /* SB055x: GPIO-selected analog input and binary gain. Independent of the
  * DSP's Mic/What U Hear selector; Line-In uses its existing mono mic path.
  * Protected by wm.lock for changes and hardware writes.
@@ -863,7 +892,9 @@ static void wm_br_switch_apply(struct wm_ctl *sw)
  */
 #define WM_BASS_FADE_MS	100		/* Windows' fade down: slope 0x1892 (15 bits, bit 15 = down) from 1.0 =
 					 * ~2700 ticks, 14-55 ms; 20 ms was too short: half the pop (user) */
-#define WM_BASS_HOLD_MS	60		/* silent after the filter change, before the fade up */
+#define WM_BASS_HOLD_MS	180		/* silent after the filter change, before the fade up (2026-12-19: was 60; the SB0460
+					 * reporter of issue #6 still heard a pop at low cutoffs - the filter rings longer there) */
+#define WM_BASS_HOLD_MAX_MS	300	/* the hold grows below 100 Hz with the ring time (~1/fc), up to this */
 #define WM_PSLOPE_LO	0x158000	/* the parameters' slope words */
 #define WM_NPARAMS	4096		/* parameter indices: (address - 0x150000) & 0x3FFF, / 4 */
 static DECLARE_BITMAP(wm_bass_fades, WM_NPARAMS);	/* under wm_bass_lock */
@@ -903,15 +934,21 @@ static void wm_bass_switch_write(struct wm_ctl *sw, struct wm_ctl *l)
 			msleep(WM_BASS_FADE_MS);
 	}
 	wm_write_coefs(st);			/* 0x198000..0x19BFFF: the coefficients, not the memory */
+	/* 'on' (2026-12-19, issue #6 reporter's fix, tested by him on an SB0460): the cutoff at once, the level from the lowest
+	 * step - a small filter change while silent - then wm_bass_step walks up to the wanted level after the fade up, 0.5 dB
+	 * per WM_STEP_MS as Windows does. Before: straight to the wanted level, the bigger jump popped at low cutoffs. */
 	if (sw->want && l) {
-		l->at = l->want;
+		l->at = 0;
 		wm_bass_fc_at = READ_ONCE(wm_bass_fc_want);
 		wm_bass_write(l);
 	}
-	msleep(WM_BASS_HOLD_MS);
+	msleep(clamp_t(unsigned int, WM_BASS_HOLD_MS * WM_BASS_FC_DEF / max(1u, READ_ONCE(wm_bass_fc_want)),
+		       WM_BASS_HOLD_MS, WM_BASS_HOLD_MAX_MS));	/* 180 ms at >= 100 Hz, longer below */
 	for (u32 k = last; k < st->n; k++)
 		if ((st->ops[2 * k] >> 28) == OP_WRITE && wm_is_param(st->ops[2 * k] & 0x0FFFFFFF))
 			wr(st->ops[2 * k] & 0x0FFFFFFF, st->ops[2 * k + 1]);
+	if (sw->want && l && l->at != l->want)
+		wm_bass_step(l);		/* the walk up (background work; runs once wm_bass_lock is released) */
 }
 
 static bool wm_ctl_on(const char *name)
@@ -1417,7 +1454,7 @@ static void wm_auto_mute_update(bool force)
 		if (wm_hp_jack_kctl)
 			snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_hp_jack_kctl->id);
 	}
-	mute = READ_ONCE(wm_auto_mute) && hp;
+	mute = READ_ONCE(wm_auto_mute) && hp && !READ_ONCE(wm_rear_ovr_on);
 	if (!force && !READ_ONCE(wm_auto_mute) && !wm_auto_muted)
 		goto out;
 	wm_auto_muted = mute;
@@ -2234,6 +2271,10 @@ static int wm_thread(void *unused)
 		wm_fail("firmware controls section is damaged");
 		goto out_fw;
 	}
+	mutex_lock(&wm.lock);
+	wm_line_at = false;				/* the load rewrites the recorder and the mic chain */
+	wm_line_ok = wm_line_layout(fw->data, 32 + 8 * (size_t)n);
+	mutex_unlock(&wm.lock);
 
 	for (unsigned int settle = 0, mic = 0;;) {
 		unsigned int spacing_us = ct_winmode_spacing_us();
@@ -2283,6 +2324,8 @@ static int wm_thread(void *unused)
 			ct20k1_mic_boost(wm.atc->hw, READ_ONCE(wm_mic_boost));
 	}
 	mutex_lock(&wm.lock);
+	if (wm_line_ok && READ_ONCE(wm_line_want) && !READ_ONCE(wm_gone))
+		wm_line_set(true);			/* Line-In chosen before (or across a reload / resume) */
 	if (wm.atc->model == CTSB055X) {
 		/* Reapply the selected input/gain after the replay and a resume.
 		 * The same lock serializes an ALSA control change during load.
@@ -2530,6 +2573,7 @@ void ct_winmode_free(struct kobject *kobj)
 	wm_jack_ready = false;
 	mutex_unlock(&wm_output_lock);
 	cancel_delayed_work_sync(&wm_jack_work);
+	cancel_delayed_work_sync(&wm_ovr_work);
 	cancel_delayed_work_sync(&wm_bass_work);
 	cancel_delayed_work_sync(&wm_xover_work);
 	cancel_delayed_work_sync(&wm_quiet_work);
@@ -2549,10 +2593,14 @@ void ct_winmode_free(struct kobject *kobj)
 	wm_free_ctls();
 	wm_auto_mute_added = wm_mic_boost_added = wm_bass_cutoff_added = wm_svm_added = wm_scout_added = wm_mm_added = false;
 	wm_sb055x_input_added = false;
+	wm_line_added = wm_line_ok = wm_line_at = false;	/* (want and level stay: the user's choice) */
 	mutex_lock(&wm_output_lock);
 	wm_hp_jack_kctl = NULL;		/* (the control goes with the card) */
 	wm_hp_jack = false;
 	mutex_unlock(&wm_output_lock);
+	wm_rear_ovr_kctl = NULL;
+	WRITE_ONCE(wm_rear_ovr, false);
+	WRITE_ONCE(wm_rear_ovr_on, false);
 	wm_chain_added = false;
 	wm_chain_kctl = wm_voice_kctl = NULL;
 	memset(wm_chain_want, 0, sizeof(wm_chain_want));
@@ -2734,6 +2782,12 @@ static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		WRITE_ONCE(wm_rec_stereo, strcmp(c->st[v].label, "Mic"));
 	if (READ_ONCE(wm.state) == WM_RUNNING) {
 		wm_ctl_apply(c);
+		if (!c->slider && strstr(c->name, "Recording Source")) {
+			mutex_lock(&wm.lock);
+			if (wm_line_at)
+				wm_line_taps();		/* Line-In keeps the recorder */
+			mutex_unlock(&wm.lock);
+		}
 		/* an EAX preset sets the delay line of Creative's Chorus, which the voice effects borrow: theirs again */
 		if (!strcmp(c->name, WM_EAX_PRESET))
 			for (unsigned int i = 0; i < wm_n_ctls; i++)
@@ -2874,6 +2928,60 @@ static int wm_auto_mute_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *
 	return 1;
 }
 
+static void wm_ovr_fn(struct work_struct *work)
+{
+	guard(mutex)(&wm_ovr_lock);
+	if (!READ_ONCE(wm_rear_ovr) || READ_ONCE(wm_rear_ovr_on))
+		return;
+	WRITE_ONCE(wm_rear_ovr_on, true);
+	if (READ_ONCE(wm.state) == WM_RUNNING)
+		wm_auto_mute_update(false);	/* acts only with Auto-Mute on (or still muted) */
+}
+
+static int wm_rear_ovr_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(wm_rear_ovr);
+	return 0;
+}
+
+static int wm_rear_ovr_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	bool on = uv->value.integer.value[0];
+
+	/* 'on' only while the DSP runs: before it, the write is alsactl's restore at card-add (the mode switch's insmod) or
+	 * PipeWire's first look at the card; WirePlumber writes it again when it starts after the DSP (rescan / mode switch) */
+	mutex_lock(&wm_ovr_lock);
+	if (on == READ_ONCE(wm_rear_ovr) || (on && READ_ONCE(wm.state) != WM_RUNNING)) {
+		mutex_unlock(&wm_ovr_lock);
+		return 0;
+	}
+	WRITE_ONCE(wm_rear_ovr, on);
+	if (on) {
+		mod_delayed_work(system_wq, &wm_ovr_work, msecs_to_jiffies(WM_OVR_ON_MS));
+		mutex_unlock(&wm_ovr_lock);
+		return 1;
+	}
+	cancel_delayed_work(&wm_ovr_work);	/* (one already running waits for the lock, then sees 'off') */
+	if (READ_ONCE(wm_rear_ovr_on)) {
+		WRITE_ONCE(wm_rear_ovr_on, false);
+		if (READ_ONCE(wm.state) == WM_RUNNING) {
+			wm_auto_mute_update(false);	/* at once: the rear muted again before the new port's volume */
+			if (READ_ONCE(wm_auto_mute) && READ_ONCE(wm_hp_jack))
+				msleep(WM_REAR_MUTE_MS);	/* ... and quiet by then */
+		}
+	}
+	mutex_unlock(&wm_ovr_lock);
+	return 1;
+}
+
+static const struct snd_kcontrol_new wm_rear_ovr_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "DSP Rear Override Playback Switch",
+	.info = snd_ctl_boolean_mono_info,
+	.get = wm_rear_ovr_get,
+	.put = wm_rear_ovr_put,
+};
+
 static int wm_hp_jack_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	uv->value.integer.value[0] = READ_ONCE(wm_hp_jack);
@@ -2908,6 +3016,14 @@ void ct_winmode_jack_create(struct ct_atc *atc)
 	wm_hp_jack = false;
 	wm_hp_jack_kctl = k;
 	mutex_unlock(&wm_output_lock);
+	k = snd_ctl_new1(&wm_rear_ovr_ctl, NULL);
+	if (!k || snd_ctl_add(atc->card, k)) {
+		dev_warn(atc->card->dev, "X-Fi Windows mode: Rear Override control not created\n");
+		return;
+	}
+	WRITE_ONCE(wm_rear_ovr, false);
+	WRITE_ONCE(wm_rear_ovr_on, false);
+	wm_rear_ovr_kctl = k;
 }
 
 static const struct snd_kcontrol_new wm_auto_mute_ctl = {
@@ -2942,12 +3058,205 @@ static int wm_mic_boost_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *
 	if (db == READ_ONCE(wm_mic_boost))
 		return 0;
 	WRITE_ONCE(wm_mic_boost, db);
-	if (READ_ONCE(wm.state) == WM_RUNNING)
+	if (READ_ONCE(wm.state) == WM_RUNNING && !READ_ONCE(wm_line_at))	/* (Line-In: its gain; off writes this one) */
 		ct20k1_mic_boost(wm.atc->hw, db);
 	return 1;
 }
 
 static const DECLARE_TLV_DB_SCALE(wm_mic_boost_tlv, 0, 100, 0);
+
+/*
+ * Line-In, stereo (issue #7, 2026-12-18; the Titanium's ct_w2fx.c Line-In of 2026-12-03 on the 20K1). The firmware map
+ * (analysis/tools/k1_linein_map.py, analysis/issue7/RESULT.txt) is the Titanium's: the ADC on converters 24 (input
+ * 0x7b5/0xfb5, read by nothing) and 25 (0x7bd/0xfbd, read only by the mic chain's inputs, params 0x5a/0x5b) - but on the 20K1
+ * 25 is the line's LEFT and 24 its right (measured, wm_line_taps); the recorder = 8 AMOPs (0x143900 + 0x80 i, slots 0x720..0x790 -> converter 36 = left, 37 = right) that the
+ * "DSP Recording Source" control rewrites - its Mic state a plain read (LO 0x7000xxx1, HI 0) in hp AND ent51. Line-In on:
+ * the mic chain's inputs to 0 (Mic Monitor, EAX, voice effects hear nothing), the ADC on the line (ct20k1_line_in), the
+ * recorder straight on converters 25 (left) / 24 (right) (4 sample phases, ring + 0x400 k): stereo, dry. Off: the Recording Source's state,
+ * the mic ADC with Mic Boost, the chain's inputs back. The Titanium's control names: PipeWire's "Line In" port
+ * (xfi-dsp-linein.conf) and the tray work unchanged. Checked at every load (wm_line_layout); SB073x/SB046x only.
+ */
+#define WM_LINE_DB_MIN	(-12)
+#define WM_LINE_DB_MAX	24
+#define WM_TAP_BASE	0x143900
+static const u32 wm_mic_in[2] = { 0x154168, 0x15416C };	/* params 0x5a/0x5b: the mic chain's inputs (targets) */
+static const DECLARE_TLV_DB_SCALE(wm_line_tlv, WM_LINE_DB_MIN * 100, 100, 0);
+
+static struct wm_ctl *wm_rec_ctl(void)
+{
+	for (unsigned int i = 0; i < wm_n_ctls; i++)
+		if (!wm_ctls[i].slider && strstr(wm_ctls[i].name, "Recording Source"))
+			return &wm_ctls[i];
+	return NULL;
+}
+
+/* the load's last writes + the Recording Source's Mic state: the layout above, else no Line-In for this firmware */
+static bool wm_line_layout(const u8 *d, size_t off)
+{
+	static const u32 in_x[4] = { 0x7B5, 0xFB5, 0x7BD, 0xFBD };	/* converters 24, 25: AMOPs 0x143700/780/800/880 */
+	u32 src[8] = { 0 }, in[4] = { 0 }, seen = 0, mic[2] = { 0, 0 };
+	struct wm_ctl *c = wm_rec_ctl();
+	const struct wm_state_ops *st = NULL;
+
+	if (wm.atc->model != CTSB073X && wm.atc->model != CTSB046X)
+		return false;
+	for (u32 k = 0; c && k < c->n_states; k++)
+		if (!strcmp(c->st[k].label, "Mic"))
+			st = &c->st[k];
+	if (!st || st->n != 16)
+		return false;
+	for (u32 k = 0; k < 16; k++) {
+		u32 a = st->ops[2 * k] & 0x0FFFFFFF, v = st->ops[2 * k + 1];
+
+		if (st->ops[2 * k] >> 28 != OP_WRITE || a != WM_TAP_BASE + 0x80 * (k / 2) + 4 * (k & 1) ||
+		    (k & 1 ? v != 0 : (v & ~(0x3FFFu << 4)) != 0x70000001))
+			return false;
+	}
+	for (size_t p = 32; p + 8 <= off; p += 8) {
+		u32 w0 = get_unaligned_le32(d + p), a = w0 & 0x0FFFFFFF, v = get_unaligned_le32(d + p + 4);
+
+		if (w0 >> 28 != OP_WRITE)
+			continue;
+		/* SRC input map 0x1b0008 + 0x100 i: slot bits 0-11, converter bits 24-31 */
+		if (a >= 0x1B0008 && a < 0x1B0008 + 0x100 * 256 && !((a - 0x1B0008) & 0xFF) && (v & 0xFFF) >= 0x720 &&
+		    (v & 0xFFF) < 0x7A0 && !(v & 0xF))
+			src[((v & 0xFFF) - 0x720) / 0x10] = v >> 24;
+		for (int i = 0; i < 4; i++)
+			if (a == 0x143700 + 0x80 * i) {
+				in[i] = (v >> 4) & 0x3FFF;
+				seen |= 1u << i;
+			}
+		for (int i = 0; i < 2; i++)
+			if (a == wm_mic_in[i])
+				mic[i] = v;
+	}
+	if (seen != 0xF || !mic[0] || !mic[1])
+		return false;
+	for (int i = 0; i < 4; i++)
+		if (in[i] != in_x[i])
+			return false;
+	for (int i = 0; i < 8; i++)
+		if (src[i] != (i < 4 ? 36u : 37u))
+			return false;
+	wm_mic_in_fw[0] = mic[0];
+	wm_mic_in_fw[1] = mic[1];
+	return true;
+}
+
+/* wm.lock held: the recorder's left (converter 36) <- converter 25, right (37) <- 24. The other way round than the Titanium:
+ * XtremeGamer loop test 2026-12-18 (taps as on the Titanium) recorded the line's left on the right channel and vice versa, in
+ * hp and ent51, ~70 dB apart - a clean swap; What U Hear and the cable were right. The 20K1's ADC lanes come in crossed. */
+static void wm_line_taps(void)
+{
+	for (int i = 0; i < 8; i++) {
+		wr(WM_TAP_BASE + 0x80 * i, 0x70000001 | (((i < 4 ? 0x191 : 0x181) + 0x400 * (i & 3)) << 4));
+		wr(WM_TAP_BASE + 0x80 * i + 4, 0);
+	}
+}
+
+/* wm.lock held, the DSP running, wm_line_ok; sleeps (I2C). The mic chain stays at 0 while the ADC changes inputs. */
+static void wm_line_set(bool on)
+{
+	struct hw *hw = wm.atc->hw;
+
+	if (on == wm_line_at)
+		return;
+	if (on) {
+		wm_line_at = true;
+		wr(wm_mic_in[0], 0);
+		wr(wm_mic_in[1], 0);
+		ct20k1_line_in(hw, true, READ_ONCE(wm_line_db));
+		wm_line_taps();
+	} else {
+		struct wm_ctl *c = wm_rec_ctl();
+
+		if (c)
+			wm_ctl_apply(c);		/* the recording source's inputs back */
+		ct20k1_line_in(hw, false, 0);
+		ct20k1_mic_select(hw);			/* the mic, with the chain still at 0 */
+		if (READ_ONCE(wm_mic_boost))
+			ct20k1_mic_boost(hw, READ_ONCE(wm_mic_boost));
+		wm_line_at = false;
+		wr(wm_mic_in[0], wm_mic_in_fw[0]);
+		wr(wm_mic_in[1], wm_mic_in_fw[1]);
+	}
+	dev_info(wm.atc->card->dev, "X-Fi Windows mode: line-in %s\n", on ?
+		 "on: the rear jack at line level (ADC input 2), recorded in stereo (converters 25 left / 24 right), the mic off" :
+		 "off: the mic back on the ADC and in the recording");
+}
+
+static int wm_line_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(wm_line_want);
+	return 0;
+}
+
+static int wm_line_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	bool v = !!uv->value.integer.value[0];
+
+	mutex_lock(&wm.lock);
+	if (v == wm_line_want) {
+		mutex_unlock(&wm.lock);
+		return 0;
+	}
+	WRITE_ONCE(wm_line_want, v);			/* also without a DSP: the next load applies it */
+	if (wm.state == WM_RUNNING && wm_line_ok && !READ_ONCE(wm_gone))
+		wm_line_set(v);
+	mutex_unlock(&wm.lock);
+	return 1;
+}
+
+static const struct snd_kcontrol_new wm_line_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "DSP Line-In Capture Switch",
+	.info = snd_ctl_boolean_mono_info,
+	.get = wm_line_get,
+	.put = wm_line_put,
+};
+
+static int wm_linevol_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	ui->count = 1;
+	ui->value.integer.min = WM_LINE_DB_MIN;
+	ui->value.integer.max = WM_LINE_DB_MAX;
+	return 0;
+}
+
+static int wm_linevol_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(wm_line_db);
+	return 0;
+}
+
+static int wm_linevol_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	long db = uv->value.integer.value[0];
+
+	if (db < WM_LINE_DB_MIN || db > WM_LINE_DB_MAX)
+		return -EINVAL;
+	mutex_lock(&wm.lock);
+	if (db == wm_line_db) {
+		mutex_unlock(&wm.lock);
+		return 0;
+	}
+	WRITE_ONCE(wm_line_db, db);
+	if (wm_line_at && wm.state == WM_RUNNING && !READ_ONCE(wm_gone))
+		ct20k1_line_in(wm.atc->hw, true, db);
+	mutex_unlock(&wm.lock);
+	return 1;
+}
+
+static const struct snd_kcontrol_new wm_linevol_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "DSP Line-In Capture Volume",
+	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+	.info = wm_linevol_info,
+	.get = wm_linevol_get,
+	.put = wm_linevol_put,
+	.tlv = { .p = wm_line_tlv },
+};
 
 /* not "DSP Mic ... Capture Volume": PipeWire's mic path uses the element "DSP Mic" as the input volume */
 static const struct snd_kcontrol_new wm_mic_boost_ctl = {
@@ -3317,6 +3626,16 @@ static void wm_register_controls(void)
 	    (wm.atc->hw->model == CTSB073X || wm.atc->hw->model == CTSB046X) &&
 	    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_mic_boost_ctl, wm.atc)))
 		wm_mic_boost_added = true;
+	if (!wm_line_added && wm_line_ok) {
+		struct snd_kcontrol *v = snd_ctl_new1(&wm_linevol_ctl, wm.atc);
+
+		if (v && !snd_ctl_add(wm.atc->card, v)) {	/* the volume first: the port's path needs both */
+			if (!snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_line_ctl, wm.atc)))
+				wm_line_added = true;
+			else
+				snd_ctl_remove(wm.atc->card, v);
+		}
+	}
 	if (wm.atc->hw->model == CTSB055X) {
 		if (!wm_mic_boost_added &&
 		    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_sb055x_boost_ctl, wm.atc)))
@@ -3422,7 +3741,7 @@ u32 ct_winmode_cap_channels(void)
 
 bool ct_winmode_rec_mono(void)
 {
-	return !READ_ONCE(wm_rec_stereo);
+	return !READ_ONCE(wm_rec_stereo) && !READ_ONCE(wm_line_at);
 }
 
 u32 ct_winmode_src(void)

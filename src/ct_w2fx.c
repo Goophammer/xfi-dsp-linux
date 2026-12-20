@@ -1715,8 +1715,9 @@ static void mic_apply(bool front)
 /* under fx.lock: the recorder on the rear ADC - left (SRC36's 4 AMOPs) = SRC24, right (SRC37's) = SRC25, 4 sample phases each */
 static void line_taps(void)
 {
+	/* plain reads (the Mic state's form, fx_rec_ok), not the load's words: in ent51 those are What U Hear's */
 	for (int i = 0; i < 8; i++)
-		amop_wr(tap_addr(i), with_x(fx_tap_fw[i][0], (i < 4 ? 0x181 : 0x191) + 0x400 * (i & 3)), fx_tap_fw[i][1]);
+		amop_wr(tap_addr(i), 0x70000001 | (((i < 4 ? 0x181 : 0x191) + 0x400 * (i & 3)) << 4), 0);
 }
 
 /* under fx.lock, fx.live, fx_mic_ok, fx_rec_ok; sleeps (I2C). The mic chain stays at 0 while the ADC changes inputs. */
@@ -1835,12 +1836,31 @@ static bool mic_layout_ok(const u8 *d, size_t off)
 	for (int i = 0; i < 8; i++)
 		if (((tap[i][0] >> 4) & 0x3FFF) != 0xE0C + 0x10 * i)
 			fx_tap_ok = false;
-	/* Line-In: the 8 AMOPs plain 'X x 1' reads (LO 0x7000xxx1, HI 0) into SRC36 (left) / SRC37 (right), converter 24 on the
-	 * rear ADC's left lane (25's right lane is checked above) - hp and ent51 both */
+	/* Line-In: the recorder's 8 AMOPs feed SRC36 (left) / SRC37 (right), converter 24 on the rear ADC's left lane (25's right
+	 * lane is checked above), and the Recording Source's Mic state writes them as plain 'X x 1' reads (LO 0x7000xxx1, HI 0).
+	 * (2026-12-18, as on the 20K1: the Mic STATE, not the load's last values - ent51's load leaves What U Hear's 0x6858.. there,
+	 * so Line-In was hp-only and in ent51 a switch registered by an earlier hp load silently did nothing.) */
 	fx_rec_ok = tap_seen == 0xFFFF && ((in[12][0] >> 4) & 0x3FFF) == 0x045 && ((in[13][0] >> 4) & 0x3FFF) == 0x145;
 	for (int i = 0; i < 8; i++)
-		if ((tap[i][0] & ~(0x3FFFu << 4)) != 0x70000001 || tap[i][1] || tap_src[i] != (i < 4 ? 36u : 37u))
+		if (tap_src[i] != (i < 4 ? 36u : 37u))
 			fx_rec_ok = false;
+	{
+		const struct fx_ctl *rc = find(FX_REC_SOURCE);
+		const struct fx_state *mic = NULL;
+
+		for (u32 k = 0; rc && k < rc->n_states; k++)
+			if (!strcmp(rc->st[k].label, "Mic"))
+				mic = &rc->st[k];
+		if (!mic || mic->n != 16)
+			fx_rec_ok = false;
+		for (u32 k = 0; fx_rec_ok && k < 16; k++) {
+			u32 a = mic->ops[2 * k] & 0x0FFFFFFF, v = mic->ops[2 * k + 1];
+
+			if (mic->ops[2 * k] >> 28 != OP_WRITE || a != FX_TAP_BASE + 0x80 * (k / 2) + 4 * (k & 1) ||
+			    (k & 1 ? v != 0 : (v & ~(0x3FFFu << 4)) != 0x70000001))
+				fx_rec_ok = false;
+		}
+	}
 	memcpy(fx_in_fw, in, sizeof(in));
 	memcpy(fx_tap_fw, tap, sizeof(tap));
 	memcpy(fx_gate_fw, gate, sizeof(gate));
@@ -2064,10 +2084,24 @@ static void jack_auto(void)
 #define FX_JACK_MS	1000
 static bool fx_auto_mute, fx_mute_added;
 static int fx_spk_on = -1;		/* what the poll last wrote, -1 = nothing yet */
-/* "DSP Front Headphones Playback Switch" (2026-12-18): output 12, the front panel's headphones; the tray turns it off while
- * the PipeWire port 'Rear Output' is picked with headphones in (speakers only). On by default; written by the poll. */
-static bool fx_fhp_want = true, fx_fhp_added;
-static int fx_fhp_on = -1;		/* what the poll last wrote, -1 = nothing yet */
+/*
+ * "DSP Rear Override Playback Switch" (2026-12-18, as on the 20K1: ct_winmode.c): PipeWire's port sets it ('Rear Output'
+ * on, 'Front Headphones' off). On = the speakers play despite Auto-Mute and the front panel's headphones (output 12) are
+ * off: the user picked the speakers with headphones in. Off acts at once and before the new port's volume (the put runs
+ * the poll and waits for it), on only FX_OVR_ON_MS later (WirePlumber's ~0.16 s on Rear Output after every DSP start, the
+ * autostart's alsactl restore). Replaces the tray's 'DSP Front Headphones' switch of the same day. Kept across a DSP reload
+ * (PipeWire only writes it on a port change); reset with the card.
+ */
+#define FX_OVR_ON_MS	300
+/* (card test 2026-12-18 18:37) the order was right (speakers muted 3 ms before the new volume), the burst stayed: an output's
+ * mute takes ~100 ms to act (the 20K1's GPIO 6 measured so). So the output that goes off does it in the put and the put waits
+ * FX_OVR_SETTLE_MS before returning (ACP sets the port's volume after it); the output that comes on does it after that volume:
+ * the speakers FX_OVR_ON_MS after 'on', the front panel FX_FRONT_ON_MS after 'off'. */
+#define FX_OVR_SETTLE_MS	200
+#define FX_FRONT_ON_MS	50
+static bool fx_rear_ovr, fx_rear_ovr_on;	/* the control / the speakers' override in effect */
+static bool fx_front_off;			/* the front panel off for the override (on at once, off delayed) */
+static int fx_fhp_on = -1;		/* output 12 as the poll last wrote it, -1 = nothing yet */
 static void jack_fn(struct work_struct *w);
 static DECLARE_DELAYED_WORK(jack_work, jack_fn);
 /*
@@ -2093,6 +2127,8 @@ static const struct snd_kcontrol_new fx_hp_jack_ctl = {
 	.get = hp_jack_get,
 };
 
+static const struct snd_kcontrol_new fx_ovr_ctl;	/* below, with its callbacks */
+
 void ct_w2fx_jack_create(struct ct_atc *atc)
 {
 	struct snd_kcontrol *k = snd_ctl_new1(&fx_hp_jack_ctl, NULL);
@@ -2103,6 +2139,11 @@ void ct_w2fx_jack_create(struct ct_atc *atc)
 	}
 	WRITE_ONCE(fx_hp_jack, false);
 	fx_hp_jack_kctl = k;
+	WRITE_ONCE(fx_rear_ovr, false);
+	WRITE_ONCE(fx_rear_ovr_on, false);
+	WRITE_ONCE(fx_front_off, false);
+	if (snd_ctl_add(atc->card, snd_ctl_new1(&fx_ovr_ctl, NULL)))	/* (frees it on failure; NULL = -EINVAL) */
+		dev_warn(atc->card->dev, "X-Fi 20K2: Rear Override control not created\n");
 }
 
 static void jack_fn(struct work_struct *w)
@@ -2121,12 +2162,12 @@ static void jack_fn(struct work_struct *w)
 		if (fx_hp_jack_kctl)
 			snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &fx_hp_jack_kctl->id);
 	}
-	if (READ_ONCE(fx_fhp_want) != fx_fhp_on) {
-		ct20k2_front_hp(fx.atc->hw, READ_ONCE(fx_fhp_want));
-		fx_fhp_on = READ_ONCE(fx_fhp_want);
+	if (fx.atc->hw->model == CTSB0880 && !READ_ONCE(fx_front_off) != fx_fhp_on) {
+		fx_fhp_on = !READ_ONCE(fx_front_off);
+		ct20k2_front_hp(fx.atc->hw, fx_fhp_on);
 		dev_info(fx.atc->card->dev, "X-Fi 20K2: front headphones output %s\n", fx_fhp_on ? "on" : "off");
 	}
-	on = !(READ_ONCE(fx_auto_mute) && !(d & (1 << 13)));
+	on = !(READ_ONCE(fx_auto_mute) && !(d & (1 << 13)) && !READ_ONCE(fx_rear_ovr_on));
 	if (on != fx_spk_on) {
 		ct20k2_speakers(fx.atc->hw, on);
 		dev_info(fx.atc->card->dev, "X-Fi 20K2: front headphones %s, speakers %s\n",
@@ -2177,30 +2218,85 @@ static int mute_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	return 1;
 }
 
-static int fhp_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+/* (Codex review 2026-12-19) the put and both delayed works decide and apply under this: an 'on' already running can no
+ * longer switch the speakers back on (or the front off) after the other port's write */
+static DEFINE_MUTEX(fx_ovr_lock);
+
+static void ovr_fn(struct work_struct *w)
 {
-	uv->value.integer.value[0] = READ_ONCE(fx_fhp_want);
+	guard(mutex)(&fx_ovr_lock);
+	if (!READ_ONCE(fx_rear_ovr) || READ_ONCE(fx_rear_ovr_on))
+		return;
+	WRITE_ONCE(fx_rear_ovr_on, true);
+	if (fx.atc && !READ_ONCE(fx.gone) && READ_ONCE(fx.live))
+		mod_delayed_work(system_wq, &jack_work, 0);
+}
+static DECLARE_DELAYED_WORK(ovr_work, ovr_fn);
+
+static void front_on_fn(struct work_struct *w)
+{
+	guard(mutex)(&fx_ovr_lock);
+	if (READ_ONCE(fx_rear_ovr) || !READ_ONCE(fx_front_off))
+		return;
+	WRITE_ONCE(fx_front_off, false);
+	if (fx.atc && !READ_ONCE(fx.gone) && READ_ONCE(fx.live))
+		mod_delayed_work(system_wq, &jack_work, 0);
+}
+static DECLARE_DELAYED_WORK(front_on_work, front_on_fn);
+
+/* the poll now, waited for, then the output's mute time: the next port's volume comes after it */
+static void ovr_apply_now(void)
+{
+	int spk = fx_spk_on, fhp = fx_fhp_on;
+
+	if (!fx.atc || READ_ONCE(fx.gone) || !READ_ONCE(fx.live))
+		return;
+	mod_delayed_work(system_wq, &jack_work, 0);
+	flush_delayed_work(&jack_work);
+	if ((spk == 1 && fx_spk_on == 0) || (fhp == 1 && fx_fhp_on == 0))	/* only when an output just went off */
+		msleep(FX_OVR_SETTLE_MS);
+}
+
+static int ovr_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(fx_rear_ovr);
 	return 0;
 }
 
-static int fhp_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+static int ovr_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	bool v = !!uv->value.integer.value[0];
 
-	if (v == READ_ONCE(fx_fhp_want))
+	/* 'on' only while the DSP is live (alsactl's restore at card-add; the autostart writes it off after its own restore) */
+	guard(mutex)(&fx_ovr_lock);	/* (a running ovr_fn / front_on_fn finishes first, then re-checks fx_rear_ovr) */
+	if (v == READ_ONCE(fx_rear_ovr) || (v && (!fx.atc || READ_ONCE(fx.gone) || !READ_ONCE(fx.live))))
 		return 0;
-	WRITE_ONCE(fx_fhp_want, v);
-	if (fx.atc && !READ_ONCE(fx.gone) && READ_ONCE(fx.live))
-		mod_delayed_work(system_wq, &jack_work, 0);
+	WRITE_ONCE(fx_rear_ovr, v);
+	if (v) {			/* Rear Output: the front panel off now, the speakers after the volume */
+		cancel_delayed_work(&front_on_work);
+		if (!READ_ONCE(fx_front_off) && fx.atc->hw->model == CTSB0880) {
+			WRITE_ONCE(fx_front_off, true);
+			ovr_apply_now();
+		}
+		mod_delayed_work(system_wq, &ovr_work, msecs_to_jiffies(FX_OVR_ON_MS));
+		return 1;
+	}
+	cancel_delayed_work(&ovr_work);	/* Front Headphones: the speakers muted now, the front panel after the volume */
+	if (READ_ONCE(fx_rear_ovr_on)) {
+		WRITE_ONCE(fx_rear_ovr_on, false);
+		ovr_apply_now();
+	}
+	if (READ_ONCE(fx_front_off))
+		mod_delayed_work(system_wq, &front_on_work, msecs_to_jiffies(FX_FRONT_ON_MS));
 	return 1;
 }
 
-static const struct snd_kcontrol_new fx_fhp_ctl = {
+static const struct snd_kcontrol_new fx_ovr_ctl = {
 	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-	.name = "DSP Front Headphones Playback Switch",
+	.name = "DSP Rear Override Playback Switch",
 	.info = snd_ctl_boolean_mono_info,
-	.get = fhp_get,
-	.put = fhp_put,
+	.get = ovr_get,
+	.put = ovr_put,
 };
 
 static const struct snd_kcontrol_new fx_mute_ctl = {
@@ -2971,10 +3067,6 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 			fx_mute_added = true;
 			added++;
 		}
-		if (!fx_fhp_added && !snd_ctl_add(fx.atc->card, snd_ctl_new1(&fx_fhp_ctl, NULL))) {
-			fx_fhp_added = true;
-			added++;
-		}
 		fx_spk_on = -1;			/* the load / a resume may have reset GPIO 11: write it again */
 		fx_fhp_on = -1;			/* ... and 12 */
 		mutex_lock(&fx.lock);
@@ -3098,6 +3190,8 @@ void ct_w2fx_free(void)
 	WRITE_ONCE(fx_route_in, false);
 	mutex_unlock(&fx.lock);
 	cancel_delayed_work_sync(&bass_work);
+	cancel_delayed_work_sync(&ovr_work);
+	cancel_delayed_work_sync(&front_on_work);
 	cancel_delayed_work_sync(&jack_work);
 	cancel_delayed_work_sync(&xover_work);
 	cancel_work_sync(&surround_work);
@@ -3108,7 +3202,9 @@ void ct_w2fx_free(void)
 	if (fx_fhp_on == 0)			/* nor with a silent front panel */
 		ct20k2_front_hp(fx.atc->hw, true);
 	fx_fhp_on = -1;
-	fx_fhp_want = true;
+	WRITE_ONCE(fx_rear_ovr, false);
+	WRITE_ONCE(fx_rear_ovr_on, false);
+	WRITE_ONCE(fx_front_off, false);
 	fx_hp_jack_kctl = NULL;			/* (the control goes with the card; the poll is stopped) */
 	fx_hp_jack = false;
 	mutex_lock(&fx.lock);
@@ -3119,7 +3215,7 @@ void ct_w2fx_free(void)
 	memset(fx.c, 0, sizeof(fx.c));
 	fx.n = 0;
 	fx.mismatch = false;
-	fx_boost_added = fx_jack_added = fx_mute_added = fx_fhp_added = fx_rtest_added = fx_ttest_added = fx_cutoff_added = false;
+	fx_boost_added = fx_jack_added = fx_mute_added = fx_rtest_added = fx_ttest_added = fx_cutoff_added = false;
 	fx_inuse_added = false;
 	WRITE_ONCE(fx_inuse_kctl, NULL);
 	fx_front_plug = fx_rear_jack = fx_auto_seen = -1;

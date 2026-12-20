@@ -62,6 +62,9 @@ if [ -w "$W2" ] && [ ! -w "$W" ]; then
 	# restore above brought back the one of the last shutdown (2026-12-02: Frequency shifter after a reboot). Off = the chain
 	# empty too (the driver keeps them in step).
 	amixer -q -c XFi cset iface=CARD,name='DSP Voice Effect' 0 2>/dev/null && log "voice effect off (as after every start)"
+	# ...and Rear Override (Rear Output's speakers with headphones in): PipeWire sets it, the restore must not (it acts only 0.3 s
+	# after 'on', so this comes in time; WirePlumber's restart below writes the port's own value) (2026-12-18)
+	amixer -q -c XFi cset name='DSP Rear Override Playback Switch' off 2>/dev/null
 	pw_rescan
 	exit 0
 fi

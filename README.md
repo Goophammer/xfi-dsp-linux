@@ -62,7 +62,6 @@ Rows that name a mode apply only to it; the others apply to all.
 | Switching between the modes in the tray app, without a reboot | ✅ |
 | **Not done** | |
 | 4.1 and 7.1 speakers | ❌ |
-| Line-In on the XtremeGamer | ❌ |
 | Digital input and output (S/PDIF, optical) | ❌ |
 | Dolby Digital Live and DTS Connect | ❌ |
 | MIDI: the card's SoundFont synthesizer and MIDI ports | ❌ |
@@ -139,7 +138,7 @@ On a Titanium, reboot after step 6: its driver can only be replaced with a power
 ### On the X-Fi Titanium
 
 - **Both modes**, switched from the tray in about 10 seconds without reloading the driver.
-- **Line-In** (Microphone tab: Record from **Line-In**, or the input port *Line In* in your desktop's sound settings): the rear pink jack becomes a stereo line input for a phone, a player, a console or another PC. The mic is off while it is chosen. *Hear Line-In through the card* plays it on the card while it is recorded, about 20 ms late: fine for music, too late to play an instrument live.
+- **Line-In** (Microphone tab: Record from **Line-In**, or the input port *Line In* in your desktop's sound settings): the rear pink jack becomes a stereo line input for a phone, a player, a console or another PC. The mic is off while it is chosen. *Line-In Monitor* plays it on the card while it is recorded, about 20 ms late: fine for music, too late to play an instrument live.
 - **Front panel:** the headphone jack works, and so does the front mic. **Mic jack: Auto** (Microphone tab, the default) records from the front mic while something is plugged into it and from the rear jack otherwise; **Rear** or **Front** picks one by hand. For the front mic **Mic Boost** sets its level, as the card has no analog boost for it.
 - **Sleep and wake** work. **Updating the driver needs a power cycle**: the Titanium only resets without power, so a plain reload leaves it silent. Reboot, or use `sudo ./src/xfi_dsp_install.sh reload` (a short S3 sleep: press a key once the screen is dark, or it wakes by itself after about 15 seconds; it refuses on PCs without S3).
 

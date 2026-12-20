@@ -19,6 +19,17 @@ ent) M=hp ;;		# dropped 2026-11-26: hp's CMSS-3D for: Speakers does what it did
 esac
 [ "$(id -u)" = 0 ] || { echo "run as root: pkexec xfi-dsp-mode $M"; exit 1; }
 
+# (2026-12-19) WirePlumber keeps the output port last picked BY HAND per card profile and restores it at every start - every
+# switch restarts it. Picked Rear Output once with headphones in, and every later switch came back on Rear Output (the
+# automatic switch on plug-in doesn't update that memory, nor does pactl set-sink-port: WirePlumber's state-routes.lua saves
+# only routes marked 'save'). While WirePlumber is stopped for the switch: forget the X-Fi's pick, so it starts on the best
+# port (Front Headphones if plugged in, else Rear Output). Only those lines; WP_STATE_FILE for the offline tests.
+forget_port_pick() {
+	local f=${WP_STATE_FILE:-$(getent passwd "$U" | cut -d: -f6)/.local/state/wireplumber/default-routes}
+	[ -f "$f" ] && runuser -u "$U" -- sed -i '/:profile:output:xfi-dsp/d' "$f" 2>/dev/null
+	return 0
+}
+
 # ---- X-Fi Titanium (2026-11-29): the other firmware IN the running driver - no reload (a Titanium needs a power cycle for
 # that); ~10 s of silence; the mode is saved only once it runs; PipeWire as for the XtremeGamer -------------------------------
 W2=/sys/kernel/xfi_dsp/winmode20k2
@@ -91,6 +102,7 @@ if [ -w "$W2" ] && [ ! -e /sys/kernel/xfi_dsp/winmode ]; then
 		return 1
 	}
 	pw_stop || exit 1		# (the tray shows the last line: 'Could not switch to ent51: the X-Fi is in use (...) - ...')
+	forget_port_pick
 	echo "== $M: loading it in the running driver (about 10 s)"
 	if ti_load "$M"; then
 		# exit 2 = the mode runs, but something around it failed (Codex final: was reported as plain success)
@@ -130,8 +142,11 @@ ERR=
 # (2026-12-18) ONE gap for the apps, as on the Titanium: WirePlumber stopped here, before the reload, and started once by the
 # PipeWire setup at the end (pw_install's restart) - rearm.sh (KEEP_AUDIO_STOPPED) and the autostart (XFI_NO_RESCAN) leave it
 # alone. Before, it came back three times during the switch (after insmod, after the DSP, after the PipeWire setup) and
-# every return was a break in the music. The EXIT trap starts it on every other way out. DSP Master is kept: the autostart's
-# alsactl restore puts back the last shutdown's value (a loud first moment when that was higher).
+# every return was a break in the music. The EXIT trap starts it on every other way out. DSP Master: the autostart's alsactl
+# restore puts back the last shutdown's value (a loud first moment when that was higher), so after it the LOWER of that and
+# the value of before stays (issue #6, 2026-12-18). Not simply the value of before: that is the old port's volume, and
+# when the port changes with the switch (Rear Output -> Front Headphones) it landed on the other port, e.g. a 45 %
+# speaker volume on the headphones. WirePlumber then sets the port's own saved volume.
 MASTER=$(amixer -c XFi cget 'name=DSP Master Playback Volume' 2>/dev/null | sed -n 's/.*: values=\([0-9]*\).*/\1/p' | head -1)
 # Auto-Mute into the new driver from its start (winmode_auto_mute): from 'off' the rear jacks played for a moment after the DSP
 # start with headphones in, until the autostart's alsactl restore turned it on again (2026-12-18)
@@ -139,6 +154,7 @@ AM=$(amixer -c XFi cget 'name=DSP Auto Mute Speakers Playback Switch' 2>/dev/nul
 AMARG=; [ "$AM" = on ] && AMARG=winmode_auto_mute=1
 trap 'as_user systemctl --user start wireplumber 2>/dev/null' EXIT
 as_user systemctl --user stop wireplumber 2>/dev/null
+forget_port_pick
 start() {	# $1 = mode
 	install -m 644 "/lib/firmware/ctxfi/xfi20k1-dsp-$1.bin" /lib/firmware/ctxfi/xfi20k1-dsp.bin || { ERR="installing the firmware failed"; return 1; }
 	echo "$1" > /etc/xfi-dsp-mode
@@ -153,7 +169,9 @@ start() {	# $1 = mode
 	*) ERR="the DSP is not running ($(cat /sys/kernel/xfi_dsp/winmode 2>/dev/null || echo 'no /sys/kernel/xfi_dsp/winmode'); see: journalctl -k)"
 	   echo "$ERR"; return 1 ;;
 	esac
-	[ -n "$MASTER" ] && amixer -q -c XFi cset 'name=DSP Master Playback Volume' "$MASTER" 2>/dev/null	# the volume of before
+	NOW=$(amixer -c XFi cget 'name=DSP Master Playback Volume' 2>/dev/null | sed -n 's/.*: values=\([0-9]*\).*/\1/p' | head -1)
+	[ -n "$MASTER" ] && { [ -z "$NOW" ] || [ "$NOW" -gt "$MASTER" ]; } &&
+		amixer -q -c XFi cset 'name=DSP Master Playback Volume' "$MASTER" 2>/dev/null	# never louder than before
 	echo "== PipeWire output for $1"
 	( cd "$S" && as_user env XFI_MODE="$1" ./src/xfi_dsp_install.sh pipewire >/dev/null ) ||
 		{ ERR="setting up the PipeWire output failed"; echo "$ERR"; return 1; }
