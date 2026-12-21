@@ -38,7 +38,7 @@ for d in /sys/bus/pci/devices/*; do
 		fi
 		echo "NOTE: this X-Fi Titanium (subsystem ${sv#0x}:${sd#0x}) is not a supported board (1102:0043). The driver keeps its"
 		echo "      DSP mode off there: it plays as a plain sound card. RAM and board-specific audio routing are not yet qualified."
-		[ "$sv" = 0x1102 ] && { [ "$sd" = 0x0041 ] || [ "$sd" = 0x0042 ]; } &&
+		[ "$sv" = 0x1102 ] && { [ "$sd" = 0x0041 ] || [ "$sd" = 0x0042 ] || [ "$sd" = 0x0045 ]; } &&
 			echo "      It is an SB0880: the install offers experimental strap-selected RAM support (untested)."
 		echo "      You can help: send the output of 'lspci -nnv -d 1102:000b' and 'journalctl -k -b | grep X-Fi'." ;;
 	esac
