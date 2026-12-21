@@ -310,10 +310,11 @@ sb0880_unqualified() {
 		[ "$(cat "$d/subsystem_vendor" 2>/dev/null)" = 0x1102 ] || continue
 		sd=$(cat "$d/subsystem_device" 2>/dev/null); rev=$(cat "$d/revision" 2>/dev/null)
 		case "$sd" in
-		0x0041|0x0042) ;;
+		0x0041|0x0042|0x0045) ;;
 		0x0043) if [ "${1:-}" != all ]; then case "$rev" in 0x03|0x04) continue ;; esac; fi ;;
 		*) continue ;;
 		esac
+
 		echo "1102:${sd#0x} rev ${rev#0x} ($(basename "$d"))"
 	done
 }

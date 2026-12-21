@@ -385,7 +385,10 @@ static int run(const __le32 *p, u32 n, bool halt)
  * subsystem. Only non-T=1 RAM types are admitted: Linux already set the PLL,
  * whereas Windows skips its PLL path for T=1. S=0 cannot fit our VMEM layout.
  */
-#define W2_DDR_COLD 0xFBE76640u
+static u32 w2_ddr_cold(unsigned int s)
+{
+	return s < 4 ? 0xFBE76520u : 0xFBE76640u;
+}
 static u32 w2_ddr_base(unsigned int t, unsigned int s)
 {
 	if (t > 3 || t == 1 || s < 1 || s > 5)
@@ -446,7 +449,7 @@ static int w2_ddr_adaptive_start(const __le32 *ops)
 	halt_dsp();
 	if (!w2_ddr_read(state))
 		return -ENODEV;
-	if (state[0] != W2_DDR_COLD) {
+	if (state[0] != w2_ddr_cold(w2.ram_size)) {
 		set_msg("card RAM controller changed state (%#x) - calibration refused", state[0]);
 		return -EAGAIN;
 	}
@@ -1104,8 +1107,8 @@ static int thread_fn(void *unused)
 
 		gone = gone || v == 0xFFFFFFFF;
 		calibrated = v == done;
-		cold = cold || v == W2_DDR_COLD;
-		all_cold = all_cold && v == W2_DDR_COLD;
+		cold = cold || v == w2_ddr_cold(w2.ram_size);
+		all_cold = all_cold && v == w2_ddr_cold(w2.ram_size);
 		v0 = v;
 		if (gone)
 			break;
@@ -1153,7 +1156,7 @@ static int thread_fn(void *unused)
 			set_msg("card RAM registers read all-ones - load abandoned");
 			goto rel;
 		}
-		if (state[0] != W2_DDR_COLD) {
+		if (state[0] != w2_ddr_cold(w2.ram_size)) {
 			set_msg("card RAM controller changed state (%#x) - not touching it", state[0]);
 			goto rel;
 		}
@@ -1833,8 +1836,11 @@ int ct_wm20k2_init(struct ct_atc *atc, struct kobject *kobj)
 		u64 bar_bytes = pci_resource_len(pci, 4);
 		bool valid = st != U32_MAX && sz != U32_MAX && sc < 6;
 
-		bool sb0880 = pci->subsystem_vendor == 0x1102 && pci->subsystem_device >= 0x0041 &&
-			      pci->subsystem_device <= 0x0043;
+		bool sb0880 = pci->subsystem_vendor == 0x1102 &&
+			      ((pci->subsystem_device >= 0x0041 &&
+				pci->subsystem_device <= 0x0043) ||
+			       pci->subsystem_device == 0x0045);
+
 		bool ram, legacy, qualified;
 		u32 state[5];
 
