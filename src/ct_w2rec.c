@@ -51,7 +51,8 @@ struct w2rec {
 
 static const struct snd_pcm_hardware w2rec_hw = {
 	.info		= SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_BATCH |
-			  SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+			  SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
+			  SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME,
 	.formats	= SNDRV_PCM_FMTBIT_S32_LE,
 	.rates		= SNDRV_PCM_RATE_48000,
 	.rate_min	= 48000,
@@ -194,6 +195,8 @@ static int w2rec_trigger(struct snd_pcm_substream *ss, int cmd)
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		spin_lock_irqsave(&r->lock, flags);
 		r->sync = true;
 		r->frames = r->ticks = r->bad = r->silent = 0;
@@ -205,6 +208,8 @@ static int w2rec_trigger(struct snd_pcm_substream *ss, int cmd)
 		dev_info(dev, "X-Fi 20K2 DSP capture: started\n");
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		spin_lock_irqsave(&r->lock, flags);
 		r->running = false;
 		spin_unlock_irqrestore(&r->lock, flags);
