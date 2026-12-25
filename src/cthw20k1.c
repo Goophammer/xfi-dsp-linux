@@ -2334,6 +2334,25 @@ int ct20k1_sb055x_input(struct hw *hw, bool line, bool boost)
 				   line ? 0x100 : 0x380 | (boost ? 4 : 0));
 }
 
+/* The digital input instead of the ADC. SB046x: the stock driver's ADC_NONE - no input on the ADC (register 0x2a = 0) and GPIO8
+ * low; ct20k1_mic_select or the Line-In code puts both back. SB073x: nothing to switch: its GPIO8 is an input (GPIOCTL 0xfe) and
+ * the stock driver has no ADC_NONE there (Codex review 2026-12-23 A1; this wrote GPIO8 on both, at every DSP load). Other GPIOs
+ * (notably rear mute) and the GPIOCTL directions stay as they are. Neither card has been tried with a cable. */
+int ct20k1_spdif_select(struct hw *hw, bool digital)
+{
+	if (hw->model == CTSB073X)
+		return 0;
+	if (hw->model != CTSB046X)
+		return -EINVAL;
+	if (digital) {
+		int err = ct20k1_codec_write(hw, 0x001a0080, 0x2a, 0x00);
+
+		if (err)
+			return err;		/* GPIO8 not touched (Codex recheck R4: it reported success) */
+	}
+	return gpio_rmw(hw, 0x100u, digital ? 0 : 0x100u);
+}
+
 /*
  * Windows' input select at the end of its start: ADC to mic, no boost, GPIO7 = mic (Linux leaves line-in selected), GPIOs
  * 3/4 outputs too. Raw writes: the driver is frozen in Windows mode, hw_write_20kx would drop them.

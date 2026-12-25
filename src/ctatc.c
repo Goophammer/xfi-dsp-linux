@@ -72,6 +72,12 @@ static const struct snd_pci_quirk subsys_20k2_list[] = {
 		      "SB0880", CTSB0880),
 	SND_PCI_QUIRK(PCI_VENDOR_ID_CREATIVE, PCI_SUBDEVICE_ID_CREATIVE_SB08803,
 		      "SB0880", CTSB0880),
+	/* The other Titaniums of Creative's 2.17 package (wdma_emu.inf): their XP board profiles are the same as 0043's.
+	 * Unknown to the plain driver, they lost the SB0880's 4x receiver settings (mic) and its mic/line/jack controls. */
+	SND_PCI_QUIRK(PCI_VENDOR_ID_CREATIVE, 0x0044, "SB0880", CTSB0880),
+	SND_PCI_QUIRK(PCI_VENDOR_ID_CREATIVE, 0x0045, "SB0880", CTSB0880),
+	SND_PCI_QUIRK(PCI_VENDOR_ID_CREATIVE, 0x0046, "SB0880", CTSB0880),
+	SND_PCI_QUIRK(PCI_VENDOR_ID_CREATIVE, 0x0048, "SB0880", CTSB0880),
 	SND_PCI_QUIRK(PCI_VENDOR_ID_CREATIVE, PCI_SUBDEVICE_ID_CREATIVE_SB1270,
 		      "SB1270", CTSB1270),
 	SND_PCI_QUIRK(0x160b, 0x0101, "OK0010", CTOK0010),

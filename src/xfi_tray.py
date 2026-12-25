@@ -23,7 +23,7 @@ import wave
 import cmath
 import math
 
-from PyQt6.QtCore import QPointF, QProcess, QRectF, QSize, QSocketNotifier, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QPointF, QProcess, QRectF, QSize, QSocketNotifier, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                          QRadialGradient)
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDial, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout,
@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, Q
 CARD = 'XFi'
 CONF = os.path.expanduser('~/.config/xfi-dsp/settings.json')
 SOURCE_CTL = 'DSP Recording Source'
+SOURCE_CAPTURE_CTL = SOURCE_CTL + ' Capture Enum'  # ALSA raw name; same simple-mixer name
 CMSS_CTL = 'DSP CMSS-3D Playback Switch'
 CMSS_LEVEL = 'DSP CMSS-3D Level Playback Volume'	# hp (and the archived ent): Creative's Stereo Envelopment slider, 0 = Front, 100 = Surround
 CMSS_MODE = 'DSP CMSS-3D Mode'		# XP-based 5.1 (2026-11-25): Xpand / Surround on the card; CMSS_LEVEL is then Xpand's level and
@@ -55,25 +56,31 @@ BANK_CTL = 'DSP EQ Custom Bank'			# hidden (iface CARD): the EQ bank computed he
 TONE_ENTRIES = ('Bass -', 'Bass +', 'Treble -', 'Treble +', 'Bass + Treble +')	# old fixed entries (in firmwares of
 # 2026-11-09 only), replaced by the Bass/Treble sliders: a saved one is converted
 EQ_SETTINGS = 'EQ'				# settings.json: the EQ page (custom bands, Bass, Treble, level)
-# Line-In (Titanium, 2026-12-03): the rear pink jack at line level, recorded in stereo; the mic is off meanwhile. PipeWire's input port
+# Line-In (Titanium, 2026-12-03): the rear FlexiJack at line level, recorded in stereo; the mic is off meanwhile. PipeWire's input port
 # 'Line In' switches it (the tray's third 'Record from' choice), its volume is the input chip's gain on the line
 LINE_SW, LINE_LEVEL = 'DSP Line-In Capture Switch', 'DSP Line-In Capture Volume'
 LINE_ITEM = 'Line-In'
+SPDIF_SW = 'DSP S/PDIF Capture Switch'	# temporary: never restore it
+SPDIF_ITEM = 'S/PDIF'
 LINE_HEAR = 'Hear Line-In'	# settings.json: the line played through the card (pw-loopback) while it is recorded
 HEAR_LATENCY_MS = 20		# pw-loopback's latency: fine for music, a console or another PC; too slow to play an instrument live
 NOT_SAVED = (LEVEL_CTL, MASTER_CTL,				# PipeWire remembers this
-             LINE_SW, LINE_LEVEL,			# ... and these: the Line In port and its volume
+             SPDIF_SW, LINE_SW, LINE_LEVEL,			# ... and these: the Line In port and its volume
              'DSP Voice Effect', 'DSP Voice Chain',	# always Off after a start: no surprise voice in a call
              'DSP Mic Jack In Use')			# read only: which jack the driver records now
-PORTS = {'Mic': 'xfi-dsp-mic', 'What U Hear': 'xfi-dsp-wuh', LINE_ITEM: 'xfi-dsp-linein'}
+PORTS = {'Mic': 'xfi-dsp-mic', 'What U Hear': 'xfi-dsp-wuh', LINE_ITEM: 'xfi-dsp-linein', SPDIF_ITEM: 'xfi-dsp-spdif'}
 EAX_CTL = 'DSP EAX Preset'		# hp: console presets and EAX 2.0 rooms on music
 EAX_SWITCH = 'DSP EAX Playback Switch'
 EAX_LEVEL = 'DSP EAX Level Playback Volume'
 EAX_AUDIO, EAX_MIC = 'DSP EAX Audio Playback Switch', 'DSP EAX Mic Playback Switch'
 EAX_REC, EAX_REC_LEVEL = 'DSP EAX Recording Playback Switch', 'DSP EAX Recording Level Playback Volume'
+EAX_TARGETS = ((EAX_AUDIO, 'PC Audio', 'Speaker'), (EAX_MIC, 'Mic Monitor', 'Microphone'),
+               (EAX_REC, 'Recording', 'Voice'))
 VOICE_CTL, VOICE_LEVEL = 'DSP Voice Effect', 'DSP Voice Level Playback Volume'	# hp: effects on the mic
 VOICE_FREQ = 'DSP Voice Frequency Playback Volume'
 VOICE_MON, VOICE_REC = 'DSP Voice Monitor Playback Switch', 'DSP Voice Recording Playback Switch'
+VOICE_TARGETS = ((VOICE_MON, 'Mic Monitor', 'Microphone'), (VOICE_REC, 'Recording', 'Voice'))
+APPLY_TARGETS = {'EAX': EAX_TARGETS, 'Voice': VOICE_TARGETS}
 VOICE_NAMES = {'Pitch': 'Pitch shifter', 'Frequency': 'Frequency shifter', 'Ring': 'Ring modulator', 'Morpher': 'Vocal morpher',
                'AutoWah': 'Auto wah', 'EQ': 'Parametric EQ'}
 VOICE_SET = 'voice'		# settings.json: {effect: {setting: slider position}} of the effects whose words are computed here (VOICE_SLIDERS)
@@ -86,14 +93,19 @@ VOICE_DELAY = ('Pitch', 'Chorus', 'Flanger')	# they share the card's one delay l
 CHAIN_MAX = 4			# more and the DSP runs out of time (test 2026-12-02: 8 heavy effects broke all audio)
 # Titanium (2026-12-02): Rear / Front / Auto; the driver says which jack Auto uses now (read only)
 MIC_JACK, MIC_JACK_USE = 'DSP Mic Jack', 'DSP Mic Jack In Use'
+# one setting for all modes, at the top of settings.json: where the mic is plugged in doesn't change with the mode (2026-12-23:
+# saved per mode, 5.1 still had 'Front' from before Auto = a silent mic there)
+SHARED = (MIC_JACK,)
 JACK_TIP = ('Auto: the front-panel mic while something is plugged into it, otherwise the rear jack.\n'
             'Rear or Front: that jack, whatever is plugged in.')
 VOICE_TIP = {VOICE_MON: 'With Mic Monitor on you hear yourself with the effect, instead of your plain voice',
              VOICE_REC: 'Recordings, calls and Discord get your voice with the effect only, not your plain voice'}
-EAX_TIP = {EAX_REC: 'Your voice is recorded with the room: calls and Discord hear it too.\n'
-                    'The card has one reverb: with \'Apply to PC audio\' on, the echo of what the PC plays is recorded too,\n'
+EAX_TIP = {EAX_AUDIO: 'Apply the EAX room to PC playback',
+           EAX_MIC: 'Apply the EAX room to your microphone monitor',
+           EAX_REC: 'Your voice is recorded with the room: calls and Discord hear it too.\n'
+                    'The card has one reverb: with PC Audio on, the echo of what the PC plays is recorded too,\n'
                     'and you hear the echo of your voice (X-Fi Titanium: only while a program records the mic).\n'
-                    'Untick \'Apply to PC audio\' to avoid both.',
+                    'Turn PC Audio off to avoid both.',
            EAX_REC_LEVEL: 'How strong the room is in the recording (your voice itself does not change)'}
 EAX_RAW = 'DSP EAX Custom Room'	# hidden (iface CARD): the words of an edited room, computed here
 EAX_CUSTOM = 'eax_room'		# settings.json: {'custom': bool, 'base': preset, 'room': {...}}
@@ -117,14 +129,23 @@ SWITCH = '/usr/local/sbin/xfi-dsp-mode'	# root helper (pkexec; polkit rule from 
 # the modes the tray switches between. gamehp (Game, headphones) was dropped 2026-11-25 (hp replaces it), ent (stereo speakers)
 # 2026-11-26 (hp's CMSS-3D for: Speakers); a firmware of theirs that is still loaded (an old install, a test) is still recognised
 # (loaded_mode, OUT_MAP) and keeps its saved settings
-MODES = [('hp', 'Headphones/stereo (7.1 downmix)'), ('ent51', 'Entertainment, 5.1 speakers')]
+MODES = [('hp', 'Headphones/stereo (7.1 downmix)'), ('ent51', 'Entertainment, 5.1 speakers'),
+         ('ent71', 'Entertainment, 7.1 speakers')]	# ent71 (2026-12-23) from the Titanium; 20K1 cards since 2026-12-24 (heard on the XtremeGamer)
+PLUG_TIP = ('\nThe side speakers need plugs with four contacts (right on the gray jack, left on the orange one);\n'
+            'with ordinary plugs they stay silent: use 5.1 then.')		# 20K1 cards: no side jack
+WM_CHANNELS = '/sys/kernel/xfi_dsp/channels'	# 20K1 driver: the running firmware's channels (ent51 6, ent71 and hp 8, 0 none)
+
+
+def mode_name(m, d):
+    """a mode's short name for buttons and boxes; d = its description from installed_modes"""
+    return {'hp': 'Stereo', 'ent51': '5.1 speakers', 'ent71': '7.1 speakers'}.get(m, d)	# (hp = headphones or stereo speakers: CMSS-3D for picks; user 2026-12-19)
 
 
 WM2_STATE = '/sys/kernel/xfi_dsp/winmode20k2'	# X-Fi Titanium (20K2), dev stage (analysis/ti20k2/daily/xfi-ti-daily.sh)
 
 
 TI_SWITCH = '/var/lib/xfi-ti/xfi-ti-daily.sh'	# the Titanium's root helper (pkexec): 'mode hp|ent51' in the running driver
-TI_FW = {'hp': '/lib/firmware/ctxfi/xfi20k2-dsp-hp.bin', 'ent51': '/lib/firmware/ctxfi/xfi20k2-dsp-ent51.bin'}
+TI_FW = {m: f'/lib/firmware/ctxfi/xfi20k2-dsp-{m}.bin' for m, _ in MODES}
 
 
 def titanium():
@@ -145,8 +166,9 @@ def installed_modes():
 
 
 JACK_CTL = 'Front Headphone Jack'	# driver (20K1 + Titanium): the front-panel headphone sense, a standard ALSA jack control (issue #6)
-AUTO_HP = 'auto_hp_switch'		# settings.json: switch ent51 -> hp while front headphones are in (tray menu)
-AUTO_BACK = 'auto_hp_back'		# settings.json: the switch to hp was the plug's - unplugging goes back to ent51
+AUTO_HP = 'auto_hp_switch'		# settings.json: switch ent51 / ent71 -> hp while front headphones are in (tray menu)
+AUTO_BACK = 'auto_hp_back'		# settings.json: the switch to hp was the plug's - unplugging goes back to this mode (true = ent51,
+					# as saved before ent71 existed)
 
 
 def read_jack():
@@ -156,6 +178,38 @@ def read_jack():
         return None
     m = re.search(r': values=(on|off)', r.stdout)
     return None if not m else m.group(1) == 'on'
+
+
+JACKS_CTL = 'Jack Inputs'		# driver (Titanium): the card's input pins, bit n = input n, -1 = not read yet (ct_w2fx.c)
+# the Jacks tab (2026-12-23, user: a plug diagram like Creative's console): [(place, colour, what it is, key, input pin, its level while
+# plugged)], pin None = not known (the tab says so). X-Fi Titanium: 13 / 8 / 7 from the XP jack trace 2026-11-28, the speaker jacks measured
+# on the card with jack_finder.py 2026-12-23 (Windows' driver senses them on one pin each too)
+JACKS = [('rear', '#3f7fd0', 'FlexiJack (Microphone / Line-In)', 'mic', 7, 1),	# from the top as on the card's bracket (user 2026-12-23)
+         ('rear', '#3fa34d', 'Front Left / Front Right', 'front', 3, 1),
+         ('rear', '#9aa0a6', 'Side Left / Side Right', 'side', 6, 1),
+         ('rear', '#e8792b', 'Center / Subwoofer', 'center', 4, 1),
+         ('rear', '#2b2d31', 'Rear Left / Rear Right', 'back', 5, 1),
+         ('rear', '#2b2d31', 'S/PDIF Out (optical)', 'spdifout', 18, 1),	# no plug sense: bit 18 = sending
+         ('rear', '#2b2d31', 'S/PDIF In (optical)', 'spdifin', 16, 1),		# bit 16 = locked on a signal, 17 = receiver on
+         ('front', '#3fa34d', 'Headphones', 'fronthp', 13, 0),
+         ('front', '#e58aa6', 'Microphone', 'frontmic', 8, 0)]
+JACKS_USED = {'hp': ('front',), 'ent51': ('front', 'center', 'back'), 'ent71': ('front', 'side', 'center', 'back')}	# speaker jacks with sound
+
+
+def read_jacks():
+    """the card's input pins (JACKS_CTL): an int, -1 not read yet, None no such control (XtremeGamer, older driver)"""
+    r = run('amixer', '-c', CARD, 'cget', f'iface=CARD,name={JACKS_CTL}')
+    m = None if r is None or r.returncode else re.search(r': values=(-?\d+)', r.stdout)
+    return None if not m else int(m.group(1))
+
+
+def jack_states(pins):
+    """{key: True plugged, False empty, None not known}"""
+    ok = pins is not None and pins >= 0
+    st = {key: ((pins >> pin & 1) == level if ok and pin is not None else None) for _, _, _, key, pin, level in JACKS}
+    if ok and not pins >> 17 & 1:
+        st['spdifin'] = None		# the receiver is off (winmode_spdif=0): nothing to say about a signal
+    return st
 
 
 AUTOMUTE_CTL = 'DSP Auto Mute Speakers Playback Switch'	# its row gets the 'Headphones in: switch to Stereo mode' box under it
@@ -176,7 +230,9 @@ PSET = os.path.expanduser('~/.local/share/xfi-dsp/xfi-dsp.conf')	# PipeWire prof
 OUT_MAP = {'gamehp': 'front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right',
            'ent': 'left,right', 'hp': 'front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right',
            'ent51': 'front-left,front-right,front-center,lfe,rear-left,rear-right'}
-UPMIX_OFF = os.path.expanduser('~/.config/pipewire/client.conf.d/xfi-dsp-upmix.conf')	# ent51 only
+OUT_MAP['ent71'] = OUT_MAP['hp']
+SPEAKER_MODES = ('ent51', 'ent71')	# the same controls: told apart by the driver's '(mode X)' (Titanium) or WM_CHANNELS
+UPMIX_OFF = os.path.expanduser('~/.config/pipewire/client.conf.d/xfi-dsp-upmix.conf')	# the speaker modes only
 
 
 def pipewire_fits(mode):
@@ -187,13 +243,31 @@ def pipewire_fits(mode):
     except (OSError, IndexError):
         return None
     cmap = next((l.split('=', 1)[1].strip() for l in lines if l.startswith('channel-map')), None)
-    return cmap == OUT_MAP[mode] and os.path.exists(UPMIX_OFF) == (mode == 'ent51')
+    return cmap == OUT_MAP[mode] and os.path.exists(UPMIX_OFF) == (mode in SPEAKER_MODES) and spdif_name_fits()
+
+
+def spdif_name_fits():
+    """the port 'S/PDIF In' says '(untested)' on the 20K1 cards only: written by the installer, wrong after a card swap"""
+    try:
+        name = next(l for l in open(os.path.join(os.path.dirname(PSET), 'xfi-dsp-spdif.conf')) if l.startswith('description'))
+    except (OSError, StopIteration):
+        return True
+    return ('(untested)' in name) != titanium()
 
 
 def loaded_mode(ctls):
     """the mode of the firmware that is running, from its controls (the installed one may differ: xfi_test.sh)"""
     if BR_CTL in ctls:
-        return 'ent51'
+        # never /etc/xfi-dsp-mode: after an install it names the mode the next boot starts, and the tray stored one mode's settings
+        # under the other (Codex review 2026-12-24 A2). No WM_CHANNELS: a driver of before 12-24.2, released only without ent71 here.
+        # None: the DSP stopped or loads again since the controls were read
+        try:
+            if not titanium():
+                return {'6': 'ent51', '8': 'ent71'}.get(open(WM_CHANNELS).read().strip())
+            m = re.search(r'\(mode (\w+)\)', open(WM2_STATE).read())
+        except OSError:
+            m = None
+        return m.group(1) if m and m.group(1) in SPEAKER_MODES else 'ent51'
     if EAX_CTL in ctls:
         return 'hp'
     if 'DSP EAX Playback Volume' in ctls:
@@ -219,9 +293,9 @@ LAYOUT = [
     ('Effects', 'DSP Subwoofer Level Playback Volume', 'Subwoofer Level', None),
     ('EAX', EAX_SWITCH, 'EAX', None),
     ('EAX', EAX_CTL, 'Preset', EAX_LEVEL),
-    ('EAX', 'DSP EAX Audio Playback Switch', 'Apply to PC audio', None),
-    ('EAX', 'DSP EAX Mic Playback Switch', 'Apply to Mic Monitor', None),
-    ('EAX', EAX_REC, 'Apply to recording', EAX_REC_LEVEL),
+    ('EAX', EAX_AUDIO, 'PC Audio', None),
+    ('EAX', EAX_MIC, 'Mic Monitor', None),
+    ('EAX', EAX_REC, 'Recording', EAX_REC_LEVEL),
     ('Voice', VOICE_CTL, 'Effect', VOICE_LEVEL),
     ('Voice', 'DSP Voice Pitch Playback Volume', 'Pitch', None),
     ('Voice', VOICE_FREQ, 'Shift', None),
@@ -230,26 +304,25 @@ LAYOUT = [
     ('Voice', 'DSP Voice Morpher A', 'From', None),
     ('Voice', 'DSP Voice Morpher B', 'To', None),
     ('Voice', 'DSP Voice Morpher Rate Playback Volume', 'Speed', None),
-    ('Voice', VOICE_MON, 'Apply to Mic Monitor', None),
-    ('Voice', VOICE_REC, 'Apply to recording', None),
+    ('Voice', VOICE_MON, 'Mic Monitor', None),
+    ('Voice', VOICE_REC, 'Recording', None),
     ('EQ', EQ_CTL, 'Preset', 'DSP EQ Level Playback Volume'),
-    ('Microphone', MIC_JACK, 'Mic jack', None),			# Titanium: rear, front-panel mic, or Auto
-    ('Microphone', LEVEL_CTL, 'Mic Level', None),
-    ('Microphone', ANALOG_IN, 'Analog input', None),
-    ('Microphone', BOOST_CTL, 'Mic Boost', None),
-    ('Microphone', BOOST_SW, 'Mic Boost', None),
-    ('Microphone', WUH_LEVEL, 'What U Hear level', None),
-    ('Microphone', LINE_LEVEL, 'Line-In level', None),	# Titanium, SB073x/SB046x: + the 'Line-In Monitor' box under it (add_control)
-    ('Microphone', 'DSP Mic Monitor Playback Switch', 'Mic Monitor', MON_LEVEL),
-    ('Microphone', 'DSP EAX Playback Volume', 'EAX', None),
-    ('Microphone', 'DSP Mic Environment Playback Volume', 'Mic FX', None),
+    ('Recording', MIC_JACK, 'Mic jack', None),			# Titanium: rear, front-panel mic, or Auto
+    ('Recording', LEVEL_CTL, 'Mic Level', None),
+    ('Recording', ANALOG_IN, 'Analog input', None),
+    ('Recording', BOOST_CTL, 'Mic Boost', None),
+    ('Recording', BOOST_SW, 'Mic Boost', None),
+    ('Recording', WUH_LEVEL, 'What U Hear level', None),
+    ('Recording', LINE_LEVEL, 'Line-In level', None),	# Titanium, SB073x/SB046x: + the 'Line-In Monitor' box under it (add_control)
+    ('Recording', 'DSP Mic Monitor Playback Switch', 'Mic Monitor', MON_LEVEL),
+    ('Recording', 'DSP EAX Playback Volume', 'EAX', None),
+    ('Recording', 'DSP Mic Environment Playback Volume', 'Mic FX', None),
 ]
 LAYOUT += [('Channels', n, l, None) for n, l in CH_CTLS]
-TABS = ['Effects', 'EAX', 'EQ', 'Channels', 'Microphone', 'Voice']
+TABS = ['Effects', 'EAX', 'EQ', 'Channels', 'Recording', 'Voice', 'Jacks']	# Jacks: only with the driver's 'Jack Inputs' (Titanium)
 # the controls that start a card on a tab page (an effect's switch, or a group's first control); the rest join the card above
 CARD_HEADS = {CMSS_CTL, 'DSP Crystalizer Playback Switch', 'DSP SVM Playback Switch', 'DSP Bass Boost Playback Switch', BR_CTL,
               EAX_SWITCH, VOICE_CTL, 'DSP Mic Monitor Playback Switch', SOURCE_CTL}
-BESIDE = {'DSP EAX Mic Playback Switch': 'DSP EAX Audio Playback Switch', VOICE_REC: VOICE_MON}	# switches shown on the same row as another, to its right
 SUB_LABEL = {CMSS_LEVEL: 'Front', EAX_LEVEL: 'EAX level', EAX_REC_LEVEL: 'Recording level',
              'DSP Bass Boost Cutoff Playback Volume': 'Cutoff', XOVER_CTL: 'Crossover Frequency',
              'DSP SVM Strength Playback Volume': 'Strength'}	# a control's sliders: 'Level' unless named here
@@ -664,14 +737,15 @@ class ModeSegments(QWidget):
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(0)
         self.data, self.btns = [], []
-        names = {'hp': 'Stereo', 'ent51': '5.1 speakers'}	# (hp = headphones or stereo speakers: CMSS-3D for picks; user 2026-12-19)
+        short = len(modes) > 2 and (skin_opt('studio') or skin_opt('console'))	# their narrow column: '5.1', '7.1'
         for i, (m, d) in enumerate(modes):
-            b = QPushButton(names.get(m, d))
+            name = mode_name(m, d)
+            b = QPushButton(name.replace(' speakers', '') if short else name)
             b.setObjectName('Seg')
             b.setCheckable(True)
             b.setProperty('first', i == 0)
             b.setProperty('last', i == len(modes) - 1)
-            b.setToolTip(f'{d} (mode {m}): about 10 s without sound; the next boot starts it too')
+            b.setToolTip(f'{d} (mode {m}): about 10 s without sound; the next boot starts it too' + (PLUG_TIP if m == 'ent71' and not titanium() else ''))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _, m=m: (self.setCurrentIndex(self.findData(current())), pick(m)))
             h.addWidget(b, 1)
@@ -844,11 +918,23 @@ def tab_icon(name, off, on):
             for a in (-150, -90, -30, 30, 90, 150):
                 r = math.radians(a - 90)
                 p.drawEllipse(QPointF(9 * math.cos(r), 9 * math.sin(r)), 1.7, 1.7)
-        elif name == 'Microphone':
+        elif name == 'Speaker':
+            p.drawRect(QRectF(-9, -3, 5, 6))
+            p.drawLine(QPointF(-4, -3), QPointF(2, -8))
+            p.drawLine(QPointF(2, -8), QPointF(2, 8))
+            p.drawLine(QPointF(2, 8), QPointF(-4, 3))
+            for r in (5, 9):
+                p.drawArc(QRectF(2-r, -r, 2*r, 2*r), -50*16, 100*16)
+        elif name in ('Microphone', 'Recording'):
             p.drawRoundedRect(QRectF(-3.5, -9, 7, 11), 3.5, 3.5)
             p.drawArc(QRectF(-7, -6, 14, 12), 200 * 16, 140 * 16)
             p.drawLine(QPointF(0, 6), QPointF(0, 9))
             p.drawLine(QPointF(-4, 9), QPointF(4, 9))
+        elif name == 'Jacks':				# a plug
+            p.drawLine(QPointF(-10, 0), QPointF(-6, 0))
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(-6, -4, 8, 8), 1.5, 1.5)
+            p.drawLine(QPointF(2, 0), QPointF(9, 0))
         elif name == 'Voice':				# a waveform
             path = QPainterPath()
             path.moveTo(-9, 0)
@@ -863,7 +949,7 @@ def tab_icon(name, off, on):
 
 
 # ---- the header and the output meter (2026-11-30) ----------------------------------------------------------------------
-MODE_BADGE = {'hp': 'HEADPHONES · 7.1', 'ent51': '5.1 SPEAKERS', 'gamehp': 'GAME · 7.1', 'ent': 'STEREO SPEAKERS'}
+MODE_BADGE = {'hp': 'HEADPHONES · 7.1', 'ent51': '5.1 SPEAKERS', 'ent71': '7.1 SPEAKERS', 'gamehp': 'GAME · 7.1', 'ent': 'STEREO SPEAKERS'}
 CH_SHORT = {'front-left': 'FL', 'front-right': 'FR', 'front-center': 'C', 'lfe': 'LFE', 'rear-left': 'RL', 'rear-right': 'RR',
             'side-left': 'SL', 'side-right': 'SR', 'left': 'L', 'right': 'R'}
 
@@ -887,6 +973,19 @@ def card_model():
         if dev == 0x0005:
             return 'XTREMEGAMER' if sub in (0x0029, 0x0031) else {0x0021: 'SB046X', 0x0022: 'SB055X', 0x002f: 'SB055X'}.get(sub, '')
     return ''
+
+
+def titanium_board():
+    """the X-Fi Titanium's subsystem device id (0x0043, ...), None without one"""
+    base = '/sys/bus/pci/devices'
+    for d in sorted(os.listdir(base) if os.path.isdir(base) else []):
+        try:
+            v = [int(open(f'{base}/{d}/{f}').read().strip(), 16) for f in ('vendor', 'device', 'subsystem_device')]
+        except (OSError, ValueError):
+            continue
+        if v[:2] == [0x1102, 0x000b]:
+            return v[2]
+    return None
 
 
 class Wordmark(QWidget):
@@ -1285,6 +1384,14 @@ def run(*cmd):
 
 
 CTL_IFACE = {}		# name -> its iface as the driver registered it (parse_contents): write_control uses it
+CTL_REAL_NAME = {}	# keep the logical source name for old and new drivers
+
+
+def register_ctl_name(iface, name):
+    logical = SOURCE_CTL if name == SOURCE_CAPTURE_CTL else name
+    CTL_IFACE[logical] = iface
+    CTL_REAL_NAME[logical] = name
+    return logical
 
 
 def parse_contents(text):
@@ -1294,8 +1401,7 @@ def parse_contents(text):
         m = re.match(r"numid=\d+,iface=(\w+),name='(.*)'", line)
         if m:
             cur = {'type': None, 'value': None, 'min': 0, 'max': 0, 'items': [], 'count': 1}
-            out[m.group(2)] = cur
-            CTL_IFACE[m.group(2)] = m.group(1)
+            out[register_ctl_name(m.group(1), m.group(2))] = cur
         elif cur is None:
             continue
         elif line.startswith('  ; type='):
@@ -1380,9 +1486,15 @@ def dsp_state():
         return 'idle'
     try:
         with open(WM_STATE) as f:
-            return (f.read().split() or ['idle'])[0].rstrip(':')
+            s = (f.read().split() or ['idle'])[0].rstrip(':')
     except OSError:
         return 'not loaded'		# our driver isn't loaded, e.g. another kernel
+    if s == 'running':		# ... and its controls are all there? (Codex recheck 2026-12-24 R2: else the mode was guessed from half of them)
+        try:
+            s = 'loading' if open(WM_CHANNELS).read().strip() == '0' else s
+        except OSError:
+            pass			# a driver that doesn't say
+    return s
 
 
 BASS_SW = 'DSP Bass Boost Playback Switch'
@@ -1552,8 +1664,8 @@ def write_control(name, value):
         for line in (r.stdout.splitlines() if r else []):
             m = re.match(r"numid=\d+,iface=(\w+),name='(.*)'", line)
             if m:
-                CTL_IFACE[m.group(2)] = m.group(1)
-    run('amixer', '-q', '-c', CARD, 'cset', f'iface={CTL_IFACE.get(name, "MIXER")},name={name}', str(value))
+                register_ctl_name(m.group(1), m.group(2))
+    run('amixer', '-q', '-c', CARD, 'cset', f'iface={CTL_IFACE.get(name, "MIXER")},name={CTL_REAL_NAME.get(name, name)}', str(value))
 
 
 def nudge_level():
@@ -1579,16 +1691,43 @@ def xfi_source():
     return None
 
 
-def set_source(item, ctl, line=False):
+def set_source(item, ctl, line=False, spdif=False):
     """Through PipeWire when it has the port, so that it knows; straight to the controls otherwise (line: the card has
     Line-In - its switch on for Line-In, off for the other two)"""
+    SleepInput.user_picked()
+    # (2026-12-21) S/PDIF has its own PipeWire port now ('S/PDIF In', xfi-dsp-spdif.conf): through it, so the desktop shows
+    # it; the source written too, in case the port was already the selected one. Without the port: straight to the driver.
+    if item == SPDIF_ITEM:
+        name = xfi_source()
+        if name and item in ctl['items']:
+            r = run('pactl', 'set-source-port', name, PORTS[SPDIF_ITEM])
+            if r is not None and r.returncode == 0:
+                write_control(SOURCE_CTL, ctl['items'].index(item))
+                return
+        if item in ctl['items']:
+            write_control(SOURCE_CTL, ctl['items'].index(item))
+        elif spdif:
+            if line:
+                write_control(LINE_SW, False)
+            write_control(SPDIF_SW, True)
+        return
+    # Selecting the already active PipeWire port may be a no-op; release
+    # experimental capture explicitly before asking for any ordinary source.
+    if spdif:
+        write_control(SPDIF_SW, False)
     name = xfi_source()
     if name:
         r = run('pactl', 'set-source-port', name, PORTS.get(item, ''))
         if r is not None and r.returncode == 0:
+            # The port may already be selected even after an alsamixer source change.
+            if LINE_ITEM in ctl['items']:
+                write_control(SOURCE_CTL, ctl['items'].index(item))
             if item == 'Mic':
                 nudge_level()
             return
+    if LINE_ITEM in ctl['items']:
+        write_control(SOURCE_CTL, ctl['items'].index(item))
+        return
     if item == LINE_ITEM:
         write_control(LINE_SW, 1)
         return
@@ -1625,6 +1764,12 @@ def load_settings():
         if isinstance(d, dict):
             for k in UPMIX_KEYS:
                 d.pop(k, None)
+    if isinstance(m, dict):		# SHARED was saved per mode until 2026-12-23: hp's becomes everyone's, else the first mode's that has one
+        parts = [m[k] for k in sorted(m, key=lambda k: k not in ('ti-hp', 'hp')) if isinstance(m[k], dict)]
+        for name in SHARED:
+            old = [d.pop(name) for d in parts if name in d]
+            if old:
+                s.setdefault(name, old[0])
     return s
 
 
@@ -1639,6 +1784,9 @@ def save_settings(s):
 def restore(ctls, saved):
     """Your settings, in LAYOUT order, where the card differs."""
     order = [n for _, c, _, l in LAYOUT for n in (c, *subs(l))]
+    # Surround's level has no row of its own (one slider with Xpand's): saved, but never restored until 2026-12-23. After
+    # the mode and Xpand's level
+    order.insert(1 + max(order.index(n) for n in (CMSS_MODE, CMSS_LEVEL)), CMSS_SURR)
     for name in order:
         if name in NOT_SAVED:
             continue			# remembered elsewhere (an old settings file may still have them)
@@ -1813,6 +1961,8 @@ class CmssTest(QWidget):
         self.btn = QPushButton(self.idle)
         self.btn.setToolTip('A helicopter flies round you (7.1 sound, 45 s). Switch CMSS-3D while it plays to hear the difference')
         self.btn.clicked.connect(lambda: self.stop() if self.proc else self.start())
+        self.unsay = QTimer(self, singleShot=True, interval=3000)	# the button's own text again; goes with the widget (a mode switch rebuilds it)
+        self.unsay.timeout.connect(self.unsaid)		# (a method, not a lambda: Qt drops it with the widget)
         v.addWidget(self.btn)
         self.setFixedWidth(max(120, round(152 * self.k)) if compact else 152)
         self.tick = QTimer(self, interval=40)
@@ -1864,7 +2014,10 @@ class CmssTest(QWidget):
 
     def say(self, text):
         self.btn.setText(text)
-        QTimer.singleShot(3000, lambda: self.btn.setText('Stop' if self.proc else self.idle))
+        self.unsay.start()
+
+    def unsaid(self):
+        self.btn.setText('Stop' if self.proc else self.idle)
 
     def play_target(self, target):
         self.stop()
@@ -1977,6 +2130,9 @@ VOICES = '/usr/share/sounds/alsa'	# alsa-utils' speaker-test voices ('Front Left
 # from the front, its voice - the subwoofer has none: a rumble, as the Channels tab's LFE test)
 SPK_51 = [('front-left', -60, 'Front_Left.wav'), ('front-center', 0, 'Front_Center.wav'), ('front-right', 60, 'Front_Right.wav'),
           ('rear-right', 120, 'Rear_Right.wav'), ('rear-left', -120, 'Rear_Left.wav'), ('lfe', None, None)]	# 60 deg apart round the listener (user 2026-12-01: the fronts were bunched up)
+SPK_SETS = {'ent71': [('front-left', -45, 'Front_Left.wav'), ('front-center', 0, 'Front_Center.wav'), ('front-right', 45, 'Front_Right.wav'),
+                      ('side-right', 90, 'Side_Right.wav'), ('rear-right', 135, 'Rear_Right.wav'), ('rear-left', -135, 'Rear_Left.wav'),
+                      ('side-left', -90, 'Side_Left.wav'), ('lfe', None, None)]}	# other modes: SPK_51
 SPK_GAP = 0.35		# s of silence between two speakers in the round
 SPK_RUMBLE = 1.5	# s of the subwoofer's rumble
 
@@ -1984,7 +2140,7 @@ SPK_RUMBLE = 1.5	# s of the subwoofer's rumble
 def spk_sound(name, rate=None):
     """one speaker's part of the 5.1 test: (mono samples, rate) - its voice (alsa-utils' peak at -6 dBFS), or for the subwoofer pink noise below
     ~120 Hz at -20 dBFS RMS (at rate, else 48 kHz) - or None: the voice file is missing or not 16-bit, or its rate isn't rate"""
-    f = next((v for n, _, v in SPK_51 if n == name), None)
+    f = next((v for n, _, v in SPK_SETS['ent71'] if n == name), None)
     if f is None:
         rate = rate or 48000
         n = int(rate * SPK_RUMBLE)
@@ -2050,6 +2206,7 @@ class SpeakerTest(QWidget):
     def __init__(self, panel, compact=False):
         super().__init__()
         self.panel = panel
+        self.spk = SPK_SETS.get(panel.mode, SPK_51)
         self.compact = compact		# False, True (the bottom bars: 0.62) or a scale (the studio strip)
         self.k = 0.62 if compact is True else (compact or 1)
         self.proc = None
@@ -2066,7 +2223,9 @@ class SpeakerTest(QWidget):
         self.btn = QPushButton(self.idle)
         self.btn.setToolTip('Each speaker says its name, round the room, then the subwoofer rumbles.\n'
                             'Click a speaker to hear only it')
-        self.btn.clicked.connect(lambda: self.stop() if self.proc else self.play([n for n, _, _ in SPK_51]))
+        self.btn.clicked.connect(lambda: self.stop() if self.proc else self.play([n for n, _, _ in self.spk]))
+        self.unsay = QTimer(self, singleShot=True, interval=3000)	# the button's own text again; goes with the widget (a mode switch rebuilds it)
+        self.unsay.timeout.connect(self.unsaid)		# (a method, not a lambda: Qt drops it with the widget)
         v.addWidget(self.btn)
         self.setFixedWidth(max(120, round(152 * self.k)) if compact else 152)
         self.setMouseTracking(True)
@@ -2078,7 +2237,7 @@ class SpeakerTest(QWidget):
         """each speaker's centre in the widget: [(PipeWire channel, QPointF)]"""
         cx, cy = (84 if self.compact else (self.width() + 16) / 2), 66
         out = []
-        for name, ang, _ in SPK_51:
+        for name, ang, _ in self.spk:
             if ang is None:
                 out.append((name, QPointF(cx, cy + self.R + 2)))	# the subwoofer: behind the listener, the open place in the circle
             else:
@@ -2110,7 +2269,10 @@ class SpeakerTest(QWidget):
 
     def say(self, text):
         self.btn.setText(text)
-        QTimer.singleShot(3000, lambda: self.btn.setText('Stop' if self.proc else self.idle))
+        self.unsay.start()
+
+    def unsaid(self):
+        self.btn.setText('Stop' if self.proc else self.idle)
 
     def play(self, names):
         self.stop()
@@ -2118,8 +2280,8 @@ class SpeakerTest(QWidget):
         sink, ch = xfi_sink(channels=True)
         cmap = OUT_MAP.get(self.panel.mode or '')
         order = cmap.split(',') if cmap else []
-        if not sink or ch != 6 or len(order) != 6:
-            self.say('No 5.1 output')
+        if not sink or ch != len(order) or ch not in (6, 8) or any(n not in order for n in names):
+            self.say('No %s output' % ('7.1' if self.panel.mode == 'ent71' else '5.1'))
             return
         if self.dir is None:
             self.dir = tempfile.mkdtemp(prefix='xfi-spktest-')
@@ -2134,7 +2296,7 @@ class SpeakerTest(QWidget):
                 rate = snd[1]
                 parts.append((n, snd[0]))
             parts.sort(key=lambda p: names.index(p[0]))
-            spans = spk_wav(f, 6, [(order.index(n), s) for n, s in parts], rate)
+            spans = spk_wav(f, ch, [(order.index(n), s) for n, s in parts], rate)
             self.made[f] = [(a, b, n) for (a, b), (n, _) in zip(spans, parts)]
         self.spans = self.made[f]
         self.proc = QProcess(self)
@@ -2180,7 +2342,7 @@ class SpeakerTest(QWidget):
         p.setPen(QPen(line, 2))
         p.drawPolyline(QPolygonF([QPointF(cx - 4, cy - 17), QPointF(cx, cy - 23), QPointF(cx + 4, cy - 17)]))
         p.drawEllipse(QPointF(cx, cy), 17, 17)
-        for (name, pt), (_, ang, _) in zip(self.spots(), SPK_51):
+        for (name, pt), (_, ang, _) in zip(self.spots(), self.spk):
             hot = name == on
             p.setPen(QPen(lit if hot else line, 1.5))
             p.setBrush(lit if hot else Qt.BrushStyle.NoBrush)
@@ -2196,6 +2358,119 @@ class SpeakerTest(QWidget):
                 p.drawRoundedRect(QRectF(-7, -5, 14, 10), 2, 2)
             p.restore()
         p.end()
+
+
+class JackIcon(QWidget):
+    """one jack of the Jacks tab: the coloured ring, and a plug in it while the card senses one. Optical: a square socket; the output
+    has no sense, it shows its red light while it sends"""
+
+    def __init__(self, panel, color, optical=False, sends=False):
+        super().__init__()
+        self.panel, self.color, self.on = panel, QColor(color), None
+        self.optical, self.sends = optical, sends
+        self.setFixedSize(108, 28)
+
+    def show_state(self, on):
+        if on != self.on:
+            self.on = on
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pal = self.palette()
+        line, lit = (pal.mid().color(), pal.highlight().color()) if self.panel.system else (xc('line'), xc('accent'))
+        c = QPointF(91, 14)
+        p.setPen(QPen(line, 1.5))
+        p.setBrush(self.color)
+        if self.optical:
+            p.drawRoundedRect(QRectF(c.x() - 10, c.y() - 10, 20, 20), 4, 4)
+        else:
+            p.drawEllipse(c, 11, 11)
+        p.setBrush(QColor('#ff4038' if self.sends and self.on else '#0b0c0e'))
+        p.drawEllipse(c, 5, 5)
+        if self.on and not self.sends:
+            p.setPen(QPen(lit, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(3, 14), QPointF(24, 14))		# cable, grip, collar, tip in the hole
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(lit)
+            p.drawRoundedRect(QRectF(22, 7, 34, 14), 4, 4)
+            p.drawRect(QRectF(56, 9.5, 6, 9))
+            p.drawRoundedRect(QRectF(62, 12, 31, 4), 2, 2)
+        p.end()
+
+
+class JacksPage(QWidget):
+    """the Jacks tab: where something is plugged in, read once a second while the tab shows (the driver's own pace)"""
+
+    def __init__(self, panel):
+        super().__init__()
+        self.panel, self.rows = panel, {}
+        self.used = JACKS_USED.get(panel.mode)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(4, 0, 4, 0)
+        v.setSpacing(8)
+        if not skin_opt('no_page_titles'):
+            t = QLabel(title('Jacks'))
+            t.setObjectName('PageTitle')
+            v.addWidget(t)
+        for place, head in (('rear', 'On the card'), ('front', 'Front panel')):
+            card, g = panel.card()
+            h = QLabel(head)
+            h.setObjectName('BoxTitle')
+            g.addWidget(h, 0, 0, 1, 3)
+            g.setColumnMinimumWidth(0, 0)
+            g.setColumnStretch(1, 0)
+            g.setColumnStretch(2, 1)
+            g.setHorizontalSpacing(14)
+            for i, (_, color, name, key, pin, _) in enumerate([j for j in JACKS if j[0] == place], 1):
+                icon, state = JackIcon(panel, color, key.startswith('spdif'), key == 'spdifout'), QLabel()
+                state.setObjectName('Hint')
+                g.addWidget(icon, i, 0)
+                g.addWidget(QLabel(name), i, 1)
+                g.addWidget(state, i, 2)
+                self.rows[key] = (icon, state)
+            v.addWidget(card)
+        board = titanium_board()
+        if board not in (None, 0x0043):
+            note = QLabel('Measured on a Titanium with the ID 1102:0043. On your board (1102:%04x) a plug may show wrong.' % board)
+            note.setObjectName('Hint')
+            note.setWordWrap(True)
+            v.addWidget(note)
+        v.addStretch()
+        self.timer = QTimer(self, interval=1000)
+        self.timer.timeout.connect(self.read)
+
+    def read(self):
+        pins = read_jacks()
+        known, no_pin = pins is not None and pins >= 0, {j[3] for j in JACKS if j[4] is None}
+        for key, on in jack_states(pins).items():
+            icon, state = self.rows[key]
+            if not known and key not in no_pin:	# the DSP is not running (yet): nothing to say
+                icon.show_state(None)
+                state.setText('')
+                continue
+            speaker = key in ('front', 'side', 'center', 'back')
+            silent = speaker and self.used is not None and key not in self.used
+            icon.show_state(on)
+            if key == 'spdifin':
+                state.setText('Off' if on is None else 'Signal' if on else 'No signal')
+                continue
+            if key == 'spdifout':
+                state.setText('Sending' if on else 'Off')
+                icon.setToolTip("On while the DSP runs. The card can't sense a plug in this jack")
+                continue
+            state.setText('Plugged in, silent in this mode' if on and silent else 'Plugged in' if on else
+                          'Not used in this mode' if silent else '' if on is False else 'Plug detection not known yet')
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.read()
+        self.timer.start()
+
+    def hideEvent(self, e):
+        self.timer.stop()
+        super().hideEvent(e)
 
 
 class EqBands(QWidget):
@@ -3043,7 +3318,7 @@ class Panel(QWidget):
         self.pw_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.pw_proc.setWorkingDirectory(SHARE)
         self.pw_proc.finished.connect(lambda code, _st, m=self.mode: self.pipewire_fixed(m, code))
-        self.pw_proc.start('sh', ['-c', f'XFI_MODE={self.mode} ./src/xfi_dsp_install.sh pipewire && sleep 2 && ./src/xfi_profile.sh'])
+        self.pw_proc.start('sh', ['-c', f'XFI_MODE={self.mode} ./src/xfi_dsp_install.sh pipewire && sleep 2 && ./src/xfi_profile.sh keep-defaults'])
 
     def pipewire_fixed(self, mode, code):
         """the repair's result: a failure is said (xfi_profile.sh exits nonzero when the X-Fi output did not come up -
@@ -3064,8 +3339,14 @@ class Panel(QWidget):
         # that would find the effects missing and never try again
         self.state = dsp_state()
         self.ctls = read_controls() if self.state == 'running' else {}
+        mode = loaded_mode(self.ctls) if self.ctls else None	# asked once: the DSP can stop any moment
+        if mode is None:
+            self.ctls = {}
+            self.state = 'loading' if self.state == 'running' else self.state
+        if self.ctls and self.restored and mode != self.mode:	# another mode since the last look: its own settings
+            self.restored = False
         if self.ctls and not self.restored:
-            self.mode = loaded_mode(self.ctls)
+            self.mode = mode
             key = ('ti-' if titanium() else '') + self.mode	# the Titanium's settings apart from the XtremeGamer's
             self.saved = self.conf if self.mode == 'gamehp' else self.conf.setdefault('modes', {}).setdefault(key, {})
             self.convert_tone_entry()
@@ -3075,7 +3356,7 @@ class Panel(QWidget):
             if BASS_SW in self.ctls and BASS_SW not in self.saved:
                 self.saved[BASS_SW] = False
                 save_settings(self.conf)
-            restore(self.ctls, self.saved)
+            restore(self.ctls, {**self.saved, **{n: self.conf[n] for n in SHARED if n in self.conf}})
             if BANK_CTL in self.ctls:
                 apply_eq(eq_state(self.saved))	# the driver starts with the recorded preset: the page's EQ on top
             st = self.saved.get(EAX_CUSTOM) or {}
@@ -3091,7 +3372,7 @@ class Panel(QWidget):
                 self.fix_pipewire()
         elif not self.ctls:
             self.restored = False
-        key = tuple(sorted(self.ctls))
+        key = (self.mode, *sorted(self.ctls))	# the mode too: ent51 and ent71 have the same controls, not the same speakers (2026-12-23)
         if not self.ctls and self.layout_key:
             self.dim(True)			# DSP away (mode switch, restart): keep the last layout, dimmed
         else:
@@ -3201,13 +3482,16 @@ class Panel(QWidget):
         shown = None
         for tab in TABS:
             items = [(n, l, lv) for t, n, l, lv in LAYOUT if t == tab and n in self.ctls]
-            if tab == 'Microphone' and SOURCE_CTL in self.ctls:	# first: the source determines which rows below matter
+            if tab == 'Recording' and SOURCE_CTL in self.ctls:	# first: the source determines which rows below matter
                 items.insert(0, (SOURCE_CTL, None, None))
             if tab == 'Channels':		# the driver has eight; the mode uses as many as its output has (hp 8, ent51 6)
                 items = items[:len(OUT_MAP.get(self.mode or '', 'left,right').split(','))]
-            if not items:
+            jacks = tab == 'Jacks' and read_jacks() is not None
+            if not items and not jacks:
                 continue
-            if tab == 'EQ' and BANK_CTL in self.ctls and EQ_CTL in self.ctls:
+            if jacks:
+                page = JacksPage(self)
+            elif tab == 'EQ' and BANK_CTL in self.ctls and EQ_CTL in self.ctls:
                 page = self.eqpage = EqPage(self)	# graphic EQ, Bass, Treble, level: computed banks
             elif tab == 'Channels':
                 page = self.channels_page(items)
@@ -3230,9 +3514,10 @@ class Panel(QWidget):
                     g.setColumnStretch(0, 1)
                     g.setColumnStretch(1, 1)
                     g.setHorizontalSpacing(10)
+                targets = [n for n, _, _ in APPLY_TARGETS.get(tab, ()) if n in self.ctls]
                 for name, label, level in items:
-                    if BESIDE.get(name) in [n for n, _, _ in items]:
-                        continue		# its partner's row shows it
+                    if name in targets and name != targets[0]:
+                        continue  # rendered together by the first available target
                     if cg is None or name in CARD_HEADS:
                         card, cg = self.card(tile=tiles)
                         if first_grid is None:
@@ -3415,6 +3700,8 @@ class Panel(QWidget):
             self.monitor.start()		# the meter of this layout (the channel count may have changed)
 
     def make_audio_test(self, compact=False):
+        if self.mode in SPEAKER_MODES:
+            return SpeakerTest(self, compact=compact)
         if CMSS_CTL in self.ctls and OUT_MAP.get(self.mode) == HELI_MAP:
             return CmssTest(self, compact=compact)
         if len((OUT_MAP.get(self.mode) or '').split(',')) == 6:
@@ -3467,7 +3754,7 @@ class Panel(QWidget):
                 if mode not in [m for m, _ in modes]:
                     cb.addItem(f'{mode} – test firmware', mode)
                 for m, d in modes:
-                    cb.addItem({'hp': 'Stereo', 'ent51': '5.1 speakers'}.get(m, d), m)
+                    cb.addItem(mode_name(m, d), m)
                     cb.setItemData(cb.count() - 1, f'{d} (mode {m})', Qt.ItemDataRole.ToolTipRole)
                 cb.setCurrentIndex(cb.findData(mode))
                 cb.activated.connect(lambda i, cb=cb: self.pick_mode(cb.itemData(i)))
@@ -3582,15 +3869,26 @@ class Panel(QWidget):
         if skin_opt('console') and name == AUTOMUTE_CTL:
             label = 'Auto-mute rear speakers'
         if name == SOURCE_CTL:
-            g.addWidget(QLabel('Record from'), row, 0)
+            self.record_label = QLabel('Record from')
+            g.addWidget(self.record_label, row, 0)
             box = QHBoxLayout()
             box.setSpacing(18)
             self.widgets[SOURCE_CTL] = []
-            for item in self.ctls[SOURCE_CTL]['items'] + ([LINE_ITEM] if LINE_SW in self.ctls else []):
-                b = QRadioButton(item)
+            items = self.ctls[SOURCE_CTL]['items']
+            items = items + ([LINE_ITEM] if LINE_SW in self.ctls and LINE_ITEM not in items else [])
+            items = items + ([SPDIF_ITEM] if SPDIF_SW in self.ctls and SPDIF_ITEM not in items else [])
+            for item in items:
+                # tested with a cable on the Titanium only (2026-12-24, user: mark it on the other cards)
+                untested = item == SPDIF_ITEM and not titanium()
+                if untested:
+                    box.setSpacing(10)		# the longer name was cut off in the Claude and Codex skins
+                b = QRadioButton(f'{item} (untested)' if untested else item)
                 if item == LINE_ITEM:
-                    b.setToolTip('The rear pink jack at line level, in stereo: a phone, a player, a console or another PC.\n'
+                    b.setToolTip('The rear FlexiJack (mic / line-in) at line level, in stereo: a phone, a player, a console or another PC.\n'
                                  'The mic is off meanwhile (the front-panel mic too).')
+                elif item == SPDIF_ITEM:
+                    b.setToolTip('Experimental S/PDIF stereo PCM input (48 kHz).' + (
+                        '\nNobody has tried it with a cable on this card yet. If you do, please report whether it records.' if untested else ''))
                 b.clicked.connect(lambda _, i=item: self.source(i))
                 box.addWidget(b)
                 self.widgets[SOURCE_CTL].append(b)
@@ -3598,9 +3896,11 @@ class Panel(QWidget):
             g.addLayout(box, row, 1)
             g.setRowMinimumHeight(row + 1, 6)	# a little air before the source's own rows
             return row + 2
+        for group in APPLY_TARGETS.values():
+            if name in (n for n, _, _ in group):
+                return self.add_apply_targets(g, row, group)
         c = self.ctls[name]
         if c['type'] == 'BOOLEAN':
-            pair = [n for n, b in BESIDE.items() if b == name and n in self.ctls]
             if CMSS_LEVEL in subs(level) and CMSS_LEVEL in self.ctls and skin_opt('cmss_row'):
                 self.envelop = QLabel()		# (not shown: refresh still writes it)
                 g.addWidget(self.switch(name, label), row, 0, 1, 2)
@@ -3612,18 +3912,6 @@ class Panel(QWidget):
                 h.addStretch()
                 self.envelop = QLabel()
                 h.addWidget(self.envelop)
-                h.addStretch()
-                g.addWidget(box, row, 0, 1, 2)
-            elif pair:
-                # (2026-12-01) a pair side by side across both columns: in the label column the first switch made that column
-                # as wide as 'Apply to PC audio', and the EAX preset row (menu + Edit, Save..., Delete) no longer fitted
-                box = QWidget()
-                h = QHBoxLayout(box)
-                h.setContentsMargins(0, 0, 0, 0)
-                h.setSpacing(24)
-                h.addWidget(self.switch(name, label))
-                for n in pair:
-                    h.addWidget(self.switch(n, next(l for _, m, l, _ in LAYOUT if m == n)))
                 h.addStretch()
                 g.addWidget(box, row, 0, 1, 2)
             else:
@@ -3643,13 +3931,13 @@ class Panel(QWidget):
                 box = self.auto_hp_box = QCheckBox('Headphones in: Stereo mode' if skin_opt('studio') else
                                                    'Auto-switch DSP mode' if skin_opt('console') else
                                                    'Headphones in: switch to Stereo mode')
-                box.setToolTip('Front-panel headphones in: switches ent51 to hp (about 10 s).\n'
-                               'Out again: back to ent51, unless you picked a mode yourself meanwhile.')
+                box.setToolTip('Front-panel headphones in: switches from the speakers to Stereo (about 10 s).\n'
+                               'Out again: back to the speaker mode, unless you picked a mode yourself meanwhile.')
                 box.setChecked(bool(self.conf.get(AUTO_HP)))
                 box.toggled.connect(self.on_auto_hp)
                 g.addWidget(box, row, 0, 1, 2)
                 row += 1
-            for lv in subs(level) + tuple(x for n in pair for _, m, _, l in LAYOUT if m == n for x in subs(l)):
+            for lv in subs(level):
                 if lv in self.ctls:
                     self.labels[lv] = QLabel(self.cmss_name().replace('Stereo ', '' if skin_opt('studio') else 'Stereo ') if lv == CMSS_LEVEL and skin_opt('cmss_row')
                                              else SUB_LABEL.get(lv, 'Level'))
@@ -3903,6 +4191,38 @@ class Panel(QWidget):
         g.addWidget(reset, row, 0, 1, 2, Qt.AlignmentFlag.AlignLeft)
         return page
 
+    def add_apply_targets(self, g, row, group):
+        targets = [(n, text, icon) for n, text, icon in group if n in self.ctls]
+        lab = QLabel('Apply to')
+        self.labels[targets[0][0]] = lab
+        g.addWidget(lab, row, 0)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(5)
+        pal = self.palette()
+        off = pal.buttonText().color().name() if self.system else XFI['tab_text']
+        on = pal.highlightedText().color().name() if self.system else XFI['on_text']
+        for name, text, icon in targets:
+            b = QPushButton(text)
+            b.setObjectName('Seg')
+            b.setProperty('first', True)
+            b.setProperty('last', True)
+            b.setCheckable(True)
+            b.setAutoExclusive(False)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setIcon(tab_icon(icon, off, on))
+            b.setIconSize(QSize(16, 16))
+            b.toggled.connect(lambda val, n=name: self.change(n, val))
+            self.widgets[name] = b
+            buttons.addWidget(b, 1)
+        g.addLayout(buttons, row, 1)
+        row += 1
+        if group == EAX_TARGETS and EAX_REC in self.ctls and EAX_REC_LEVEL in self.ctls:
+            self.labels[EAX_REC_LEVEL] = QLabel(SUB_LABEL[EAX_REC_LEVEL])
+            g.addWidget(self.labels[EAX_REC_LEVEL], row, 0)
+            g.addWidget(self.slider(EAX_REC_LEVEL, self.ctls[EAX_REC_LEVEL]), row, 1)
+            row += 1
+        return row
+
     def switch(self, name, label):
         w = QCheckBox(label)
         w.toggled.connect(lambda val, n=name: self.change(n, val))
@@ -3949,13 +4269,25 @@ class Panel(QWidget):
                 continue
             if isinstance(w, list):		# radio buttons (Recording Source, Xpand/Surround)
                 cur = c['value']
-                if name == SOURCE_CTL and (self.ctls.get(LINE_SW) or {}).get('value'):
-                    cur = len(c['items'])		# Line-In: the extra last button
+                if name == SOURCE_CTL:
+                    digital = bool((self.ctls.get(SPDIF_SW) or {}).get('value'))
+                    self.record_label.setText('Record from')
+                    if digital:
+                        cur = c['items'].index(SPDIF_ITEM) if SPDIF_ITEM in c['items'] else (
+                            len(c['items']) + int(LINE_SW in self.ctls and LINE_ITEM not in c['items']))
+                    elif (self.ctls.get(LINE_SW) or {}).get('value'):
+                        cur = c['items'].index(LINE_ITEM) if LINE_ITEM in c['items'] else len(c['items'])
                 for i, b in enumerate(w):
-                    b.setChecked(i == cur)
+                    if cur == -1 and name == SOURCE_CTL:
+                        # An exclusive radio cannot be unchecked while it is the only selection.
+                        b.setAutoExclusive(False)
+                        b.setChecked(False)
+                        b.setAutoExclusive(True)
+                    else:
+                        b.setChecked(i == cur)
                 continue
             w.blockSignals(True)
-            if isinstance(w, QCheckBox):
+            if isinstance(w, (QCheckBox, QPushButton)):
                 w.setChecked(c['value'])
             elif isinstance(w, (QComboBox, EnumSegments)):
                 w.setCurrentIndex(self.eax_index() if name == EAX_CTL and EAX_RAW in self.ctls else self.voice_index() if name == VOICE_CTL else c['value'])
@@ -4052,12 +4384,13 @@ class Panel(QWidget):
                 w = self.widgets.get(name)
                 if w is None:
                     continue
-                w.setEnabled(on)
-                w.setToolTip(EAX_TIP.get(name, '') if on else 'EAX is off')
+                enabled = on and (name != EAX_REC_LEVEL or bool((self.ctls.get(EAX_REC) or {}).get('value')))
+                w.setEnabled(enabled)
+                w.setToolTip(EAX_TIP.get(name, '') if enabled else 'EAX is off' if not on else 'Enable Recording first')
                 if name in self.labels:
-                    self.labels[name].setEnabled(on)
+                    self.labels[name].setEnabled(enabled)
                 if name in self.values:
-                    self.values[name].setEnabled(on)
+                    self.values[name].setEnabled(enabled)
             for w in (self.editor, self.eax_edit, self.eax_save):
                 if w is not None:
                     w.setEnabled(on)
@@ -4072,12 +4405,16 @@ class Panel(QWidget):
         # with What U Hear the mic rows still looked bright and could be moved)
         src = self.ctls.get(SOURCE_CTL)
         if src and src['value'] is not None:
-            line = bool((self.ctls.get(LINE_SW) or {}).get('value'))	# (Titanium, SB073x/SB046x) the rear jack is the line, the mic is off
-            mic = src['items'][src['value']] == 'Mic' and not line
-            wuh = src['items'][src['value']] != 'Mic' and not line
-            used = (mic or bool((self.ctls.get(MONITOR_CTL) or {}).get('value'))) and not line	# the mic still plays through Mic Monitor
-            off = 'Line-In: the mic is off' if line else 'The mic is not used: Record from is What U Hear and Mic Monitor is off'
-            self.row_state(LEVEL_CTL, mic, '' if mic else 'Line-In: use the taskbar input volume or Line-In level' if line else
+            line = src['items'][src['value']] == LINE_ITEM or bool((self.ctls.get(LINE_SW) or {}).get('value'))
+            digital = src['items'][src['value']] == SPDIF_ITEM or bool((self.ctls.get(SPDIF_SW) or {}).get('value'))
+            mic = src['items'][src['value']] == 'Mic' and not line and not digital
+            wuh = src['items'][src['value']] != 'Mic' and not line and not digital
+            digital_mic_off = digital and not titanium()
+            used = (mic or bool((self.ctls.get(MONITOR_CTL) or {}).get('value'))) and not line and not digital_mic_off
+            off = 'S/PDIF: the mic is off' if digital_mic_off else 'S/PDIF capture' if digital else (
+                'Line-In: the mic is off' if line else 'The mic is not used: Record from is What U Hear and Mic Monitor is off')
+            self.row_state(LEVEL_CTL, mic, '' if mic else 'S/PDIF: digital capture' if digital else
+                           'Line-In: use the taskbar input volume or Line-In level' if line else
                            'What U Hear: use the taskbar input volume')	# its own level: the taskbar's
             self.row_state(WUH_LEVEL, wuh, 'Only for What U Hear' if not wuh else
                            'What U Hear, before it is recorded: effects can make the mix louder than full scale, which the recording\n'
@@ -4106,10 +4443,11 @@ class Panel(QWidget):
                 self.row_state(ANALOG_IN, used, 'Line-In is recorded through the existing mono Mic path' if used else off)
                 self.row_state(BOOST_SW, used and not analog_line,
                                'Mic Boost only applies to Mic' if analog_line else '' if used else off)
-            if line:
-                self.row_state(MONITOR_CTL, False, 'Line-In: the mic is off - "Line-In Monitor" plays the line')
+            if line or digital_mic_off:
+                self.row_state(MONITOR_CTL, False, 'S/PDIF: the mic is off' if digital_mic_off else
+                               'Line-In: the mic is off - "Line-In Monitor" plays the line')
                 if MON_LEVEL in self.widgets:
-                    self.row_state(MON_LEVEL, False, 'Line-In: the mic is off')
+                    self.row_state(MON_LEVEL, False, off)
             elif MONITOR_CTL in self.widgets:
                 self.row_state(MONITOR_CTL, True, '')
                 if MON_LEVEL in self.widgets:
@@ -4185,7 +4523,7 @@ class Panel(QWidget):
         for name in sorted(self.pending, key=lambda n: 1000 if n == CHAIN_CTL else 999 if n == VOICE_CTL else order.index(n) if n in order else 99):
             write_control(name, self.pending[name])
             if name not in NOT_SAVED:
-                self.saved[name] = self.pending[name]
+                (self.conf if name in SHARED else self.saved)[name] = self.pending[name]
         self.pending = {}
         save_settings(self.conf)
         self.refresh()
@@ -4656,8 +4994,78 @@ class Panel(QWidget):
             self.hear_hold = time.monotonic() + 1.5	# and no restart while PipeWire still applies the port
         else:
             self.hear_hold = 0
-        set_source(item, self.ctls[SOURCE_CTL], LINE_SW in self.ctls)
+        set_source(item, self.ctls[SOURCE_CTL], LINE_SW in self.ctls, SPDIF_SW in self.ctls)
         QTimer.singleShot(400, self.refresh)
+
+
+class SleepInput(QObject):
+    """The X-Fi input that was picked before a sleep (S/PDIF In, Line In, What U Hear) picked again after it. Around a sleep the
+    desktop session can lose the sound devices for a moment (the NVIDIA driver's screen switch); PipeWire then sets the card up
+    afresh and WirePlumber takes the port it has stored or the best one - the mic, as a port picked in the sound settings or
+    with pactl is not stored (seen 2026-12-23, spdif_test.py --after-sleep). The driver keeps a source chosen while the DSP is
+    still loading. Only after a sleep: after a reboot the input is the mic again, no silent mic in a call by surprise."""
+    TICK_MS, WATCH_S, STEADY_S, PICKS = 500, 40, 3, 3	# (both wake-ups logged on the card: back on the port in the same second, and it stayed)
+    now_watching = None		# the one that watches: a source picked in the tray ends it (set_source)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.port, self.left, self.steady, self.picks, self.back = None, 0, 0, 0, False
+        SleepInput.now_watching = self
+        self.timer = QTimer(self, interval=self.TICK_MS)
+        self.timer.timeout.connect(self.tick)
+        try:
+            from PyQt6.QtDBus import QDBusConnection
+            self.heard = QDBusConnection.systemBus().connect('org.freedesktop.login1', '/org/freedesktop/login1', 'org.freedesktop.login1.Manager',
+                                                              'PrepareForSleep', self.on_sleep)
+        except ImportError:		# a PyQt6 without QtDBus: as before, the input is picked again by hand
+            self.heard = False
+
+    @staticmethod
+    def active():
+        """(name, active port) of the X-Fi DSP input, None while it is not there"""
+        r = run('pactl', '--format=json', 'list', 'sources')
+        try:
+            s = next((x for x in json.loads(r.stdout) if x.get('name', '').endswith('.xfi-dsp-mic')), None) if r and not r.returncode else None
+        except ValueError:
+            return None
+        return (s['name'], s.get('active_port')) if s else None
+
+    @pyqtSlot(bool)
+    def on_sleep(self, going):
+        if going:
+            now = self.active()
+            if not self.timer.isActive():
+                self.port = now[1] if now else None
+            elif self.back and now:		# (asleep again before the card was back, or while it is away: still the one from before)
+                self.port = now[1]
+            self.timer.stop()
+        elif self.port and self.port != PORTS['Mic']:
+            self.left, self.steady, self.picks, self.back = self.WATCH_S * 1000 // self.TICK_MS, 0, 0, False
+            self.timer.start()
+
+    def tick(self):
+        self.left -= 1
+        now = self.active()
+        if now and now[1] == self.port:
+            self.steady += 1
+            self.back = True
+        elif not now:			# away (again): what it comes back with is not picked by hand
+            self.steady = 0
+        elif self.steady > 1:	# it held for a second and is another one now: picked by hand (Codex review 2026-12-23 A6: this
+            self.timer.stop()		# took a mic chosen right after the wake-up away again)
+            return
+        else:
+            self.steady, self.back = 0, True
+            if self.picks < self.PICKS:
+                self.picks += 1
+                run('pactl', 'set-source-port', now[0], self.port)
+        if self.left <= 0 or self.steady >= self.STEADY_S * 1000 // self.TICK_MS or (now and self.steady == 0 and self.picks >= self.PICKS):
+            self.timer.stop()
+
+    @classmethod
+    def user_picked(cls):
+        if cls.now_watching is not None:
+            cls.now_watching.timer.stop()
 
 
 class Tray:
@@ -4696,6 +5104,7 @@ class Tray:
             self.panel.on_auto_hp = self.set_auto_hp
             self.panel.layout_key = None	# the panel was built before: again, with the box
             self.panel.refresh()
+        self.sleep_input = SleepInput()
         self.jack_timer.start()			# the Rear Output tooltip on every install; the mode switch if ticked
         sk = self.menu.addMenu('Skin')		# (2026-12-18) was 'Use system colors' (on/off)
         group = QActionGroup(sk)
@@ -4729,7 +5138,7 @@ class Tray:
         self.jack = self.jack_seen = None	# from the next change on, not the current state
 
     def set_auto_back(self, on):
-        if bool(self.panel.conf.get(AUTO_BACK)) != on:
+        if (self.panel.conf.get(AUTO_BACK) or False) != on:	# on: the speaker mode to go back to, or False
             self.panel.conf[AUTO_BACK] = on
             save_settings(self.panel.conf)
 
@@ -4754,14 +5163,14 @@ class Tray:
         if last is None or last == j:
             return
         mode = loaded_mode(self.panel.ctls) if self.panel.ctls else None	# the firmware running now (panel.mode lags a switch)
-        if j and mode == 'ent51':
-            self.set_auto_back(True)
+        if j and mode in ('ent51', 'ent71'):
+            self.set_auto_back(mode)
             self.switch_mode('hp', auto=True)
         elif not j:
             back = self.panel.conf.get(AUTO_BACK)
             self.set_auto_back(False)
             if back and mode == 'hp':
-                self.switch_mode('ent51', auto=True)
+                self.switch_mode(back if back == 'ent71' and 'ent71' in [m for m, _ in installed_modes()] else 'ent51', auto=True)
 
     def switch_mode(self, m, auto=False):
         """another firmware, without a reboot (about 10 s of silence); the next boot starts it too"""

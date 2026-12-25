@@ -73,7 +73,7 @@ module_param(w2_test_ddr_refuse, bool, 0644);
 MODULE_PARM_DESC(w2_test_ddr_refuse, "20K2 test: treat the card RAM controller state as unknown (loads refused, nothing written)");
 static bool w2_force_board;
 module_param(w2_force_board, bool, 0444);
-MODULE_PARM_DESC(w2_force_board, "20K2 Windows mode on other SB0880 boards (1102:0041/0042/0043, any revision) with the "
+MODULE_PARM_DESC(w2_force_board, "20K2 Windows mode on other SB0880 boards (1102:0041-0046, 0048, any revision) with the "
 		 "qualified RAM straps (T=0 S=5) - untested, at your own risk");
 static bool w2_adaptive_ram;
 module_param(w2_adaptive_ram, bool, 0444);
@@ -233,6 +233,18 @@ static bool clean_slate(void)
  * 0x1b5550/5590/55d0) have bit 0 (enable) clear; the plain resume's re-init sets bit 0 on every channel and nothing clears it again.
  * Switched-on receivers with nothing connected deliver random bits that follow electrical noise (the GPU's load), the DSP firmware
  * reads them into its mix (-72 dB, through any reload: the firmware never writes these). Only bit 0 of exactly those, raw.
+ *
+ * The plain driver's clock trackers (RX_SRT_CTL) off too (2026-12-22, 'S/PDIF In records chopped' ROOT CAUSE, proven on the card):
+ * a tracker writes the measured rate of its receiver into two converters. The plain driver's mic route (ctatc.c atc_connect_dai)
+ * leaves receiver 4's at 0x11010203 = converters 2/3, the ones S/PDIF In uses (ct_w2fx.c spdif_rx_start, as Windows): two trackers
+ * took turns on one pair. Receiver 0's is at converters 0/1 then, which bring the S/PDIF OUTPUT to 48 kHz at a fixed rate. In the
+ * DSP modes only S/PDIF In needs a tracker and sets its own; the mic's converters (18, 24, 25) have a fixed rate. Windows has
+ * none on any I2S receiver.
+ *
+ * And the four analog outputs ON (TX_CTL of the I2S ports 4-7 = front, center/sub, rear, side; 2026-12-23): the plain driver's
+ * mixer switches decide which ones run ('Center/LFE' and 'Side' off = bit 0 clear), so in the 5.1 mode the center/sub jack was
+ * silent with those saved as off (heard on the card, user) - and the plain mixer is hidden while the DSP runs. Windows has all
+ * four on in every mode; what plays on them is the firmware's output map.
  */
 static void io_quiet(void)
 {
@@ -251,6 +263,30 @@ static void io_quiet(void)
 	}
 	if (len)
 		dev_info(w2.atc->card->dev, "X-Fi 20K2: unused audio inputs switched off (as after a boot):%s\n", b);
+	b[0] = 0;
+	len = 0;
+	for (u32 ch = 0; ch < 8; ch++) {
+		u32 a = 0x1B5420 + 0x40 * ch, v = rd(a);
+
+		if (v == 0xFFFFFFFF || !v)
+			continue;
+		wr(a, 0);
+		len += scnprintf(b + len, sizeof(b) - len, " %u (%x)", ch, v);
+	}
+	if (len)
+		dev_info(w2.atc->card->dev, "X-Fi 20K2: the plain driver's clock trackers switched off: receiver%s\n", b);
+	b[0] = 0;
+	len = 0;
+	for (u32 ch = 4; ch < 8; ch++) {
+		u32 a = 0x1B5400 + 0x40 * ch, v = rd(a);
+
+		if (v == 0xFFFFFFFF || (v & 1))
+			continue;
+		wr(a, v | 1);
+		len += scnprintf(b + len, sizeof(b) - len, " %u", ch);
+	}
+	if (len)
+		dev_info(w2.atc->card->dev, "X-Fi 20K2: analog outputs switched on (off in the plain mixer): port%s\n", b);
 }
 
 static int run(const __le32 *p, u32 n, bool halt)
@@ -394,6 +430,26 @@ static u32 w2_ddr_base(unsigned int t, unsigned int s)
 	if (t > 3 || t == 1 || s < 1 || s > 5)
 		return 0;
 	return s < 4 ? 0x1DC7E520 : 0x1DC7E640;
+}
+
+/*
+ * Boards that load without an opt-in: the ones whose RAM settings are known to work, each with exactly the straps (T, S) seen
+ * on it - another board, revision or RAM fit needs w2_force_board. 0043 rev 03: tested here (rev 04: the same settings);
+ * 0042 rev 04 with S=3: GitHub issue #10 (2026-12-22), calibrated and playing with the strap-selected settings.
+ */
+static bool w2_board_known(u32 vendor, u32 device, u32 revision, unsigned int t, unsigned int s)
+{
+	if (vendor != 0x1102 || t != 0)
+		return false;
+	if (device == 0x0043)
+		return (revision == 3 || revision == 4) && s == 5;
+	return device == 0x0042 && revision == 4 && s == 3;
+}
+
+/* the SB0880 family (as ctatc.c subsys_20k2_list): may be tried with w2_force_board. 0047 is in no Creative package. */
+static bool w2_board_sb0880(u32 vendor, u32 device)
+{
+	return vendor == 0x1102 && ((device >= 0x0041 && device <= 0x0046) || device == 0x0048);
 }
 
 static bool w2_ram_fits(struct pci_dev *pci, u64 bytes)
@@ -1163,7 +1219,7 @@ static int thread_fn(void *unused)
 	}
 	w2.stream = get_unaligned_le32(d + 16);
 	w2.cap = get_unaligned_le32(d + 28);
-	ct_w2fx_offline();		/* milestone 4: no effect-control writes while the DSP is (re)loaded */
+	ct_w2fx_offline(false);		/* milestone 4: no effect-control writes while the DSP is (re)loaded */
 	/* the chip is ours from here: card interrupts off, then the normal driver's own writes frozen (ct20k2_set_freeze) -
 	 * kept until unload (after a halt the Windows-mode VMEM is still installed) */
 	/*
@@ -1244,8 +1300,8 @@ static int thread_fn(void *unused)
 			if (w2.adaptive_ram) {
 				int err;
 
-				set_msg("experimental card RAM calibration T=%u S=%u, base %#x, expecting %#x",
-					w2.ram_type, w2.ram_size, w2.ddr_base, done);
+				set_msg("%scard RAM calibration T=%u S=%u, base %#x, expecting %#x",
+					w2.board_forced ? "experimental " : "", w2.ram_type, w2.ram_size, w2.ddr_base, done);
 				err = w2_ddr_adaptive_start(ops);
 				if (err == -ENODEV) {
 					dead = true;
@@ -1283,7 +1339,7 @@ static int thread_fn(void *unused)
 			}
 			w2.ddr_ready = true;
 			if (w2.adaptive_ram && !calibrated)
-				set_msg("experimental card RAM calibration complete (%#x)", v);
+				set_msg("%scard RAM calibration complete (%#x)", w2.board_forced ? "experimental " : "", v);
 		}
 		halt_dsp();			/* (again: on a cold card the prelude's halt came before the controller woke) */
 		reg_dump(READ_ONCE(w2.settle_was) ? "resume-before" : "load-before");
@@ -1378,7 +1434,7 @@ out:
 		w2.mode_loaded[0] = 0;
 		w2.note[0] = 0;
 		mutex_unlock(&w2.lock);
-		ct_w2fx_offline();
+		ct_w2fx_offline(true);
 	} else if (!took && was_loaded && READ_ONCE(w2.loaded)) {
 		/*
 		 * Refused before the takeover while a mode runs - it still does: its status line stays and the refusal becomes the
@@ -1391,6 +1447,8 @@ out:
 		strscpy(w2.msg, w2.keep, sizeof(w2.msg));
 		mutex_unlock(&w2.lock);
 	}
+	if (!kthread_should_stop())		/* (stopped by another sleep: that one's load brings it back) */
+		ct_w2fx_spdif_settle();
 	WRITE_ONCE(w2.settle_was, false);	/* the resume permission was for this attempt only (Codex final B3) */
 	mutex_lock(&w2.lock);
 	w2.busy = false;
@@ -1485,7 +1543,7 @@ static ssize_t w2_store(struct kobject *k, struct kobj_attribute *a, const char 
 		mutex_lock(&w2.lock);
 		w2.want_dsp = false;		/* an explicit stop: no reload at the next resume */
 		mutex_unlock(&w2.lock);
-		ct_w2fx_offline();
+		ct_w2fx_offline(false);
 		halt_dsp();
 		set_msg("DSP halted");
 		w2_release();
@@ -1676,7 +1734,7 @@ int ct_wm20k2_suspend(struct ct_atc *atc)
 	w2.resume_load = w2.want_dsp;
 	if (!w2.owned)
 		return 0;		/* never took the chip over: the plain driver suspends on its own */
-	ct_w2fx_offline();
+	ct_w2fx_suspend();
 	tone_stop(false);
 	rec_stop();
 	halt_dsp();
@@ -1698,8 +1756,10 @@ void ct_wm20k2_resume(struct ct_atc *atc)
 		return;
 	w2.resume_load = false;
 	w2.settle = true;
-	if (start_load(NULL))
+	if (start_load(NULL)) {
 		set_msg("resume: the DSP load did not start");
+		ct_w2fx_spdif_settle();
+	}
 }
 
 /* ct_dsp_fx.c (the SVM measurement's reg_access): this firmware is loaded and running now */
@@ -1768,7 +1828,7 @@ static ssize_t silent_diag_show(struct kobject *k, struct kobj_attribute *a, cha
 
 	mutex_lock(&w2.lock);
 	if (!w2.atc || !w2.loaded || w2.busy || w2.suspended ||
-	    w2.atc->pci->subsystem_device != 0x0043 || !vc.on ||
+	    (w2.atc->pci->subsystem_device != 0x0043 && w2.atc->pci->subsystem_device != 0x0042) || !vc.on ||
 	    !w2.pub_loop || !w2.pub_cap || w2.pub_src != 220 || w2.pub_cap_src != 157 ||
 	    (strcmp(w2.mode_loaded, "hp") && strcmp(w2.mode_loaded, "ent51"))) {
 		len = -EBUSY;
@@ -1831,15 +1891,10 @@ int ct_wm20k2_init(struct ct_atc *atc, struct kobject *kobj)
 		struct pci_dev *pci = atc->pci;
 		u32 st = rd(0x1B70B0), sz = rd(0x1B9014);
 		unsigned int t = (st >> 4) & 3, sc = sz & 7;
-		bool sub = pci->subsystem_vendor == 0x1102 && pci->subsystem_device == 0x0043;
-
 		u64 bar_bytes = pci_resource_len(pci, 4);
 		bool valid = st != U32_MAX && sz != U32_MAX && sc < 6;
 
-		bool sb0880 = pci->subsystem_vendor == 0x1102 &&
-			      ((pci->subsystem_device >= 0x0041 &&
-				pci->subsystem_device <= 0x0043) ||
-			       pci->subsystem_device == 0x0045);
+		bool sb0880 = w2_board_sb0880(pci->subsystem_vendor, pci->subsystem_device);
 
 		bool ram, legacy, qualified;
 		u32 state[5];
@@ -1850,16 +1905,16 @@ int ct_wm20k2_init(struct ct_atc *atc, struct kobject *kobj)
 		w2.ram_bytes = valid ? min_t(u64, bar_bytes, (2ULL << 20) << sc) : 0;
 		ram = w2.ddr_base && w2_ram_fits(pci, w2.ram_bytes);
 		legacy = ram && t == 0 && sc == 5;
-		qualified = sub && (pci->revision == 3 || pci->revision == 4) && legacy;
+		qualified = ram && w2_board_known(pci->subsystem_vendor, pci->subsystem_device, pci->revision, t, sc);
 		w2.board_forced = !qualified && w2_force_board && sb0880 && ram &&
 				  (legacy || w2_adaptive_ram);
 		w2.board_ok = qualified || w2.board_forced;
-		w2.adaptive_ram = w2.board_forced && !legacy;
+		w2.adaptive_ram = w2.board_ok && !legacy;	/* the straps' settings, not the firmware file's (S=5) ones */
 		dev_info(&pci->dev,
 			 "X-Fi 20K2: board %04x:%04x rev %02x, straps %#x/%#x T=%u S=%u, BAR4 %#llx usable <= %#llx, DSP %s\n",
 			 pci->subsystem_vendor, pci->subsystem_device, pci->revision,
 			 st, sz, t, sc, bar_bytes, w2.ram_bytes, !w2.board_ok ? "refused" :
-			 w2.adaptive_ram ? "available - EXPERIMENTAL DDR (untested, at your own risk)" :
+			 w2.board_forced && w2.adaptive_ram ? "available - EXPERIMENTAL DDR (untested, at your own risk)" :
 			 w2.board_forced ? "available - FORCED (w2_force_board=1: not a qualified board, untested, at your own risk)" :
 			 "available");
 		if (st != U32_MAX && sz != U32_MAX && w2_ddr_read(state))

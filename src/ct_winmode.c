@@ -37,12 +37,18 @@
 #include <sound/core.h>
 #include <sound/tlv.h>
 #include "ctatc.h"
+#include "ct_compat.h"
 #include "cthw20k1.h"
 #include "ct_dsp_fx.h"
 #include "ct_svm.h"
 #include "ct_micmon.h"
 #include "ct_winmode.h"
 #include "ct_winplay.h"
+#include "ct_spdif.h"
+
+bool winmode_spdif = true;
+module_param(winmode_spdif, bool, 0444);
+MODULE_PARM_DESC(winmode_spdif, "Experimental S/PDIF stereo PCM in DSP mode (default on; set 0 to disable)");
 
 static char *winmode_fw = "ctxfi/xfi20k1-dsp.bin";
 module_param(winmode_fw, charp, 0444);
@@ -207,6 +213,7 @@ struct wm_ctl {
 static struct wm_ctl wm_ctls[WM_MAX_CTL];
 static unsigned int wm_n_ctls;
 static bool wm_gone;		/* ct_winmode_card_gone() */
+static bool wm_load_cut;	/* the last load was stopped from outside (a sleep, unload) - it did not fail by itself */
 static int wm_master = -1;	/* firmware control WM_MASTER_NAME: not registered, ct_winplay's control drives it */
 /*
  * Subwoofer Level (speaker modes, 2026-11-15): Windows writes the sub channel's master params as level x master volume
@@ -280,6 +287,7 @@ static void wr(u32 reg, u32 val)
 
 static int wm_parse_controls(const u8 *d, size_t size, size_t off, u32 count);
 static void wm_register_controls(void);
+static bool wm_ready;			/* the running firmware's controls are all there (the 'channels' file) */
 
 /* "DSP Auto Mute Speakers": Windows polls the jacks about 3 times a second too. Off by default, as in Windows. */
 #define WM_JACK_MS	300
@@ -340,6 +348,47 @@ static unsigned int wm_mic_boost;	/* dB, "DSP Mic Boost": the ADC gain, 0 = Wind
 /* Line-In (issue #7): the switch / applied / this firmware fits / registered; its ADC gain; the chain's inputs (below) */
 static bool wm_line_want, wm_line_at, wm_line_ok, wm_line_added;	/* the switch / applied / this firmware fits / registered */
 static int wm_line_db;
+static struct snd_kcontrol *wm_line_kctl, *wm_rec_kctl;
+static int wm_line_request(bool on);	/* wm.lock held */
+static bool wm_spdif_at, wm_spdif_added;
+static struct ct_spdif_layout wm_spdif;
+static struct snd_kcontrol *wm_spdif_kctl;
+static void wm_spdif_taps(void);
+static void wm_spdif_off(bool restore_rec, bool notify);
+static int wm_spdif_request(bool on);
+/* S/PDIF was the source when the PC went to sleep: still the one shown, and put back with the DSP (wm_thread), as Line-In is */
+static bool wm_spdif_resume;
+
+static bool wm_spdif_selected(void)
+{
+	return READ_ONCE(wm_spdif_at) || READ_ONCE(wm_spdif_resume);
+}
+
+/* wm.lock held: it was chosen but does not run (the load failed, or it could not be started): it stays chosen and the recording
+ * silent - the desktop's port still says S/PDIF In, the mic must not be recorded under that name (Codex review 2026-12-23 A2).
+ * Picking a source ends it; S/PDIF picked again tries again. */
+static void wm_spdif_lost(void)
+{
+	if (wm_spdif_resume && wm.state != WM_RUNNING)	/* (else wm_spdif_request said it) */
+		dev_warn(wm.atc->card->dev, "X-Fi Windows mode: no DSP, so no S/PDIF capture: recording silence until it runs or an input is picked\n");
+}
+
+/* wm.lock held: another source was chosen meanwhile */
+static void wm_spdif_forget(bool notify_source)
+{
+	if (!wm_spdif_resume)
+		return;
+	WRITE_ONCE(wm_spdif_resume, false);
+	if (wm_spdif_kctl)
+		snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_spdif_kctl->id);
+	if (notify_source && wm_rec_kctl)
+		snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_rec_kctl->id);
+}
+
+static bool wm_spdif_model(void)
+{
+	return wm.atc->model == CTSB073X || wm.atc->model == CTSB046X;
+}
 static u32 wm_mic_in_fw[2];
 static bool wm_line_layout(const u8 *d, size_t off);
 static void wm_line_set(bool on);
@@ -2217,6 +2266,37 @@ static int wm_run(const __le32 *p, u32 n, u32 sa, u32 la, unsigned int spacing_u
 	return 0;
 }
 
+/*
+ * The firmware this binding started with, kept until the driver goes: a sleep loads the DSP again, and the controls and their
+ * addresses (wm_ctls, parsed once) belong to THIS file. Read from the disk again, it could be another one: an update or another
+ * mode installed without a reboot (Codex recheck 2026-12-24 R1: the old addresses were then written into the new program). Only the
+ * loader thread uses it, and ct_winmode_free once that is gone.
+ */
+static const struct firmware *wm_fw;
+
+static int wm_fw_get(const struct firmware **fw)
+{
+	*fw = wm_fw;
+	return *fw ? 0 : request_firmware(fw, winmode_fw, &wm.atc->pci->dev);
+}
+
+/* a load is over: ok = its controls are the ones in use */
+static void wm_fw_put(const struct firmware *fw, bool ok)
+{
+	if (fw == wm_fw)
+		return;
+	if (ok)
+		wm_fw = fw;
+	else
+		release_firmware(fw);
+}
+
+static void wm_fw_drop(void)
+{
+	release_firmware(wm_fw);
+	wm_fw = NULL;
+}
+
 static int wm_thread(void *unused)
 {
 	struct device *dev = wm.atc->card->dev;
@@ -2228,7 +2308,7 @@ static int wm_thread(void *unused)
 	ktime_t t0 = ktime_get();
 	int err = -EAGAIN;
 
-	if (request_firmware(&fw, winmode_fw, &wm.atc->pci->dev)) {
+	if (wm_fw_get(&fw)) {
 		snprintf(msg, sizeof(msg), "firmware %s not found (generate it with src/fw_blob.py)", winmode_fw);
 		wm_fail(msg);
 		ct20k1_dac_mute(wm.atc->hw, 0);	/* the DSP was never touched: give the normal driver its outputs now */
@@ -2274,6 +2354,11 @@ static int wm_thread(void *unused)
 	mutex_lock(&wm.lock);
 	wm_line_at = false;				/* the load rewrites the recorder and the mic chain */
 	wm_line_ok = wm_line_layout(fw->data, 32 + 8 * (size_t)n);
+	wm_spdif_at = false;
+	wm_spdif = (struct ct_spdif_layout){ };
+	if (winmode_spdif && wm_spdif_model() && wm_line_ok)
+		ct_spdif_check(&wm_spdif, fw->data, 32 + 8 * (size_t)n, false,
+			       wm.atc->model == CTSB073X ? 4 : 2);
 	mutex_unlock(&wm.lock);
 
 	for (unsigned int settle = 0, mic = 0;;) {
@@ -2312,6 +2397,7 @@ static int wm_thread(void *unused)
 	if (err) {
 		if (!READ_ONCE(wm_gone))
 			wm_halt_dsp();	/* never leave a half-loaded program running */
+		WRITE_ONCE(wm_load_cut, err == -EINTR && !READ_ONCE(wm_gone));	/* (only wm_run's stop gives -EINTR) */
 		wm_fail(err == -EAGAIN ? "DSP did not settle after retries - reload the driver (src/rearm.sh) and try again"
 				       : msg);
 		goto out_fw;
@@ -2342,7 +2428,12 @@ static int wm_thread(void *unused)
 				 wm_sb055x_line ? "Line-In" : "Mic",
 				 !wm_sb055x_line && wm_sb055x_boost ? "on" : "off");
 	}
+	if (wm_spdif.output && !READ_ONCE(wm_gone))
+		dev_info(dev, "X-Fi Windows mode: experimental S/PDIF: replay TX %#x, RX %#x (board connector unverified)\n",
+			 rd(0x1c5480), rd(0x1c5484));
 	wm.state = WM_RUNNING;
+	if (wm_spdif_resume)			/* S/PDIF as before the sleep (an error: said at 'out') */
+		wm_spdif_request(true);
 	mutex_unlock(&wm.lock);
 	/* the jack at once (2026-12-18): the mode switch starts WirePlumber as soon as the DSP runs, and the first poll comes
 	 * only after the startup mute below (0.7 s) - meanwhile 'unplugged' made PipeWire pick Rear Output and its volume
@@ -2353,10 +2444,11 @@ static int wm_thread(void *unused)
 	schedule_work(&wm_surround_work);
 	wm_register_controls();
 	wm_legacy_controls(false);
+	WRITE_ONCE(wm_ready, true);
 	dev_info(dev, "X-Fi Windows mode: running after %lld ms - play to ALSA device 6 (\"XFi Windows path\")\n",
 		 ktime_ms_delta(ktime_get(), t0));
 out_fw:
-	release_firmware(fw);
+	wm_fw_put(fw, wm_n_ctls);
 	if (READ_ONCE(wm.state) == WM_RUNNING) {
 		msleep(WM_UNMUTE_MS);
 		ct20k1_dac_mute(wm.atc->hw, 0);
@@ -2372,6 +2464,8 @@ out_fw:
 	}
 out:
 	mutex_lock(&wm.lock);
+	if (!kthread_should_stop())		/* (stopped by another sleep: ct_winmode_suspend decides) */
+		wm_spdif_lost();
 	wm.thread = NULL;
 	mutex_unlock(&wm.lock);
 	return 0;
@@ -2410,7 +2504,9 @@ static int wm_start(void)
 	wm_jack_ready = false;
 	mutex_unlock(&wm_output_lock);
 	wm_sb055x_blocked = false;
+	WRITE_ONCE(wm_load_cut, false);
 	wm.state = WM_LOADING;
+	WRITE_ONCE(wm_ready, false);
 	wm.why[0] = 0;
 	t = kthread_run(wm_thread, NULL, "xfi-winmode");
 	if (IS_ERR(t)) {
@@ -2442,7 +2538,7 @@ static ssize_t winmode_store(struct kobject *k, struct kobj_attribute *a, const 
 
 	/* "normal": the DSP won't be started (xfi-dsp-autostart decided so) - unmute now, not after WM_QUIET_MS */
 	if (sysfs_streq(buf, "normal")) {
-		mod_delayed_work(system_wq, &wm_quiet_work, 0);
+		mod_delayed_work(CT_SYSTEM_WQ, &wm_quiet_work, 0);
 		return count;
 	}
 	if (!sysfs_streq(buf, "start"))
@@ -2452,6 +2548,16 @@ static ssize_t winmode_store(struct kobject *k, struct kobj_attribute *a, const 
 }
 
 static struct kobj_attribute winmode_attr = __ATTR(winmode, 0644, winmode_show, winmode_store);
+
+/* channels of the playback stream of the firmware that RUNS, 0: none, or not all its controls are there yet ('running' comes some
+ * milliseconds before them, and a tray or mode switch that looked then took it for another mode - Codex recheck R2). Tells ent51 (6) from ent71 (8), whose controls are the same.
+ * /etc/xfi-dsp-mode says what starts next, which is another one between an install and the reboot (Codex review 2026-12-24 A2) */
+static ssize_t channels_show(struct kobject *k, struct kobj_attribute *a, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(wm.state) == WM_RUNNING && READ_ONCE(wm_ready) ? READ_ONCE(wm.channels) : 0);
+}
+
+static struct kobj_attribute channels_attr = __ATTR(channels, 0444, channels_show, NULL);
 
 
 int ct_winmode_init(struct ct_atc *atc, struct kobject *kobj)
@@ -2463,8 +2569,10 @@ int ct_winmode_init(struct ct_atc *atc, struct kobject *kobj)
 	wm_sb055x_line = wm_sb055x_boost = wm_sb055x_blocked = false;
 	wm.state = WM_IDLE;
 	err = sysfs_create_file(kobj, &winmode_attr.attr);
+	if (!err && sysfs_create_file(kobj, &channels_attr.attr))
+		dev_warn(atc->card->dev, "X-Fi Windows mode: /sys/kernel/xfi_dsp/channels not created\n");
 	if (ct20k1_dac_muted())
-		schedule_delayed_work(&wm_quiet_work, msecs_to_jiffies(WM_QUIET_MS));
+		queue_delayed_work(CT_SYSTEM_WQ, &wm_quiet_work, msecs_to_jiffies(WM_QUIET_MS));
 	if (!err && winmode_autostart)
 		wm_start();		/* firmware is loaded first; on failure the card simply stays in normal mode */
 	return err;
@@ -2477,24 +2585,35 @@ int ct_winmode_init(struct ct_atc *atc, struct kobject *kobj)
  * resume load Windows mode again (the controls keep the user's settings; wm_apply_effects re-applies them).
  */
 static bool wm_resume_pending;
-static bool wm_mic_boost_added, wm_bass_cutoff_added, wm_svm_added, wm_scout_added, wm_mm_added;	/* defined with their controls below */
-
-void ct_winmode_suspend(void)
+/* the loader thread stopped and gone, no new analog control writes (sleep, unload) */
+static void wm_stop_thread(void)
 {
 	struct task_struct *t;
 
-	if (!wm.atc)
-		return;
 	mutex_lock(&wm.lock);
 	wm_sb055x_blocked = true;
 	t = wm.thread;
 	if (t)
 		get_task_struct(t);
 	mutex_unlock(&wm.lock);
-	if (t) {
-		kthread_stop(t);
-		put_task_struct(t);
+	if (!t)
+		return;
+	if (kthread_stop(t) == -EINTR) {	/* stopped before wm_thread ran: its cleanup is ours, or no start works again */
+		mutex_lock(&wm.lock);
+		if (wm.thread == t)
+			wm.thread = NULL;
+		mutex_unlock(&wm.lock);
 	}
+	put_task_struct(t);
+}
+
+static bool wm_mic_boost_added, wm_bass_cutoff_added, wm_svm_added, wm_scout_added, wm_mm_added;	/* defined with their controls below */
+
+void ct_winmode_suspend(void)
+{
+	if (!wm.atc)
+		return;
+	wm_stop_thread();
 	mutex_lock(&wm_output_lock);
 	wm_jack_ready = false;
 	mutex_unlock(&wm_output_lock);
@@ -2506,14 +2625,26 @@ void ct_winmode_suspend(void)
 	if (wm.state == WM_RUNNING || wm.state == WM_LOADING) {
 		if (!READ_ONCE(wm_gone)) {
 			wm_mute_outputs();	/* halting the DSP mid-stream crackles */
-			wm_halt_dsp();
+			mutex_lock(&wm.lock);
+			if (wm_spdif_at)
+				WRITE_ONCE(wm_spdif_resume, true);	/* the resume's load puts it back */
+			wm_spdif_off(true, false);
+			mutex_unlock(&wm.lock);
+			if (!READ_ONCE(wm_gone))
+				wm_halt_dsp();
 		}
 		wm_resume_pending = true;
+	} else if (READ_ONCE(wm_load_cut) && !READ_ONCE(wm_gone)) {
+		/* (2026-12-22) this sleep cut a load short (e.g. asleep again seconds after a wake-up): halted by wm_thread, and
+		 * loaded again after the resume. A load that failed by itself stays failed: never retried by a sleep. */
+		wm_resume_pending = true;
 	}
+	WRITE_ONCE(wm_load_cut, false);
 	ct20k1_set_freeze(false);
 	wm_legacy_controls(true);
 	mutex_lock(&wm.lock);
 	wm.state = WM_IDLE;
+	wm_spdif_at = false;
 	mutex_unlock(&wm.lock);
 }
 
@@ -2523,13 +2654,17 @@ void ct_winmode_resume(void)
 		return;
 	if (!wm_resume_pending) {	/* the DSP wasn't running: the re-initialised card came up muted (quiet init) */
 		if (ct20k1_dac_muted())
-			schedule_delayed_work(&wm_quiet_work, 0);
+			queue_delayed_work(CT_SYSTEM_WQ, &wm_quiet_work, 0);
 		return;
 	}
 	wm_resume_pending = false;
 	WRITE_ONCE(wm_gone, false);	/* the card was re-initialised */
 	dev_info(wm.atc->card->dev, "X-Fi Windows mode: reloading after resume\n");
-	wm_start();
+	if (wm_start()) {
+		mutex_lock(&wm.lock);
+		wm_spdif_lost();
+		mutex_unlock(&wm.lock);
+	}
 }
 
 /* every control's allocations, then the table and what points into it (also a parse that failed half-way) */
@@ -2554,21 +2689,11 @@ static void wm_free_ctls(void)
 
 void ct_winmode_free(struct kobject *kobj)
 {
-	struct task_struct *t;
-
 	/* no new command first (Codex final B1): removing the file waits for a store in progress and refuses new ones, so no
 	 * worker starts after the one stopped below */
+	sysfs_remove_file(kobj, &channels_attr.attr);
 	sysfs_remove_file(kobj, &winmode_attr.attr);
-	mutex_lock(&wm.lock);
-	wm_sb055x_blocked = true;
-	t = wm.thread;
-	if (t)
-		get_task_struct(t);
-	mutex_unlock(&wm.lock);
-	if (t) {
-		kthread_stop(t);
-		put_task_struct(t);
-	}
+	wm_stop_thread();
 	mutex_lock(&wm_output_lock);
 	wm_jack_ready = false;
 	mutex_unlock(&wm_output_lock);
@@ -2583,16 +2708,25 @@ void ct_winmode_free(struct kobject *kobj)
 	if (wm.atc && wm.state != WM_IDLE) {
 		if (!READ_ONCE(wm_gone)) {
 			wm_mute_outputs();
-			wm_halt_dsp();
-			dev_info(wm.atc->card->dev, "X-Fi Windows mode: DSP halted on unload\n");
+			mutex_lock(&wm.lock);
+			wm_spdif_off(true, false);
+			mutex_unlock(&wm.lock);
+			if (!READ_ONCE(wm_gone)) {
+				wm_halt_dsp();
+				dev_info(wm.atc->card->dev, "X-Fi Windows mode: DSP halted on unload\n");
+			}
 		}
 	}
 	/* the controls themselves go with the card; their op lists are ours. Reset everything tied to them, so that a
 	 * rebind of the card with the module loaded parses and registers them again (Codex review 2026-11-29: the count
 	 * stayed and the next start used freed state) */
 	wm_free_ctls();
+	wm_fw_drop();
 	wm_auto_mute_added = wm_mic_boost_added = wm_bass_cutoff_added = wm_svm_added = wm_scout_added = wm_mm_added = false;
 	wm_sb055x_input_added = false;
+	wm_spdif_at = wm_spdif_added = wm_spdif_resume = false;
+	wm_spdif_kctl = NULL;
+	wm_line_kctl = wm_rec_kctl = NULL;
 	wm_line_added = wm_line_ok = wm_line_at = false;	/* (want and level stay: the user's choice) */
 	mutex_lock(&wm_output_lock);
 	wm_hp_jack_kctl = NULL;		/* (the control goes with the card) */
@@ -2613,6 +2747,27 @@ void ct_winmode_free(struct kobject *kobj)
 }
 
 /* ---- ALSA controls (from the firmware) ---------------------------------------------------------------------- */
+/* Line-In is an extra userspace enum value, not a firmware state. Keep
+ * c->want within c->st[]; the existing switch aliases that extra value. */
+static bool wm_source_has_line(const struct wm_ctl *c)
+{
+	return READ_ONCE(wm_line_added) && !c->slider && !c->raw &&
+	       !strcmp(c->name, "DSP Recording Source") && c->n_states < WM_MAX_ENUM;
+}
+
+static bool wm_source_has_spdif(const struct wm_ctl *c)
+{
+	return READ_ONCE(wm_spdif_added) && !c->slider && !c->raw &&
+	       !strcmp(c->name, "DSP Recording Source") &&
+	       c->n_states + wm_source_has_line(c) < WM_MAX_ENUM;
+}
+
+static void wm_line_notify(void)
+{
+	if (wm_line_kctl)
+		snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_line_kctl->id);
+}
+
 static int wm_ctl_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 {
 	struct wm_ctl *c = &wm_ctls[kc->private_value];
@@ -2639,9 +2794,15 @@ static int wm_ctl_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 		ui->value.integer.max = 1;
 		return 0;
 	}
-	for (unsigned int k = 0; k < c->n_states && k < ARRAY_SIZE(names); k++)
+	unsigned int n = min_t(u32, c->n_states, ARRAY_SIZE(names));
+
+	for (unsigned int k = 0; k < n; k++)
 		names[k] = c->st[k].label;
-	return snd_ctl_enum_info(ui, 1, min_t(u32, c->n_states, ARRAY_SIZE(names)), names);
+	if (wm_source_has_line(c))
+		names[n++] = "Line-In";
+	if (wm_source_has_spdif(c))
+		names[n++] = "S/PDIF";
+	return snd_ctl_enum_info(ui, 1, n, names);
 }
 
 static int wm_ctl_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
@@ -2656,7 +2817,9 @@ static int wm_ctl_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	if (c->slider || (c->n_states == 2 && !strcmp(c->st[1].label, "on")))
 		uv->value.integer.value[0] = c->want;
 	else
-		uv->value.enumerated.item[0] = c->want;
+		uv->value.enumerated.item[0] = wm_source_has_spdif(c) && wm_spdif_selected() ?
+			c->n_states + wm_source_has_line(c) :
+			wm_source_has_line(c) && READ_ONCE(wm_line_want) ? c->n_states : c->want;
 	return 0;
 }
 
@@ -2733,8 +2896,58 @@ static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	unsigned int v = c->slider ? (iv < 0 ? c->n_states : iv) :
 			 (c->n_states == 2 && !strcmp(c->st[1].label, "on")) ? !!iv : uv->value.enumerated.item[0];
 
+	if (wm_source_has_spdif(c) && v == c->n_states + wm_source_has_line(c)) {
+		int err;
+
+		mutex_lock(&wm.lock);
+		err = wm_spdif_request(true);		/* (chosen but silent: tries again) */
+		if (err > 0 && wm_spdif_kctl)
+			snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_spdif_kctl->id);
+		mutex_unlock(&wm.lock);
+		return err;
+	}
+	if (wm_source_has_line(c) && v == c->n_states) {
+		int err;
+
+		mutex_lock(&wm.lock);
+		err = wm_line_request(true);
+		if (err > 0)
+			wm_line_notify();
+		mutex_unlock(&wm.lock);
+		return err;
+	}
 	if (v >= c->n_states)
 		return -EINVAL;
+	if ((wm_source_has_line(c) || wm_source_has_spdif(c)) && !c->slider &&
+	    !strcmp(c->name, "DSP Recording Source")) {
+		bool changed;
+		int err = 0;
+
+		mutex_lock(&wm.lock);
+		changed = v != c->want || wm_spdif_selected() || wm_line_want;
+		if (changed) {
+			c->want = v;
+			wm_spdif_forget(false);		/* chosen before the DSP is back from sleep: the load applies it */
+			WRITE_ONCE(wm_rec_stereo, strcmp(c->st[v].label, "Mic"));
+			if (wm_line_want) {
+				err = wm_line_request(false);
+				if (err > 0)
+					wm_line_notify();
+			}
+			if (err >= 0 && wm.state == WM_RUNNING && !wm_sb055x_blocked && !READ_ONCE(wm_gone)) {
+				if (wm_spdif_at)
+					wm_spdif_off(true, true);
+				else
+					wm_ctl_apply(c);
+				if (!READ_ONCE(wm_gone) && !v)
+					for (unsigned int i = 0; i < wm_n_ctls; i++)
+						if (!strcmp(wm_ctls[i].name, "DSP Mic Capture Volume"))
+							wm_ctl_apply(&wm_ctls[i]);
+			}
+		}
+		mutex_unlock(&wm.lock);
+		return err < 0 ? err : changed;
+	}
 	/* an EQ preset or level writes the bank again: a computed bank (RAW) must not come back after a restart. The same
 	 * preset chosen again while a computed bank is on puts the recorded one back (Bass/Treble back to 0) */
 	if (!strcmp(c->name, WM_EAX_PRESET))		/* a preset or room replaces a custom room */
@@ -2785,7 +2998,7 @@ static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		if (!c->slider && strstr(c->name, "Recording Source")) {
 			mutex_lock(&wm.lock);
 			if (wm_line_at)
-				wm_line_taps();		/* Line-In keeps the recorder */
+				wm_line_taps();
 			mutex_unlock(&wm.lock);
 		}
 		/* an EAX preset sets the delay line of Creative's Chorus, which the voice effects borrow: theirs again */
@@ -2794,10 +3007,17 @@ static int wm_ctl_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 				if (wm_ctls[i].raw && wm_voice_setting(&wm_ctls[i]))
 					wm_raw_apply(&wm_ctls[i]);
 		/* a CMSS-3D switch resets the parameters of these controls: put them back */
-		if (!c->slider && strstr(c->name, "CMSS"))
+		if (!c->slider && strstr(c->name, "CMSS")) {
 			for (unsigned int i = 0; i < wm_n_ctls; i++)
 				if (wm_ctls[i].want != wm_ctls[i].def && wm_follows_cmss(&wm_ctls[i]))
 					wm_ctl_apply(&wm_ctls[i]);
+			if (winmode_spdif) {
+				mutex_lock(&wm.lock);
+				if (wm_spdif_at && wm.state == WM_RUNNING && !wm_sb055x_blocked && !READ_ONCE(wm_gone))
+					wm_spdif_taps();
+				mutex_unlock(&wm.lock);
+			}
+		}
 		/* What U Hear sets its own recording level: back on the mic, restore the mic's */
 		if (!v && strstr(c->name, "Recording Source"))
 			for (unsigned int i = 0; i < wm_n_ctls; i++)
@@ -2957,7 +3177,7 @@ static int wm_rear_ovr_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *u
 	}
 	WRITE_ONCE(wm_rear_ovr, on);
 	if (on) {
-		mod_delayed_work(system_wq, &wm_ovr_work, msecs_to_jiffies(WM_OVR_ON_MS));
+		mod_delayed_work(CT_SYSTEM_WQ, &wm_ovr_work, msecs_to_jiffies(WM_OVR_ON_MS));
 		mutex_unlock(&wm_ovr_lock);
 		return 1;
 	}
@@ -3191,20 +3411,39 @@ static int wm_line_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	return 0;
 }
 
+/* Shared by the ALSA enum and the compatibility switch. */
+static int wm_line_request(bool on)
+{
+	/* refused before anything changes: a refused Line-In must not end S/PDIF's silence and let the mic in (Codex recheck R3) */
+	if (on && wm.state == WM_RUNNING && !wm_line_ok)
+		return -EBUSY;
+	if (on && wm_spdif_at) {
+		if (wm_sb055x_blocked || wm.state != WM_RUNNING || READ_ONCE(wm_gone))
+			return -EBUSY;
+		wm_spdif_off(true, true);
+		if (READ_ONCE(wm_gone))
+			return -ENODEV;
+	}
+	if (on)
+		wm_spdif_forget(false);
+	if (on == wm_line_want)
+		return 0;
+	WRITE_ONCE(wm_line_want, on);
+	if (wm.state == WM_RUNNING && wm_line_ok && !wm_sb055x_blocked && !READ_ONCE(wm_gone))
+		wm_line_set(on);
+	return 1;
+}
+
 static int wm_line_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
-	bool v = !!uv->value.integer.value[0];
+	int err;
 
 	mutex_lock(&wm.lock);
-	if (v == wm_line_want) {
-		mutex_unlock(&wm.lock);
-		return 0;
-	}
-	WRITE_ONCE(wm_line_want, v);			/* also without a DSP: the next load applies it */
-	if (wm.state == WM_RUNNING && wm_line_ok && !READ_ONCE(wm_gone))
-		wm_line_set(v);
+	err = wm_line_request(!!uv->value.integer.value[0]);
+	if (err > 0 && wm_rec_kctl)
+		snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_rec_kctl->id);
 	mutex_unlock(&wm.lock);
-	return 1;
+	return err;
 }
 
 static const struct snd_kcontrol_new wm_line_ctl = {
@@ -3213,6 +3452,161 @@ static const struct snd_kcontrol_new wm_line_ctl = {
 	.info = snd_ctl_boolean_mono_info,
 	.get = wm_line_get,
 	.put = wm_line_put,
+};
+
+/* Experimental dry digital capture; native replay enables both SPICTL
+ * receivers. Use the stock digital GPIO selection, with the mic chain muted. */
+static void wm_spdif_taps(void)
+{
+	unsigned int pair = wm.atc->model == CTSB073X ? 4 : 2;
+
+	for (int i = 0; i < 8; i++) {
+		wr(WM_TAP_BASE + 0x80 * i, ct_spdif_tap(pair, i));
+		wr(WM_TAP_BASE + 0x80 * i + 4, 0);
+	}
+}
+
+/* wm.lock held. Restore the analog mux and mic gain before reopening
+ * the mic chain; restore the selected Mic/What U Hear recorder too. */
+static void wm_spdif_off(bool restore_rec, bool notify)
+{
+	struct wm_ctl *c;
+
+	if (!wm_spdif_at)
+		return;
+	if (!READ_ONCE(wm_gone)) {
+		if (ct20k1_spdif_select(wm.atc->hw, false) == -ENODEV) {
+			ct_winmode_card_gone();
+			goto done;
+		}
+		ct20k1_mic_select(wm.atc->hw);
+		if (READ_ONCE(wm_mic_boost))
+			ct20k1_mic_boost(wm.atc->hw, READ_ONCE(wm_mic_boost));
+		c = wm_rec_ctl();
+		if (restore_rec && c)
+			wm_ctl_apply(c);
+		wr(wm_mic_in[0], wm_mic_in_fw[0]);
+		wr(wm_mic_in[1], wm_mic_in_fw[1]);
+	}
+done:
+	WRITE_ONCE(wm_spdif_at, false);
+	if (notify && wm_spdif_kctl)
+		snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_spdif_kctl->id);
+}
+
+static int wm_spdif_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = wm_spdif_selected();
+	return 0;
+}
+
+static int wm_spdif_on(void);
+
+/* Shared by the enum and compatibility switch; wm.lock held. */
+static int wm_spdif_request(bool on)
+{
+	bool was;
+	int err;
+
+	/* chosen while the DSP is being loaded (PipeWire sets the card up afresh after a sleep: Mic, then the user's port):
+	 * remembered as Line-In is, on once it runs (wm_thread) - see ct_w2fx.c spdif_request */
+	if (on && wm_spdif_resume && wm.state != WM_RUNNING && !READ_ONCE(wm_gone))
+		return 0;				/* already chosen; the DSP is not up */
+	if (on && wm.atc && wm.state == WM_LOADING && !READ_ONCE(wm_gone) && wm_spdif_model() && wm_spdif_added) {
+		if (wm_line_want && wm_line_request(false) > 0)
+			wm_line_notify();
+		WRITE_ONCE(wm_spdif_resume, true);
+		return 1;
+	}
+	if (on == wm_spdif_at)
+		return 0;
+	if (!on) {
+		if (wm.state != WM_RUNNING || READ_ONCE(wm_gone))
+			return -EBUSY;
+		wm_spdif_off(true, false);
+		return READ_ONCE(wm_gone) ? -ENODEV : 1;
+	}
+	was = wm_spdif_selected();
+	err = wm_spdif_on();
+	/* not started: still chosen, and silent, not the mic (cleared only now, with the taps in place: until then ct_winrec is
+	 * silent). The put says 'changed', no error - see ct_w2fx.c spdif_request */
+	WRITE_ONCE(wm_spdif_resume, err < 0 && !READ_ONCE(wm_gone) && wm_spdif_added);
+	if (err < 0 && wm_spdif_resume) {
+		dev_warn(wm.atc->card->dev, "X-Fi Windows mode: S/PDIF capture did not start (%d) - recording silence until an input is picked\n", err);
+		return !was;
+	}
+	return err;
+}
+
+/* the input itself, on; wm.lock held */
+static int wm_spdif_on(void)
+{
+	u32 ctl;
+	int err;
+
+	if (!wm.atc || wm_sb055x_blocked || READ_ONCE(wm_gone) ||
+	    wm.state != WM_RUNNING || !wm_spdif_model() || !wm_spdif.input)
+		return -EBUSY;
+	ctl = rd(0x1c5484);
+	if (ctl == 0xffffffff || !(ctl & (wm.atc->model == CTSB073X ? 0x100 : 1)))
+		return -EIO;
+	if (wm_line_want || wm_line_at) {
+		err = wm_line_request(false);
+		if (err < 0)
+			return err;
+		if (err > 0)
+			wm_line_notify();
+	}
+	wr(wm_mic_in[0], 0);
+	wr(wm_mic_in[1], 0);
+	err = ct20k1_spdif_select(wm.atc->hw, true);
+	if (err) {
+		if (err == -ENODEV) {
+			ct_winmode_card_gone();
+			return err;
+		}
+		ct20k1_mic_select(wm.atc->hw);		/* the analog input as wm_spdif_off puts it back */
+		if (READ_ONCE(wm_mic_boost))
+			ct20k1_mic_boost(wm.atc->hw, READ_ONCE(wm_mic_boost));
+		wr(wm_mic_in[0], wm_mic_in_fw[0]);
+		wr(wm_mic_in[1], wm_mic_in_fw[1]);
+		return err;
+	}
+	/* SB046x: the plain driver's I2S clock tracker (SRTICTL) targets converters 2/3, which are port 0's here - two trackers on one
+	 * pair = chopped (found on the 20K2, 2026-12-22: ct_wm20k2.c io_quiet). Windows has 0; no DSP mode uses it. SB073x: 4/5. */
+	if (wm.atc->model == CTSB046X)
+		wr(0x1c54f0, 0);
+	WRITE_ONCE(wm_spdif_at, true);
+	wm_spdif_taps();
+	dev_info(wm.atc->card->dev, "X-Fi Windows mode: experimental S/PDIF capture port %u\n",
+		 wm.atc->model == CTSB073X ? 1 : 0);
+	return 1;
+}
+
+static int wm_spdif_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	bool on = !!uv->value.integer.value[0];
+	int err;
+
+	mutex_lock(&wm.lock);
+	if (wm_spdif_resume && !on) {		/* chosen but not running: off = it doesn't come back */
+		err = 1;
+		WRITE_ONCE(wm_spdif_resume, false);
+	} else
+		err = wm_spdif_request(on);
+	if (err > 0 && wm_rec_kctl)
+		snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &wm_rec_kctl->id);
+	mutex_unlock(&wm.lock);
+	return err;
+}
+
+static const struct snd_kcontrol_new wm_spdif_ctl = {
+	/* Compatibility / boot reset only: the capture enum is the mixer UI. */
+	.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+	.name = "DSP S/PDIF Capture Switch",
+	.info = snd_ctl_boolean_mono_info,
+	.get = wm_spdif_get,
+	.put = wm_spdif_put,
 };
 
 static int wm_linevol_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
@@ -3626,13 +4020,30 @@ static void wm_register_controls(void)
 	    (wm.atc->hw->model == CTSB073X || wm.atc->hw->model == CTSB046X) &&
 	    !snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_mic_boost_ctl, wm.atc)))
 		wm_mic_boost_added = true;
+	if (!wm_spdif_added && wm_spdif_model() && wm_spdif.input) {
+		struct snd_kcontrol *k = snd_ctl_new1(&wm_spdif_ctl, wm.atc);
+
+		if (k && !snd_ctl_add(wm.atc->card, k)) {
+			wm_spdif_kctl = k;
+			WRITE_ONCE(wm_spdif_added, true);
+			if (wm_rec_kctl)
+				snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_INFO | SNDRV_CTL_EVENT_MASK_VALUE,
+					       &wm_rec_kctl->id);
+		}
+	}
 	if (!wm_line_added && wm_line_ok) {
 		struct snd_kcontrol *v = snd_ctl_new1(&wm_linevol_ctl, wm.atc);
 
 		if (v && !snd_ctl_add(wm.atc->card, v)) {	/* the volume first: the port's path needs both */
-			if (!snd_ctl_add(wm.atc->card, snd_ctl_new1(&wm_line_ctl, wm.atc)))
-				wm_line_added = true;
-			else
+			struct snd_kcontrol *k = snd_ctl_new1(&wm_line_ctl, wm.atc);
+
+			if (k && !snd_ctl_add(wm.atc->card, k)) {
+				wm_line_kctl = k;
+				WRITE_ONCE(wm_line_added, true);
+				if (wm_rec_kctl)
+					snd_ctl_notify(wm.atc->card, SNDRV_CTL_EVENT_MASK_INFO | SNDRV_CTL_EVENT_MASK_VALUE,
+						       &wm_rec_kctl->id);
+			} else
 				snd_ctl_remove(wm.atc->card, v);
 		}
 	}
@@ -3654,7 +4065,9 @@ static void wm_register_controls(void)
 		struct snd_kcontrol_new kn = {
 			.iface = c->raw || ct_fw_ctl_hidden(c->name) ? SNDRV_CTL_ELEM_IFACE_CARD :
 				 SNDRV_CTL_ELEM_IFACE_MIXER,	/* RAW and the hidden ones: not in alsamixer */
-			.name = c->name,
+			/* ALSA simple mixer strips the Capture Enum suffix and puts it in F4. */
+			.name = !strcmp(c->name, "DSP Recording Source") ?
+				"DSP Recording Source Capture Enum" : c->name,
 			.info = wm_ctl_info,
 			.get = wm_ctl_get,
 			.put = wm_ctl_put,
@@ -3672,6 +4085,8 @@ static void wm_register_controls(void)
 			dev_warn(wm.atc->card->dev, "X-Fi Windows mode: control '%s' not created (%d)\n", c->name, err);
 		} else {
 			c->registered = true;
+			if (!strcmp(c->name, "DSP Recording Source"))
+				wm_rec_kctl = k;
 			if (!strcmp(c->name, WM_VOICE))
 				wm_voice_kctl = k;	/* (the chain notifies it) */
 		}
@@ -3718,6 +4133,12 @@ bool ct_winmode_running(void)
 	return READ_ONCE(wm.state) == WM_RUNNING;
 }
 
+/* S/PDIF is chosen but not running (being loaded, or it could not be started): record silence, not the mic (ct_winrec.c) */
+bool ct_winmode_rec_hold(void)
+{
+	return READ_ONCE(wm_spdif_resume);
+}
+
 bool ct_winmode_has_master(void)
 {
 	return wm_master >= 0;
@@ -3741,7 +4162,7 @@ u32 ct_winmode_cap_channels(void)
 
 bool ct_winmode_rec_mono(void)
 {
-	return !READ_ONCE(wm_rec_stereo) && !READ_ONCE(wm_line_at);
+	return !READ_ONCE(wm_rec_stereo) && !READ_ONCE(wm_line_at) && !READ_ONCE(wm_spdif_at);
 }
 
 u32 ct_winmode_src(void)

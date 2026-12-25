@@ -26,15 +26,16 @@
 #   sudo ./src/xfi_dsp_install.sh install-nodkms  driver for the running kernel only, survives reboots until a kernel update
 #   sudo ./src/xfi_dsp_install.sh install         DKMS if it is installed, otherwise like install-nodkms
 #                                                 (then reboot, or start it now: sudo /usr/local/sbin/xfi-dsp-mode <mode>)
-#   Mode: sudo env XFI_MODE=hp|ent51 ./src/xfi_dsp_install.sh install...   default hp = Entertainment mode,
+#   Mode: sudo env XFI_MODE=hp|ent51|ent71 ./src/xfi_dsp_install.sh install...   default hp = Entertainment mode,
 #   headphones or stereo speakers, 7.1 input through CMSS-3D (for Headphones or Speakers), PipeWire output 7.1; ent51 =
 #   Entertainment mode 5.1 speakers (PipeWire output 5.1, PipeWire's own stereo upmix off: ~/.config/pipewire/*/xfi-dsp-upmix.conf).
+#   ent71 (2026-12-23; 20K1 cards: tested on the XtremeGamer only) = Entertainment mode 7.1 speakers: ent51 with Creative's 7.1 speaker module (src/spk_modes.py).
 #   The Game modes are gone: 'game' (stereo) since 2026-11-11, 'gamehp' (7.1 + headphones, called hp71 before) since 2026-11-25 -
 #   hp does everything gamehp did and more; XFI_MODE=gamehp or hp71 installs hp. hp was called enthp until 2026-11-25 (still accepted).
 #   'ent' (2/2.1 stereo speakers) is gone since 2026-11-26: hp's CMSS-3D for: Speakers is its spread; XFI_MODE=ent installs hp.
 #   Every mode that can be built is installed too: the tray app's menu switches between them (/usr/local/sbin/
 #   xfi-dsp-mode via pkexec; /etc/polkit-1/rules.d/49-xfi-dsp.rules allows that for you without a password).
-#   Other Titanium boards (SB0880 subsystem 0041/0042, or 0043 not revision 03/04): the driver keeps their DSP mode off. The
+#   Other Titanium boards (SB0880, all but subsystem 0043 revision 03/04 and 0042 revision 04): the driver keeps their DSP mode off. The
 #   install asks whether to try experimental strap-selected RAM (XFI_ANY_BOARD=1 / =0 answers without asking).
 #   The known cold-state and aperture checks still apply. Untested, at your own risk.
 #   To try something without installing: ./src/xfi_test.sh
@@ -51,12 +52,12 @@ set -eu
 cd "$(dirname "$0")/.."
 MODE=${XFI_MODE:-hp}
 case $MODE in
-hp|ent51) ;;
+hp|ent51|ent71) ;;
 enthp) MODE=hp ;;		# its name until 2026-11-25
 gamehp|hp71) echo "the Game mode '$MODE' was dropped (2026-11-25): installing hp, the headphone mode that replaces it"; MODE=hp ;;
 ent) echo "the stereo speaker mode 'ent' was dropped (2026-11-26): installing hp (tray: CMSS-3D for: Speakers)"; MODE=hp ;;
 game) echo "the stereo Game mode 'game' was dropped: use hp"; exit 1 ;;
-*) echo "unknown XFI_MODE '$MODE' - use hp or ent51"; exit 1 ;;
+*) echo "unknown XFI_MODE '$MODE' - use hp, ent51 or ent71"; exit 1 ;;
 esac
 if [ "$(id -u)" = 0 ]; then
 	U=${SUDO_USER:-}
@@ -72,7 +73,7 @@ CONF=/etc/modprobe.d/xfi-dsp.conf		# old autostart (winmode_autostart=1, before 
 SVC=/etc/systemd/system/xfi-dsp.service
 DEPMODC=/etc/depmod.d/xfi-dsp.conf
 ANYBOARD=/etc/modprobe.d/xfi-dsp-anyboard.conf	# w2_force_board / w2_adaptive_ram opt-in
-DKMS_VER=2026.12.19.1	# + the X-Fi Titanium (20K2), hp surround detection on the Titanium; 11.30: per-channel levels, .2: 4 GB VMEM fix + board gate (0043 rev 03/04), .3: Titanium Bass Boost Cutoff + EAX switches, .4: EAX voice feed only while recording, .5: Codex final review fixes, .6: Titanium reg_access for the SVM block (measurement), .7: SVM Strength (both cards), .8: Crystalizer Level 0-150 % (hp firmware), .9: SVM Scout Mode (both cards) + reload sets PipeWire up for its mode, .10: Mic Monitor level (both cards), .11: Scout release as fast as the attack, .12: stock controls greyed on the Titanium, EAX Mod + Voice controls hidden, .13: Codex recheck CA749EBF fixes (reg_access lock + lifetime, profile check), .14: opt-in DSP mode on other SB0880 boards (w2_force_board), .15: Codex recheck 0C0C71FE fixes, .16: a refused load keeps the running mode's status; 12.01: Codex recheck 01ED0EB1 fixes, .2: its follow-up (control writes checked, DSP Master required, safe-unload marker), .3: SVM Strength slider 0-100 (150 only via Scout); 12.04: Titanium rear mic + front-jack mute + Mic Jack Auto + Line-In, voice chain (both cards), Mic Monitor Level x voice, autostart voice Off, tray 5.1 speaker test, mode switch no longer restarts pipewire-pulse (PulseAudio apps keep playing); .2: Codex recheck BF99D36F mode switch (upmix only on X-Fi streams + restore, tray C locale), Titanium switch stops WirePlumber during the DSP load (silent DSP), read-only silent20k2 diagnostic; .3: Codex recheck CAA6C108 (Titanium switch refused while the X-Fi's devices are open), ent51 Crystalizer Level 0-100 (was 0-95: 5 missing steps), shutdown hook (DSP + 20K1 card stopped at power-off: the XtremeGamer PC did not power off); 12.18: SB055x (experimental) + 8 more SB046x IDs (Codex), DSP Auto-Mute on 20K1, opt-in strap-selected RAM on other SB0880 (w2_adaptive_ram), 'Front Headphone Jack' (20K1 + Titanium) + PipeWire ports Rear Output / Front Headphones, tray: switch to hp with front headphones, Rear Output with headphones in = speakers (Titanium: front off, GPIO 12), 20K1 mode switch with one WirePlumber gap + Auto-Mute kept across the reload; .2: Rear Override (PipeWire's ports switch the speakers in the driver, no burst at the headphones' volume), quiet DAC start on SB046x, mode switch keeps the lower DSP Master, a mode without its own Bass Boost starts it off; stereo Line-In on SB073x/SB046x (issue #7) + Titanium ent51, KDE applet port fix (fallback profile without the stock headphone-jack paths, tray nudge); 12.19: Codex review fixes (Rear Override race, 20K1 GPIO + I2C writes serialized, KDE nudge only restores an untouched volume), Bass Boost on/off without a pop (longer hold, on ramps up from the lowest level), a mode switch forgets a hand-picked output port (starts on Front Headphones when plugged in), tray: mode, CMSS-3D and Mic jack as buttons, skins (System, X-Fi, Claude, Codex), CMSS-3D test: click an ear or an arrow, Line-In Monitor
+DKMS_VER=2026.12.24.3	# + the X-Fi Titanium (20K2), hp surround detection on the Titanium; 11.30: per-channel levels, .2: 4 GB VMEM fix + board gate (0043 rev 03/04), .3: Titanium Bass Boost Cutoff + EAX switches, .4: EAX voice feed only while recording, .5: Codex final review fixes, .6: Titanium reg_access for the SVM block (measurement), .7: SVM Strength (both cards), .8: Crystalizer Level 0-150 % (hp firmware), .9: SVM Scout Mode (both cards) + reload sets PipeWire up for its mode, .10: Mic Monitor level (both cards), .11: Scout release as fast as the attack, .12: stock controls greyed on the Titanium, EAX Mod + Voice controls hidden, .13: Codex recheck CA749EBF fixes (reg_access lock + lifetime, profile check), .14: opt-in DSP mode on other SB0880 boards (w2_force_board), .15: Codex recheck 0C0C71FE fixes, .16: a refused load keeps the running mode's status; 12.01: Codex recheck 01ED0EB1 fixes, .2: its follow-up (control writes checked, DSP Master required, safe-unload marker), .3: SVM Strength slider 0-100 (150 only via Scout); 12.04: Titanium rear mic + front-jack mute + Mic Jack Auto + Line-In, voice chain (both cards), Mic Monitor Level x voice, autostart voice Off, tray 5.1 speaker test, mode switch no longer restarts pipewire-pulse (PulseAudio apps keep playing); .2: Codex recheck BF99D36F mode switch (upmix only on X-Fi streams + restore, tray C locale), Titanium switch stops WirePlumber during the DSP load (silent DSP), read-only silent20k2 diagnostic; .3: Codex recheck CAA6C108 (Titanium switch refused while the X-Fi's devices are open), ent51 Crystalizer Level 0-100 (was 0-95: 5 missing steps), shutdown hook (DSP + 20K1 card stopped at power-off: the XtremeGamer PC did not power off); 12.18: SB055x (experimental) + 8 more SB046x IDs (Codex), DSP Auto-Mute on 20K1, opt-in strap-selected RAM on other SB0880 (w2_adaptive_ram), 'Front Headphone Jack' (20K1 + Titanium) + PipeWire ports Rear Output / Front Headphones, tray: switch to hp with front headphones, Rear Output with headphones in = speakers (Titanium: front off, GPIO 12), 20K1 mode switch with one WirePlumber gap + Auto-Mute kept across the reload; .2: Rear Override (PipeWire's ports switch the speakers in the driver, no burst at the headphones' volume), quiet DAC start on SB046x, mode switch keeps the lower DSP Master, a mode without its own Bass Boost starts it off; stereo Line-In on SB073x/SB046x (issue #7) + Titanium ent51, KDE applet port fix (fallback profile without the stock headphone-jack paths, tray nudge); 12.19: Codex review fixes (Rear Override race, 20K1 GPIO + I2C writes serialized, KDE nudge only restores an untouched volume), Bass Boost on/off without a pop (longer hold, on ramps up from the lowest level), a mode switch forgets a hand-picked output port (starts on Front Headphones when plugged in), tray: mode, CMSS-3D and Mic jack as buttons, skins (System, X-Fi, Claude, Codex), CMSS-3D test: click an ear or an arrow, Line-In Monitor; 12.20: SB0880 1102:0045 and other S<4 boards: their cold RAM state (PR #9, tophermroz); 12.21: experimental S/PDIF (Codex; default on, winmode_spdif=0 turns it off): stereo PCM capture as a Record from choice on SB073x/SB046x/SB0880, Titanium digital out at stream start; Recording Source in alsamixer's capture view; reload restarts the tray; 12.22: S/PDIF capture back after a sleep, the deprecated system_wq replaced, a mode switch leaves another default output/input alone, one XtremeGamer switch at a time; .2: the XtremeGamer's DSP comes back when the PC sleeps again during its load after a wake-up; .3: Titanium S/PDIF input started in Windows' order (routes LO + HI, converters 2/3 restarted after the receiver); .4: SB0880 1102:0042 rev 04 (S=3) without the opt-in (issue #10); .5: SB0880 1102:0044/0046/0048 opt-in, they and 0045 recognised as SB0880 (mic, Line-In, Auto-Mute); .6: S/PDIF output level + stereo downmix set (firmware, both modes: first cable test, quiet and distorted before), 12.23.1: S/PDIF In records cleanly (a second clock tracker, the plain driver's, sat on its converters), .2: S/PDIF In stays picked over a sleep, .3: Titanium center/sub and side outputs always on in the DSP modes (the plain mixer had them off), .4: mode ent71 (7.1 speakers, Titanium; driver as .3), .5: 'Jack Inputs' control for the tray's Jacks tab (Titanium), .6: + S/PDIF In signal / Out, .7: review fixes: S/PDIF In that can't start records silence, never the mic; SB046x digital input select; outdated or damaged firmware found at install, .8: recheck fixes (a failed S/PDIF choice, SB046x converter write, whole firmware files, card swap), .9: sleep with a running stream stops its copy timer, pause/resume (PR #11, tophermroz; both cards), .10: hp starts with the EQ really Off (firmware only, both cards: it played Acoustic until a preset was picked), tray: one Mic jack setting for all modes; 12.24.1: S/PDIF check without a 1 KB table on the kernel stack (a compiler warning on Ubuntu; no change in function), S/PDIF input marked '(untested)' on SB073x/SB046x, mode ent71 (7.1 speakers) on the 20K1 cards too (heard on the XtremeGamer), .2: Codex review: pause / resume can't disturb the copy timer, the 20K1 driver says which speaker mode runs (tray + mode switch use it), .3: its recheck: a sleep loads the firmware the driver started with, not one installed since (20K1)
 AUTO=/usr/local/sbin/xfi-dsp-autostart
 TRAY=/usr/local/bin/xfi-tray
 UPMIX=/usr/local/bin/xfi-upmix		# the old PipeWire Stereo Upmix (gone 2026-11-27): removed from older installs
@@ -82,11 +83,18 @@ WPC=$UHOME/.config/wireplumber/wireplumber.conf.d/xfi-dsp.conf
 UPMIXC="$UHOME/.config/pipewire/client.conf.d/xfi-dsp-upmix.conf $UHOME/.config/pipewire/pipewire-pulse.conf.d/xfi-dsp-upmix.conf"	# ent51: PipeWire upmix off
 TRAYDT=$UHOME/.config/autostart/xfi-tray.desktop
 FWSRC=firmware/xfi20k1-dsp-$MODE.bin
-MODES="hp ent51"		# all installed (/lib/firmware/ctxfi/xfi20k1-dsp-<mode>.bin): the tray switches between them
+MODES="hp ent51 ent71"	# all installed (/lib/firmware/ctxfi/xfi20k1-dsp-<mode>.bin): the tray switches between them
+TI_MODES=$MODES		# the Titanium's (xfi20k2-dsp-<mode>.bin)
 OLD_MODES="gamehp enthp ent"	# dropped or renamed modes: their installed firmware is removed (else the tray would still offer them)
 SWITCH=/usr/local/sbin/xfi-dsp-mode	# root helper for that, with its scripts in /usr/local/share/xfi-dsp
 POLKIT=/etc/polkit-1/rules.d/49-xfi-dsp.rules	# lets $U run it through pkexec without a password
 
+# $1 older than one of the files it is made from (an update of this folder: new recipes, old firmware)
+fw_old() {
+	local out=$1 f; shift
+	for f; do [ -e "$f" ] && [ "$f" -nt "$out" ] && return 0; done
+	return 1
+}
 use_dkms() { [ -z "${XFI_NODKMS:-}" ] && command -v dkms >/dev/null; }
 dkms_remove() {
 	for v in $(ls -d /usr/src/xfi-dsp-* 2>/dev/null | sed 's|.*/xfi-dsp-||'); do
@@ -127,6 +135,105 @@ DKMSEOF
 	printf 'override snd_ctxfi * updates/dkms\noverride snd_ctxfi * extra\n' > "$DEPMODC"
 }
 as_user() { if [ "$(id -u)" = 0 ]; then sudo -u "$U" "$@"; else "$@"; fi; }
+# Only an explicit reload (not the tray's firmware mode switch). Start the
+# installed app in the same desktop session, as its owner, never as root.
+# Whatever copy of the tray runs is replaced by the installed one (user 2026-12-23: a tray started from the source folder was
+# left alone without a word, so an old one kept running after an update).
+tray_restart() {
+	as_user python3 - "$TRAY" <<'PYTRAY' || echo "Tray restart failed - start it with:  xfi-tray"
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import time
+
+tray = sys.argv[1]
+
+def is_tray(proc):
+    try:
+        if proc.stat().st_uid != os.getuid():
+            return False
+        args = os.fsdecode((proc / "cmdline").read_bytes()).split("\0")
+    except OSError:
+        return False
+    if not Path(args[0]).name.startswith("python"):
+        return args[0] == tray
+    for a in args[1:]:
+        if a in ("-", "-c", "-m"):	# (this script itself: python3 - TRAY)
+            return False
+        if not a.startswith("-"):	# the program python runs
+            return Path(a).name in ("xfi-tray", "xfi-tray.py", "xfi_tray.py") and a
+    return False
+
+found = [p for p in Path("/proc").iterdir() if p.name.isdecimal() and is_tray(p)]
+if not found:
+    sys.exit(0)  # not running (e.g. no desktop session): leave it that way
+other = sorted({str(x) for x in map(is_tray, found) if x and x is not True and x != tray})
+try:
+    if not os.access(tray, os.X_OK):
+        raise OSError("installed tray is not executable")
+    env = None
+    for proc in found:
+        try:
+            e = dict(x.split("=", 1) for x in os.fsdecode((proc / "environ").read_bytes()).split("\0") if "=" in x)
+        except OSError:		# gone meanwhile
+            continue
+        if e.get("DISPLAY") or e.get("WAYLAND_DISPLAY"):
+            env = e
+            break
+    if env is None:
+        raise OSError("no desktop display in the tray environment")
+    for proc in found:
+        # Use a pidfd rather than a bare PID so we never signal a reused PID.
+        try:
+            with_pidfd = os.pidfd_open(int(proc.name))
+        except ProcessLookupError:
+            continue
+        try:
+            if not is_tray(proc):
+                continue
+            signal.pidfd_send_signal(with_pidfd, signal.SIGTERM)
+            if not select.select([with_pidfd], [], [], 5)[0]:
+                raise OSError("old tray did not stop")
+        except ProcessLookupError:
+            pass
+        finally:
+            os.close(with_pidfd)
+    if other:
+        print("The tray that ran was another copy, now the installed one:", ", ".join(other))
+    home = env.get("HOME") or str(Path.home())
+    # Through the desktop's own service manager: started from here the tray belonged to sudo's session, and polkit then asked for
+    # a password at every mode switch, without a window to ask in ('Error creating textual authentication agent', 2026-12-23).
+    unit = f"xfi-tray-{os.getpid()}"
+    drop = ("INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET", "MANAGERPID", "MANAGERPIDFDID", "SYSTEMD_EXEC_PID", "MEMORY_PRESSURE_WATCH",
+            "MEMORY_PRESSURE_WRITE")
+    keep = [f"--setenv={k}={v}" for k, v in env.items() if k not in drop and k.isidentifier()]
+    try:
+        ok = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", f"--working-directory={home}", *keep, tray],
+                            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    if ok:
+        time.sleep(0.7)
+        if subprocess.run(["systemctl", "--user", "--quiet", "is-active", unit], env=env, timeout=10).returncode:
+            raise OSError("updated tray exited")
+        print("X-Fi tray restarted")
+    else:		# no systemd user session
+        child = subprocess.Popen([tray], env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            child.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            print("X-Fi tray restarted (its mode switch may be refused: then quit it and start it from a desktop terminal:  xfi-tray)")
+        else:
+            raise OSError("updated tray exited")
+except (OSError, AttributeError, subprocess.SubprocessError) as e:
+    print("Could not restart the X-Fi tray:", e)
+    sys.exit(1)
+PYTRAY
+}
 # pw_restart [units]: by default only WirePlumber, which reads the profile set when it sets up the card; apps stay
 # connected to PipeWire and are moved back to the card. Restarting pipewire or pipewire-pulse cuts every app off the
 # sound server, and some crash or quit (Elisa, Steam, 2026-11-24; VLC silent, 2026-12-04): pw_install adds pipewire and
@@ -248,13 +355,17 @@ pw_install() {
 	[ -e "$PWC" ] && units="$units pipewire pipewire-pulse"
 	as_user rm -f "$PWC"
 	as_user mkdir -p "$(dirname "$PSET")" "$(dirname "$WPC")"
-	as_user cp src/xfi-dsp-output.conf src/xfi-dsp-headphones.conf src/xfi-dsp-input.conf src/xfi-dsp-mic.conf src/xfi-dsp-wuh.conf src/xfi-dsp-linein.conf "$(dirname "$PSET")/"
+	as_user cp src/xfi-dsp-output.conf src/xfi-dsp-headphones.conf src/xfi-dsp-input.conf src/xfi-dsp-mic.conf src/xfi-dsp-wuh.conf src/xfi-dsp-linein.conf src/xfi-dsp-spdif.conf "$(dirname "$PSET")/"
 	P=$(dirname "$PSET")
+	# S/PDIF In: tested with a cable on the Titanium only (2026-12-24), the desktop says so on the other cards
+	have_xfi 000b || as_user sed -i 's|^description = S/PDIF In$|& (untested)|' "$P/xfi-dsp-spdif.conf"
 	case $MODE in
 	hp) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right	# Entertainment + Headphones
-	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh $P/xfi-dsp-linein" ;;
+	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh $P/xfi-dsp-linein $P/xfi-dsp-spdif" ;;
 	ent51) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right
-	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh $P/xfi-dsp-linein" ;;
+	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh $P/xfi-dsp-linein $P/xfi-dsp-spdif" ;;
+	ent71) OUT_MAP=front-left,front-right,front-center,lfe,rear-left,rear-right,side-left,side-right
+	      IN_PATHS="$P/xfi-dsp-mic $P/xfi-dsp-wuh $P/xfi-dsp-linein $P/xfi-dsp-spdif" ;;
 	*) OUT_MAP=left,right; IN_PATHS="$P/xfi-dsp-input" ;;
 	esac
 	# (2026-12-18) the normal driver's fallback mapping without the stock paths that also watch "Front Headphone Jack"
@@ -275,7 +386,7 @@ pw_install() {
 	# NOT restarted for it any more, that cut every PulseAudio app off (VLC silent after each hp <-> ent51 switch,
 	# 2026-12-04). Streams already playing on the X-Fi are switched by upmix_live instead (and back when leaving ent51).
 	for d in $UPMIXC; do
-		if [ "$MODE" = ent51 ]; then
+		if [[ "$MODE" = ent[0-9]* ]]; then
 			as_user mkdir -p "$(dirname "$d")"
 			as_user sh -c "printf '%s\n' '# xfi-dsp ($MODE): no PipeWire upmix of stereo to 5.1 (xfi_dsp_install.sh)' 'stream.properties = { channelmix.upmix = false }' > '$d'"
 		else
@@ -283,7 +394,7 @@ pw_install() {
 		fi
 	done
 	pw_restart "$(echo "$units" | tr ' ' '\n' | awk '!s[$0]++' | xargs)"
-	if [ "$MODE" = ent51 ]; then upmix_live off; else upmix_live restore; fi
+	if [[ "$MODE" = ent[0-9]* ]]; then upmix_live off; else upmix_live restore; fi
 	echo "PipeWire: $PSET, $WPC - pick the card profile 'X-Fi DSP' if it is not selected"
 }
 pw_remove() {
@@ -291,7 +402,7 @@ pw_remove() {
 	[ -e "$PWC" ] && units="wireplumber pipewire pipewire-pulse"	# not for the upmix files (see pw_install)
 	upmix_live restore
 	as_user rm -f $UPMIXC
-	as_user rm -f "$PWC" "$PSET" "$WPC" "$(dirname "$PSET")/xfi-dsp-output.conf" "$(dirname "$PSET")/xfi-dsp-headphones.conf" "$(dirname "$PSET")/xfi-dsp-input.conf" "$(dirname "$PSET")/xfi-dsp-mic.conf" "$(dirname "$PSET")/xfi-dsp-wuh.conf" "$(dirname "$PSET")/xfi-dsp-linein.conf"
+	as_user rm -f "$PWC" "$PSET" "$WPC" "$(dirname "$PSET")/xfi-dsp-output.conf" "$(dirname "$PSET")/xfi-dsp-headphones.conf" "$(dirname "$PSET")/xfi-dsp-input.conf" "$(dirname "$PSET")/xfi-dsp-mic.conf" "$(dirname "$PSET")/xfi-dsp-wuh.conf" "$(dirname "$PSET")/xfi-dsp-linein.conf" "$(dirname "$PSET")/xfi-dsp-spdif.conf"
 	pw_restart "$units"
 }
 
@@ -301,7 +412,7 @@ pw_remove() {
 # 2026-11-30: works every time - or by itself after ~15 s, RTC alarm; the
 # screen goes dark), then driver and DSP start again (the dev setup's xfi-ti-daily.sh reload, card-tested 2026-11-29).
 # Refuses before touching anything without deep S3 / rtcwake, or with a running driver that isn't ours with the safe unload.
-# an SB0880 Titanium the driver does not qualify by its IDs (subsystem 1102:0041/0042, or 0043 not revision 03/04): its
+# an SB0880 Titanium the driver does not qualify by its IDs (as ct_wm20k2.c w2_board_known: all but 0043 rev 03/04, 0042 rev 04): its
 # "<subsystem> rev <rev> (<pci address>)" per card. Its RAM straps can only be read by the driver (it checks them itself).
 sb0880_unqualified() {
 	local d sd rev
@@ -310,7 +421,8 @@ sb0880_unqualified() {
 		[ "$(cat "$d/subsystem_vendor" 2>/dev/null)" = 0x1102 ] || continue
 		sd=$(cat "$d/subsystem_device" 2>/dev/null); rev=$(cat "$d/revision" 2>/dev/null)
 		case "$sd" in
-		0x0041|0x0042|0x0045) ;;
+		0x0041|0x0044|0x0045|0x0046|0x0048) ;;
+		0x0042) [ "${1:-}" != all ] && [ "$rev" = 0x04 ] && continue ;;	# GitHub issue #10
 		0x0043) if [ "${1:-}" != all ]; then case "$rev" in 0x03|0x04) continue ;; esac; fi ;;
 		*) continue ;;
 		esac
@@ -379,7 +491,7 @@ have_xfi() {	# have_xfi 0005|000b: such an X-Fi is in this PC (sysfs, no lspci n
 reload_ti() {
 	local pci n hold id before after ok M st c marker=/var/lib/xfi-dsp/starting
 	# ---- everything checked BEFORE the audio stops (Codex final B6): a refusal leaves the sound as it was ----
-	M=$(cat /etc/xfi-dsp-mode 2>/dev/null || true); case "$M" in hp|ent51) ;; *) M=hp ;; esac
+	M=$(cat /etc/xfi-dsp-mode 2>/dev/null || true); case "$M" in hp|ent51|ent71) ;; *) M=hp ;; esac
 	modinfo -F parm snd_ctxfi 2>/dev/null | grep -q '^w2_mode:' || { echo "the installed snd_ctxfi is not ours - install first"; exit 1; }
 	[ -f "/lib/firmware/ctxfi/xfi20k2-dsp-$M.bin" ] || { echo "the $M firmware is not installed - install again"; exit 1; }
 	[ -x "$AUTO" ] || { echo "$AUTO is missing - install again"; exit 1; }
@@ -397,6 +509,8 @@ reload_ti() {
 	rtcwake -m show >/dev/null 2>&1 || { echo "the RTC wake alarm can't be used (rtcwake -m show) - reboot instead"; exit 1; }
 	exec 9>/run/xfi-dsp-mode.lock			# the mode helper's lock: no mode switch during the reload
 	flock -n 9 || { echo "a mode switch or another reload is running - try again"; exit 1; }
+	c=$(cat /etc/xfi-dsp-mode 2>/dev/null || true)	# read before the lock: a switch may just have ended (Codex review B4)
+	case "$c" in hp|ent51|ent71) [ "$c" = "$M" ] || { echo "the mode was switched to $c a moment ago - try again"; exit 1; } ;; esac
 	if lsmod | grep -q '^snd_ctxfi '; then
 		# the running driver must SAY it unloads safely (Codex recheck 01ED0EB1: w2_mode + winmode20k2 exist on older dev
 		# builds whose unload was not safe): its read-only marker, else a reboot - decided before anything stops
@@ -490,7 +604,7 @@ reload_ti() {
 	done:*"stream on"*"(mode $M)")
 		sleep 2
 		# exit 2 = the DSP runs, but the desktop has no X-Fi output (Codex recheck CA749EBF #2: printed 'running' anyway)
-		if ! pw=$(as_user env XDG_RUNTIME_DIR="/run/user/$(id -u "$U")" ./src/xfi_profile.sh 2>&1); then
+		if ! pw=$(as_user env XDG_RUNTIME_DIR="/run/user/$(id -u "$U")" ./src/xfi_profile.sh keep-defaults 2>&1); then
 			echo "the DSP runs (driver $(cut -c1-8 /sys/module/snd_ctxfi/srcversion 2>/dev/null), mode $M), but PipeWire's X-Fi DSP"
 			echo "output did not come up: $pw"
 			echo "  try ./src/xfi_profile.sh as your user, or log out and in"
@@ -513,6 +627,7 @@ install-nodkms)
 esac
 case "${1:-}" in
 install)
+	[ "$MODE" != ent71 ] || have_xfi 000b || echo "NOTE: ent71 (7.1 speakers): the side speakers need plugs with four contacts on this card (INSTALL.md)."
 	./src/xfi_card_check.sh
 	anyboard_decide
 	if ! use_dkms; then
@@ -523,7 +638,9 @@ install)
 	[ -d creative ] && DRV=creative || DRV=.
 	[ -d recipes ] && R=recipes || R=analysis	# the package's folder, the project's folder
 	for m in $MODES; do				# every mode, for the tray's mode switch
-		[ -f "firmware/xfi20k1-dsp-$m.bin" ] || [ ! -f "$R/$m/mode.json" ] && continue
+		[ -f "$R/$m/mode.json" ] || continue
+		[ -f "firmware/xfi20k1-dsp-$m.bin" ] && ! fw_old "firmware/xfi20k1-dsp-$m.bin" "$R/$m/mode.json" "$R/$m/winmode_seq.txt" src/fw_blob.py src/fw_seq.py && continue
+		[ ! -f "firmware/xfi20k1-dsp-$m.bin" ] || echo "== the $m firmware is older than this version's recipe"
 		echo "== building the $m DSP firmware from your Creative driver files"
 		out=firmware/xfi20k1-dsp-$m.bin		# temporary file + exit status: see build.sh
 		if ! sudo -u "$U" python3 src/fw_blob.py $R/$m/winmode_seq.txt $R/$m/mode.json "$DRV" "$out.tmp" > "$out.log" 2>&1; then
@@ -532,9 +649,19 @@ install)
 		fi
 		head -1 "$out.log"; rm -f "$out.log"; mv -f "$out.tmp" "$out"
 	done
+	if [ -d recipes ] && [ -d creative ] && { [ ! -f firmware/xfi20k1-dsp-ent71.bin ] || [ ! -f firmware/xfi20k2-dsp-ent71.bin ] ||
+	   fw_old firmware/xfi20k1-dsp-ent71.bin recipes/ent51/mode.json recipes/ent51/winmode_seq.txt src/spk_modes.py src/fw_blob.py src/fw_seq.py ||
+	   fw_old firmware/xfi20k2-dsp-ent71.bin recipes/ent51/mode.json recipes/ent51/winmode_seq.txt src/spk_modes.py src/fw_blob.py src/fw_seq.py src/fw_20k1_to_20k2.py; }; then	# 7.1 speakers, both cards: made from ent51 (build.sh does it too)
+		if ! sudo -u "$U" python3 src/spk_modes.py ent71 > firmware/ent71.log 2>&1; then
+			cat firmware/ent71.log; rm -f firmware/ent71.log
+			echo "the ent71 firmware could not be built"; exit 1
+		fi
+		rm -f firmware/ent71.log; echo "== ent71 firmware: firmware/xfi20k1-dsp-ent71.bin, firmware/xfi20k2-dsp-ent71.bin (Titanium)"
+	fi
 	[ -f "$FWSRC" ] || { echo "$FWSRC could not be built"; exit 1; }
 	for m in $MODES; do				# the X-Fi Titanium's (20K2) firmware: converted from the 20K1 one (build.sh does it too)
-		[ -f "firmware/xfi20k2-dsp-$m.bin" ] || [ ! -f "firmware/xfi20k1-dsp-$m.bin" ] && continue
+		[ -f "firmware/xfi20k1-dsp-$m.bin" ] || continue
+		[ -f "firmware/xfi20k2-dsp-$m.bin" ] && ! fw_old "firmware/xfi20k2-dsp-$m.bin" "firmware/xfi20k1-dsp-$m.bin" src/fw_20k1_to_20k2.py && continue
 		out=firmware/xfi20k2-dsp-$m.bin
 		if ! sudo -u "$U" python3 src/fw_20k1_to_20k2.py "firmware/xfi20k1-dsp-$m.bin" "$out.tmp" > "$out.log" 2>&1; then
 			cat "$out.log"; rm -f "$out.tmp" "$out.log"
@@ -542,6 +669,12 @@ install)
 		fi
 		rm -f "$out.log"; mv -f "$out.tmp" "$out"; echo "== Titanium $m firmware: $out"
 	done
+	# this mode's firmware must be there, and every file installed below must be whole, before anything is replaced (a file cut
+	# short by a full disk, no Creative files; Codex review A5 + recheck R2)
+	F=("$FWSRC"); if have_xfi 000b; then F+=("firmware/xfi20k2-dsp-$MODE.bin"); fi
+	for m in $MODES; do if [ -e "firmware/xfi20k1-dsp-$m.bin" ]; then F+=("firmware/xfi20k1-dsp-$m.bin"); fi; done
+	for m in $TI_MODES; do if [ -e "firmware/xfi20k2-dsp-$m.bin" ]; then F+=("firmware/xfi20k2-dsp-$m.bin"); fi; done
+	python3 src/fw_check.py "${F[@]}" || { echo "firmware missing or damaged - run ./build.sh first (nothing was installed)"; exit 1; }
 	if use_dkms; then
 		echo "== driver via DKMS (rebuilt automatically for new kernels)"
 		dkms_install
@@ -563,7 +696,7 @@ install)
 		[ -f "firmware/xfi20k1-dsp-$m.bin" ] && install -D -m 644 "firmware/xfi20k1-dsp-$m.bin" "/lib/firmware/ctxfi/xfi20k1-dsp-$m.bin"
 	done
 	for m in $OLD_MODES; do rm -f "/lib/firmware/ctxfi/xfi20k1-dsp-$m.bin"; done
-	for m in $MODES; do				# the Titanium's, for both kinds of card in this PC over time (a card swap)
+	for m in $TI_MODES; do				# the Titanium's, for both kinds of card in this PC over time (a card swap)
 		[ -f "firmware/xfi20k2-dsp-$m.bin" ] && install -D -m 644 "firmware/xfi20k2-dsp-$m.bin" "/lib/firmware/ctxfi/xfi20k2-dsp-$m.bin"
 	done
 	rm -f /lib/firmware/ctxfi/xfi20k2-dsp-test.bin	# the dev stage's name for hp
@@ -590,7 +723,7 @@ install)
 	install -D -m 755 src/xfi-dsp-mode.sh "$SWITCH"
 	for f in rearm.sh unstick.sh xfi_secureboot.sh; do install -D -m 755 "src/$f" "/usr/local/share/xfi-dsp/$f"; done
 	for f in xfi_dsp_install.sh xfi_profile.sh xfi_card_check.sh; do install -D -m 755 "src/$f" "/usr/local/share/xfi-dsp/src/$f"; done
-	for f in xfi-dsp-output.conf xfi-dsp-headphones.conf xfi-dsp-input.conf xfi-dsp-mic.conf xfi-dsp-wuh.conf xfi-dsp-linein.conf xfi-dsp-profile.conf wireplumber-xfi-dsp.conf; do
+	for f in xfi-dsp-output.conf xfi-dsp-headphones.conf xfi-dsp-input.conf xfi-dsp-mic.conf xfi-dsp-wuh.conf xfi-dsp-linein.conf xfi-dsp-spdif.conf xfi-dsp-profile.conf wireplumber-xfi-dsp.conf; do
 		install -D -m 644 "src/$f" "/usr/local/share/xfi-dsp/src/$f"
 	done
 	if [ -d /etc/polkit-1 ]; then
@@ -646,7 +779,7 @@ uninstall|purge)
 	rm -rf /usr/local/share/xfi-dsp /var/lib/xfi-dsp
 	# the Titanium dev setup
 	rm -f "$ANYBOARD"
-	rm -f /etc/systemd/system/xfi-ti-dev.service /etc/modprobe.d/xfi-ti-dev.conf /etc/modprobe.d/xfi-vmtest.conf \
+	rm -f /etc/systemd/system/xfi-ti-dev.service /etc/modprobe.d/xfi-ti-dev.conf /etc/modprobe.d/xfi-vmtest.conf /etc/modprobe.d/xfi-dsp-spdif.conf \
 		/etc/xfi-ti-noautostart /etc/xfi-ti-regdump /etc/xfi-ti-anyboard /etc/xfi-dsp-noautostart /run/xfi-ti-daily.lock
 	rm -rf /var/lib/xfi-ti
 	# the user's side: tray autostart (and any backup of it), the Titanium's PipeWire profile + WirePlumber rule
@@ -664,12 +797,14 @@ reload)
 	if have_xfi 000b; then
 		reload_ti
 	elif have_xfi 0005; then
-		M=$(cat /etc/xfi-dsp-mode 2>/dev/null || true); case "$M" in hp|ent51) ;; *) M=hp ;; esac	# (|| true: set -e)
+		M=$(cat /etc/xfi-dsp-mode 2>/dev/null || true); case "$M" in hp|ent51|ent71) ;; *) M=hp ;; esac	# (|| true: set -e)
 		[ -x "$SWITCH" ] || { echo "not installed ($SWITCH missing)"; exit 1; }
 		"$SWITCH" "$M"
 	else
 		echo "no X-Fi (1102:0005 XtremeGamer or 1102:000b Titanium) in this PC - nothing to reload"; exit 1
-	fi ;;
+	fi
+	[ ! -f src/xfi_tray.py ] || cmp -s src/xfi_tray.py "$TRAY" || echo "NOTE: this folder's tray app is not the installed one - run the install first to use it"
+	tray_restart ;;
 pipewire)
 	pw_install ;;
 pipewire-off)

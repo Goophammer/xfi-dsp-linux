@@ -4,6 +4,8 @@
 # installed (xfi_dsp_install.sh pipewire / install).
 #   ./src/xfi_profile.sh            DSP output + DSP mic
 #   ./src/xfi_profile.sh analog     back to the normal analog profile
+#   ./src/xfi_profile.sh keep-defaults   (mode switch, reload, the tray's repair) as the first, but a default output or input
+#                                   that you set to ANOTHER device (a USB mic, a headset) stays the default
 # Exit 0: done and checked. 1: no X-Fi card offering the X-Fi DSP profile in PipeWire (the DSP driver not loaded, its
 # devices missing, or the PipeWire part not installed). 2: that profile exists but THIS card's own output and mic did not
 # appear, or could not be made the defaults - the DSP may run, the desktop has no X-Fi output (Codex recheck CA749EBF #2:
@@ -41,6 +43,21 @@ default_is() {	# default_is Sink|Source <name>
 	[ "$(pactl info 2>/dev/null | sed -n "s/^Default $1: //p")" = "$2" ]
 }
 
+# other_default sink|source: with keep-defaults, the device the user chose as the default when it is not the X-Fi (0 = there
+# is one). WirePlumber's own record of the choice (default.configured.*), restored by it at every start - not the default of
+# this moment, which is any other device while the X-Fi is away. A chosen device that is unplugged now stays the choice too.
+KEEP=0; [ "${1:-}" = keep-defaults ] && KEEP=1
+other_default() {
+	local n
+	[ "$KEEP" = 1 ] || return 1
+	n=$(pw-metadata -n default 0 "default.configured.audio.$1" 2>/dev/null |
+		sed -n "s/.*key:'default\.configured\.audio\.$1' value:'{ *\"name\" *: *\"\([^\"]*\)\".*/\1/p" | tail -1)
+	case "$n" in
+	''|*.xfi-dsp|*.xfi-dsp-mic|*".$ID."*|xfi_*) return 1 ;;	# none, or an X-Fi's (this slot, another one, old names)
+	esac
+	echo "$n"
+}
+
 if [ "${1:-}" = analog ]; then
 	CARD=$(cards | awk 'NR == 1 { print $1 }')
 	[ -n "$CARD" ] || { echo "X-Fi not found in PipeWire (is the driver loaded? pactl list cards)"; exit 1; }
@@ -73,8 +90,15 @@ if ! wait_both; then
 		exit 2
 	}
 fi
-pactl set-default-sink "$SINK" && pactl set-default-source "$SRC" && default_is Sink "$SINK" && default_is Source "$SRC" ||
-	{ echo "$CARD -> X-Fi DSP, but making $SINK / $SRC the defaults failed"; exit 2; }
+KEPT=
+if D=$(other_default sink); then KEPT="$KEPT, default output stays $D"
+else pactl set-default-sink "$SINK" && default_is Sink "$SINK" ||
+	{ echo "$CARD -> X-Fi DSP, but making $SINK the default output failed"; exit 2; }
+fi
+if D=$(other_default source); then KEPT="$KEPT, default input stays $D"
+else pactl set-default-source "$SRC" && default_is Source "$SRC" ||
+	{ echo "$CARD -> X-Fi DSP, but making $SRC the default input failed"; exit 2; }
+fi
 # (2026-12-19) the output port from the front headphone jack, not WirePlumber's remembered pick: it keeps the port last picked
 # BY HAND per card profile and restores it whenever it restarts (every mode switch) - Rear Output picked once with headphones
 # in, and every later switch came back on Rear Output with headphones in. Setting it here also replaces that memory.
@@ -100,4 +124,4 @@ if pactl list sinks 2>/dev/null | grep -q "xfi-dsp-headphones:"; then
 		logger -t xfi-profile "jack $J: port $WAS -> $PORT (1 s later: $NOW)" 2>/dev/null
 	fi
 fi
-echo "$CARD -> X-Fi DSP (output: $SINK${J:+, port ${PORT:-}}, mic: $SRC)"
+echo "$CARD -> X-Fi DSP (output: $SINK${J:+, port ${PORT:-}}, mic: $SRC$KEPT)"

@@ -38,11 +38,13 @@
 #include <sound/core.h>
 #include <sound/tlv.h>
 #include "ctatc.h"
+#include "ct_compat.h"
 #include "cthw20k2.h"
 #include "ct_w2fx.h"
 #include "ct_wm20k2.h"
 #include "ct_svm.h"
 #include "ct_micmon.h"
+#include "ct_spdif.h"
 #include "ct_winmode.h"	/* ct_legacy_controls, ct_fw_ctl_hidden (shared with the 20K1) */
 
 #define OP_WRITE	1
@@ -166,6 +168,32 @@ static bool fx_mic_ok, fx_front_on;	/* the front-mic block below */
 static void front_gain(void);
 static bool fx_line_at;			/* Line-In applied (the block after the front mic): recorder on the rear ADC, mic off */
 static void line_taps(void);
+static bool fx_line_want, fx_line_added;
+static struct snd_kcontrol *fx_line_kctl;
+static int line_request(bool on);	/* fx.lock held */
+static bool fx_spdif_at, fx_spdif_added, fx_spdif_tx_at;
+static struct ct_spdif_layout fx_spdif;
+static u32 fx_spdif_tx_saved[3], fx_spdif_rx_saved[2];
+static struct snd_kcontrol *fx_spdif_kctl;
+static void spdif_taps(void);
+static void spdif_rx_stop(bool restore_rec);
+static int spdif_request(bool on);
+/* S/PDIF was the source when the PC went to sleep: still the one shown, and put back once the DSP runs again
+ * (ct_w2fx_stream_started), as Line-In is. Until then the capture is silent, not the mic (ct_w2fx_rec_hold) - and it stays so
+ * when S/PDIF can't be started: the desktop's port still says S/PDIF In, the mic must not be recorded under that name (Codex
+ * review 2026-12-23 A2). Picking a source ends it; S/PDIF picked again tries again. */
+static bool fx_spdif_resume;
+
+static bool spdif_selected(void)
+{
+	return fx_spdif_at || fx_spdif_resume;
+}
+
+static void spdif_notify(void)
+{
+	if (fx_spdif_kctl)
+		snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &fx_spdif_kctl->id);
+}
 
 static bool is_param(u32 a) { return a >= FX_PARAM_LO && a < FX_PARAM_HI; }
 static u32 op_addr(const u32 *ops, u32 k) { return ops[2 * k] & 0x0FFFFFFF; }
@@ -191,7 +219,7 @@ static bool fx_rec_mic = true;			/* the start state: 'Mic' */
 
 static void rec_mic_publish(void)		/* under fx.lock */
 {
-	WRITE_ONCE(fx_rec_mic, !on(FX_REC_SOURCE) && !fx_line_at);	/* state 0 = 'Mic' (no such control: the mic); Line-In: stereo */
+	WRITE_ONCE(fx_rec_mic, !on(FX_REC_SOURCE) && !fx_line_at && !fx_spdif_at);	/* state 0 = 'Mic' (no such control: the mic); Line-In: stereo */
 }
 
 static bool wanted(const char *name)
@@ -695,7 +723,7 @@ static void eax_route(void)
 {
 	const struct fx_ctl *sw = find(FX_EAX_SWITCH), *lvl = find(FX_EAX_LEVEL), *mic = find(FX_EAX_MIC);
 	bool mon = on(FX_EAX_MIC) && on(FX_MONITOR);
-	bool rec = on(FX_EAX_REC) && READ_ONCE(fx_capturing) && !on(FX_REC_SOURCE) && !fx_line_at;	/* source state 0 = Mic */
+	bool rec = on(FX_EAX_REC) && READ_ONCE(fx_capturing) && !on(FX_REC_SOURCE) && !fx_line_at && !fx_spdif_at;	/* source state 0 = Mic */
 	int feed = mon || rec;
 	int hear = on(FX_EAX_SWITCH) && (mon || on(FX_EAX_AUDIO));
 
@@ -1292,8 +1320,12 @@ static void apply(struct fx_ctl *c)
 		if (sub && sub->slider && sub->want != sub->def)
 			sub_apply(sub);
 	}
-	if (!strcmp(c->name, FX_REC_SOURCE) && fx_line_at)
-		line_taps();			/* Line-In keeps the recorder (the source's writes above re-pointed it) */
+	if (!strcmp(c->name, FX_REC_SOURCE)) {
+		if (fx_line_at)
+			line_taps();
+		else if (fx_spdif_at)
+			spdif_taps();	/* internal effect refresh, not a source selection */
+	}
 	if (!strcmp(c->name, FX_REC_SOURCE))
 		rec_mic_publish();
 	if (find(FX_EAX_REC) && (!strcmp(c->name, FX_EAX_AUDIO) || !strcmp(c->name, FX_MONITOR) ||
@@ -1307,13 +1339,44 @@ static void apply(struct fx_ctl *c)
 		if (m)
 			apply(m);		/* (with the EAX recording level that follows it) */
 	}
-	if (!c->slider && strstr(c->name, "CMSS"))
+	if (!c->slider && strstr(c->name, "CMSS")) {
 		for (unsigned int i = 0; i < fx.n; i++)
 			if (fx.c[i].registered && fx.c[i].want != fx.c[i].def && follows_cmss(&fx.c[i]))
 				apply(&fx.c[i]);
+		if (fx_spdif_at)
+			spdif_taps();
+	}
 }
 
 /* ---- ALSA ---------------------------------------------------------------------------------------------------------- */
+/* Line-In is exposed as one extra enum value; firmware states remain unchanged. */
+static bool source_has_line(const struct fx_ctl *c)
+{
+	return fx_line_added && !c->slider && !c->raw && !c->boolean &&
+	       !strcmp(c->name, FX_REC_SOURCE) && c->n_states < FX_MAX_ENUM;
+}
+
+static bool source_has_spdif(const struct fx_ctl *c)
+{
+	return fx_spdif_added && !c->slider && !c->raw && !c->boolean &&
+	       !strcmp(c->name, FX_REC_SOURCE) &&
+	       c->n_states + source_has_line(c) < FX_MAX_ENUM;
+}
+
+static void rec_source_notify(unsigned int mask)
+{
+	const struct fx_ctl *c = find(FX_REC_SOURCE);
+
+	if (c && c->kctl)
+		snd_ctl_notify(fx.atc->card, mask, &c->kctl->id);
+}
+
+static void line_notify(void)
+{
+	if (fx_line_kctl)
+		snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &fx_line_kctl->id);
+}
+
 static int fx_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 {
 	const char *names[FX_MAX_ENUM];
@@ -1345,6 +1408,10 @@ static int fx_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 	n = min_t(u32, c->n_states, FX_MAX_ENUM);
 	for (unsigned int k = 0; k < n; k++)
 		names[k] = c->st[k].label;
+	if (source_has_line(c))
+		names[n++] = "Line-In";
+	if (source_has_spdif(c))
+		names[n++] = "S/PDIF";
 	r = snd_ctl_enum_info(ui, 1, n, names);
 	mutex_unlock(&fx.lock);
 	return r;
@@ -1365,7 +1432,9 @@ static int fx_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	} else if (c->slider || c->boolean)
 		uv->value.integer.value[0] = c->want;
 	else
-		uv->value.enumerated.item[0] = c->want;
+		uv->value.enumerated.item[0] = source_has_spdif(c) && spdif_selected() ?
+			c->n_states + source_has_line(c) :
+			source_has_line(c) && fx_line_want ? c->n_states : c->want;
 	mutex_unlock(&fx.lock);
 	return 0;
 }
@@ -1407,8 +1476,50 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		v = !!uv->value.integer.value[0];
 	else
 		v = uv->value.enumerated.item[0];
+	if (source_has_spdif(c) && v == c->n_states + source_has_line(c)) {
+		r = spdif_request(true);		/* (chosen but silent: tries again) */
+		if (r > 0)
+			spdif_notify();
+		goto out;
+	}
+	if (source_has_line(c) && v == c->n_states) {
+		r = line_request(true);
+		if (r > 0)
+			line_notify();
+		goto out;
+	}
 	if (v >= c->n_states) {
 		r = -EINVAL;
+		goto out;
+	}
+	/* Explicitly selecting Mic or What U Hear exits either capture override,
+	 * including a selection equal to the underlying firmware state. */
+	if (!strcmp(c->name, FX_REC_SOURCE) && (source_has_line(c) || source_has_spdif(c))) {
+		bool changed = v != c->want || fx_line_want || spdif_selected();
+
+		if (!changed) {
+			r = 0;
+			goto out;
+		}
+		c->want = v;
+		if (fx_spdif_resume) {			/* chosen before the DSP is back from sleep: the load applies it */
+			WRITE_ONCE(fx_spdif_resume, false);
+			spdif_notify();
+		}
+		if (fx_line_want) {
+			r = line_request(false);
+			if (r < 0)
+				goto out;
+			if (r > 0)
+				line_notify();
+		}
+		if (fx_spdif_at) {
+			spdif_rx_stop(false);
+			spdif_notify();
+		}
+		if (fx.live && !fx.mismatch)
+			apply(c);
+		r = 1;
 		goto out;
 	}
 	/* a preset or room replaces a custom EAX room; an EQ preset or level writes the bank again: a computed bank (RAW) must
@@ -1551,7 +1662,7 @@ static bool fx_mic_gated, fx_tap_ok;
 #define FX_LINE_DB_MIN	(-12)
 #define FX_LINE_DB_MAX	24
 static const DECLARE_TLV_DB_SCALE(fx_line_tlv, FX_LINE_DB_MIN * 100, 100, 0);
-static bool fx_line_want;		/* the switch */
+
 static int fx_line_db;			/* the line's ADC gain, dB */
 static bool fx_line_adc;		/* the ADC was last set to the line by us (a frozen driver's load can't set it back) */
 static bool fx_rec_ok;			/* this firmware's recorder and rear converters as above (mic_layout_ok) */
@@ -1718,6 +1829,197 @@ static void line_taps(void)
 	/* plain reads (the Mic state's form, fx_rec_ok), not the load's words: in ent51 those are What U Hear's */
 	for (int i = 0; i < 8; i++)
 		amop_wr(tap_addr(i), 0x70000001 | (((i < 4 ? 0x181 : 0x191) + 0x400 * (i & 3)) << 4), 0);
+}
+
+/* Native XP Titanium port 0, observed 48 kHz consumer PCM. Keep the
+ * existing AIM list. Not written: 0x1b542c / 0x1b5610, which Windows sets after the
+ * receiver's start - event and interrupt ENABLES (ha20x22k.sys), we have no handler.
+ * Enable the transmitter only after the playback converter starts. */
+static void spdif_tx_start(void)
+{
+	if (!fx_spdif.output || fx_spdif_tx_at)
+		return;
+	fx_spdif_tx_saved[0] = rd(0x1b5400);
+	fx_spdif_tx_saved[1] = rd(0x1b5408);
+	fx_spdif_tx_saved[2] = rd(0x1b540c);
+	if (fx_spdif_tx_saved[0] == 0xffffffff || fx_spdif_tx_saved[1] == 0xffffffff ||
+	    fx_spdif_tx_saved[2] == 0xffffffff)
+		return;
+	wr(0x1b5400, 0x01000000);
+	wr(0x1b5408, 0x02109204);
+	wr(0x1b540c, 0x0000000b);
+	wr(0x1b5400, 0x01000001);
+	fx_spdif_tx_at = true;
+	dev_info(fx.atc->card->dev, "X-Fi 20K2: experimental S/PDIF TX (48 kHz PCM)\n");
+}
+
+/*
+ * S/PDIF In's receiver also on while S/PDIF is not recorded (2026-12-23, user: 'maybe even a sense for SPDIF-in'), as Windows
+ * keeps it (0x1b5410 = 0x1010001 from its start on): only then does its status say whether a signal arrives, 0x1b5414 bit 8 =
+ * locked. Seen on the card: 0x10100 / 0x11100 / 0x10103 with a signal, 0x10000 / 0x10002 / 0x10003 without. No clock tracker,
+ * no input map entry: nothing in the loads (hp, ent51, ent71) reads this receiver's places until spdif_rx_start.
+ * Under fx.lock; off again before a (re)load or sleep (spdif_stop).
+ */
+static bool fx_spdif_idle;
+static u32 fx_spdif_idle_saved;
+static void spdif_idle_start(void)
+{
+	u32 v;
+
+	if (!fx_spdif.input || fx_spdif_idle || fx_spdif_at)
+		return;
+	v = rd(0x1b5410);
+	if (v == 0xffffffff)
+		return;
+	fx_spdif_idle_saved = v;
+	wr(0x1b5410, v & ~1u);
+	wr(0x1b5410, 0x01010001);
+	WRITE_ONCE(fx_spdif_idle, true);
+}
+
+static void spdif_taps(void)
+{
+	for (int i = 0; i < 8; i++)
+		amop_wr(tap_addr(i), ct_spdif_tap(2, i), 0);
+}
+
+/*
+ * The input's converters 2/3 (left / right) started over (2026-12-22): the load arms them (CTL 0x524 / 0x124: waiting for a clock)
+ * while the receiver is off and its clock tracking points elsewhere. Windows arms them only after both are on (XP trace
+ * 20261127_221212, 34 s), the plain driver enables them after its SRT too (ctatc.c atc_connect_dai). Windows' own restart, as it
+ * does at any time while sound plays and as the load has it: stop, take the pair out of the enables, positions, arm, enable all
+ * pairs together (which changes nothing for the ones that run).
+ */
+#define FX_SRC(n)	(0x1A0000 + 0x100 * (n))
+#define FX_SRC_IP	0x1A102C	/* converters 0-31: pending bits, written back = cleared */
+#define FX_SRC_ENB	0x1A282C	/* converters 0-31: enables */
+#define FX_SRC_ENBSTAT	0x1A202C	/* bit 0: a joint enable is still being carried out */
+#define FX_SRC_ENBSA	0x1A232C	/* joint enable, a bit per group */
+static int spdif_arm(void)
+{
+	static const u32 ctl[2] = { 0x524, 0x124 };
+	u32 st = 1;
+
+	/* a joint enable still running, and it never ends: out before anything is touched (Codex recheck A3) */
+	for (int i = 0; i < 100 && (st & 1); i++) {
+		st = rd(FX_SRC_ENBSTAT);
+		if (st == 0xffffffff)
+			return -ENODEV;
+		if (st & 1)
+			udelay(10);
+	}
+	if (st & 1)
+		return -ETIMEDOUT;
+	st = 1;
+
+	for (u32 n = 2; n < 4; n++) {
+		wr(FX_SRC_IP, 1u << n);
+		wr(FX_SRC(n), 0);
+	}
+	for (int i = 0; i < 100 && (st & 1); i++) {
+		st = rd(FX_SRC_ENBSTAT);
+		if (st == 0xffffffff)
+			return -ENODEV;
+		if (st & 1)
+			udelay(10);
+	}
+	if (st & 1)
+		return -ETIMEDOUT;		/* an enable that never ends: not into it, sound may be playing (Codex review A3) */
+	wr(FX_SRC_ENB, ~(3u << 2));
+	for (u32 n = 2; n < 4; n++) {
+		wr(FX_SRC(n) + 0x10, 0x200);		/* CA */
+		wr(FX_SRC(n) + 0x14, 0);		/* CF */
+		wr(FX_SRC(n) + 0x18, 0);		/* SA */
+		wr(FX_SRC(n) + 0x1C, 0x1000);		/* LA */
+		wr(FX_SRC(n) + 0x04, 0x200);		/* CCR */
+		wr(FX_SRC(n), ctl[n - 2]);
+	}
+	wr(FX_SRC_ENBSA, 0xffffffff);
+	return 0;
+}
+
+/* the receiver, its routes and its clock tracker as they were before spdif_rx_start */
+static void spdif_rx_undo(void)
+{
+	wr(0x1b5410, fx_spdif_rx_saved[0] & ~1u);
+	for (unsigned int i = 0; i < 16; i++)
+		amop_wr(ct_spdif_ingress_addr(true, 2, i), fx_spdif.ingress[i], 0);
+	wr(0x1b5420, fx_spdif_rx_saved[1]);
+	wr(0x1b5410, fx_spdif_rx_saved[0]);
+}
+
+static int spdif_rx_start(void)
+{
+	int e;
+
+	fx_spdif_rx_saved[0] = rd(0x1b5410);
+	fx_spdif_rx_saved[1] = rd(0x1b5420);
+	if (fx_spdif_rx_saved[0] == 0xffffffff || fx_spdif_rx_saved[1] == 0xffffffff)
+		return -ENODEV;
+	/* Only the verified optical input AMOP operands change, only while
+	 * capturing S/PDIF. Older firmware files work without rebuilding.
+	 * LO and HI, as every AMOP change (the front-mic block); HI is 0 (ct_spdif_check).
+	 * Then Windows' order: receiver, its clock tracking (SRT) on converters 2/3, the converters. */
+	wr(0x1b5410, fx_spdif_rx_saved[0] & ~1u);
+	for (unsigned int i = 0; i < 16; i++)
+		amop_wr(ct_spdif_ingress_addr(true, 2, i),
+			with_x(fx_spdif.ingress[i], 0x005 + 0x80 * (i / 8) + 0x100 * (i % 8)), 0);
+	wr(0x1b5410, 0x01010001);
+	wr(0x1b5420, 0x10000000);
+	wr(0x1b5420, 0x11020203);
+	e = spdif_arm();
+	if (e) {
+		if (e != -ENODEV)		/* (gone: nothing to put back) */
+			spdif_rx_undo();
+		return e;
+	}
+	fx_spdif_at = true;
+	spdif_taps();
+	rec_mic_publish();
+	/* what the receiver sees (Windows reads the status too: 0x10000 in every trace, none had a cable); a converter's low
+	 * digit goes from 4 (waiting for a clock) to 5 when it runs, as the mic's */
+	msleep(50);
+	dev_info(fx.atc->card->dev, "X-Fi 20K2: experimental S/PDIF RX port 0: receiver status %#x, converters 2/3 %#x %#x\n",
+		 rd(0x1b5414), rd(FX_SRC(2)), rd(FX_SRC(3)));
+	return 0;
+}
+
+/* fx.lock held. No writes when the card reads all ones. Restore before
+ * a reload/start, so neither the temporary RX nor TX affects startup. */
+static void spdif_rx_stop(bool restore_rec)
+{
+	if (!fx_spdif_at)
+		return;
+	fx_spdif_at = false;
+	if (!fx.gone && rd(0x1b5410) != 0xffffffff) {
+		const struct fx_ctl *c = find(FX_REC_SOURCE);
+
+		if (restore_rec && c)
+			state_write(c, c->want);
+		spdif_rx_undo();
+	}
+	rec_mic_publish();
+}
+
+static void spdif_stop(bool restore_rec)
+{
+	bool was_on = fx_spdif_at;
+
+	spdif_rx_stop(restore_rec);
+	if (was_on && !fx.gone) {
+		spdif_notify();
+		rec_source_notify(SNDRV_CTL_EVENT_MASK_VALUE);
+	}
+	if (fx_spdif_idle && !fx.gone && rd(0x1b5410) != 0xffffffff)
+		wr(0x1b5410, fx_spdif_idle_saved);
+	WRITE_ONCE(fx_spdif_idle, false);
+	if (fx_spdif_tx_at && !fx.gone && rd(0x1b5400) != 0xffffffff) {
+		wr(0x1b5400, fx_spdif_tx_saved[0] & ~1u);
+		wr(0x1b5408, fx_spdif_tx_saved[1]);
+		wr(0x1b540c, fx_spdif_tx_saved[2]);
+		wr(0x1b5400, fx_spdif_tx_saved[0]);
+	}
+	fx_spdif_tx_at = false;
 }
 
 /* under fx.lock, fx.live, fx_mic_ok, fx_rec_ok; sleeps (I2C). The mic chain stays at 0 while the ADC changes inputs. */
@@ -1946,7 +2248,7 @@ static int ttest_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	mutex_lock(&fx.lock);
 	if (v == fx_tap_test)
 		e = 0;				/* off while off: nothing to undo (Codex B8: it rewrote the Mic AMOPs under What U Hear) */
-	else if (!fx.live || !fx_mic_ok || (v && (!fx_tap_ok || !rec_source_mic() || fx_line_at)) || (v == 2 && !fx_stream_ready))
+	else if (!fx.live || !fx_mic_ok || fx_spdif_at || (v && (!fx_tap_ok || !rec_source_mic() || fx_line_at)) || (v == 2 && !fx_stream_ready))
 		e = -EBUSY;			/* only on hp's Mic recording source, whose AMOPs these are (not Line-In's); the front tap with a running stream */
 	else {
 		WRITE_ONCE(fx_tap_test, v);
@@ -2127,6 +2429,43 @@ static const struct snd_kcontrol_new fx_hp_jack_ctl = {
 	.get = hp_jack_get,
 };
 
+/*
+ * "Jack Inputs" (read-only, iface CARD: not in alsamixer; 2026-12-23, user: a plug diagram in the tray, as Creative's console
+ * has): the GPIO inputs as the poll below read them, bit n = input n, -1 = not read yet. Windows' driver (ha20x22k.sys
+ * 0x5c857) senses the four speaker jacks on one input each, next to 13 / 8 / 7 (front headphones, front mic, rear mic/line).
+ * All inputs, as the tray knows which is which: only GPIO_CTRL's outputs (0xd802) are left out. Above them the optical jacks,
+ * which have no plug sense: S/PDIF In's receiver on and locked on a signal, S/PDIF Out sending.
+ */
+#define FX_JACK_INPUTS	(0xffff & ~0xd802)
+#define FX_JACK_SPDIF_SIGNAL	(1 << 16)
+#define FX_JACK_SPDIF_RX	(1 << 17)
+#define FX_JACK_SPDIF_TX	(1 << 18)
+static int fx_jack_in = -1;
+static struct snd_kcontrol *fx_jack_in_kctl;
+
+static int jack_in_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	ui->count = 1;
+	ui->value.integer.min = -1;
+	ui->value.integer.max = 0x7ffff;
+	return 0;
+}
+
+static int jack_in_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(fx_jack_in);
+	return 0;
+}
+
+static const struct snd_kcontrol_new fx_jack_in_ctl = {
+	.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+	.name = "Jack Inputs",
+	.access = SNDRV_CTL_ELEM_ACCESS_READ,
+	.info = jack_in_info,
+	.get = jack_in_get,
+};
+
 static const struct snd_kcontrol_new fx_ovr_ctl;	/* below, with its callbacks */
 
 void ct_w2fx_jack_create(struct ct_atc *atc)
@@ -2144,19 +2483,53 @@ void ct_w2fx_jack_create(struct ct_atc *atc)
 	WRITE_ONCE(fx_front_off, false);
 	if (snd_ctl_add(atc->card, snd_ctl_new1(&fx_ovr_ctl, NULL)))	/* (frees it on failure; NULL = -EINVAL) */
 		dev_warn(atc->card->dev, "X-Fi 20K2: Rear Override control not created\n");
+	WRITE_ONCE(fx_jack_in, -1);
+	k = snd_ctl_new1(&fx_jack_in_ctl, NULL);
+	if (snd_ctl_add(atc->card, k))
+		dev_warn(atc->card->dev, "X-Fi 20K2: Jack Inputs control not created\n");
+	else
+		fx_jack_in_kctl = k;
+}
+
+/* no DSP, no poll: the last pins would stay on show (Codex review B2) */
+static void jack_in_unknown(void)
+{
+	if (READ_ONCE(fx_jack_in) == -1)
+		return;
+	WRITE_ONCE(fx_jack_in, -1);
+	if (fx_jack_in_kctl)
+		snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &fx_jack_in_kctl->id);
 }
 
 static void jack_fn(struct work_struct *w)
 {
-	u32 d;
+	u32 d, rx = 0;
 	bool on;
-	int fj, plug, rj;
+	int fj, plug, rj, in;
 
 	if (!fx.atc || READ_ONCE(fx.gone) || !READ_ONCE(fx.live))
 		return;
 	d = ct20k2_gpio_data(fx.atc->hw);
-	if (d == 0xFFFFFFFF)
+	if (d == 0xFFFFFFFF) {
+		jack_in_unknown();
 		return;				/* the card stopped answering: no more polls */
+	}
+	in = d & FX_JACK_INPUTS;
+	if (READ_ONCE(fx_spdif_idle)) {
+		rx = rd(0x1b5414);
+		if (rx != 0xFFFFFFFF)
+			in |= FX_JACK_SPDIF_RX | (rx & (1 << 8) ? FX_JACK_SPDIF_SIGNAL : 0);
+	}
+	if (READ_ONCE(fx_spdif_tx_at))
+		in |= FX_JACK_SPDIF_TX;
+	if (in != READ_ONCE(fx_jack_in)) {
+		if ((in ^ READ_ONCE(fx_jack_in)) & (FX_JACK_SPDIF_RX | FX_JACK_SPDIF_SIGNAL) && in & FX_JACK_SPDIF_RX)
+			dev_info(fx.atc->card->dev, "X-Fi 20K2: S/PDIF In: %s (receiver status %#x)\n",
+				 in & FX_JACK_SPDIF_SIGNAL ? "a signal" : "no signal", rx);
+		WRITE_ONCE(fx_jack_in, in);
+		if (fx_jack_in_kctl)
+			snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &fx_jack_in_kctl->id);
+	}
 	if (!(d & (1 << 13)) != READ_ONCE(fx_hp_jack)) {	/* input 13 low = front headphones in */
 		WRITE_ONCE(fx_hp_jack, !(d & (1 << 13)));
 		if (fx_hp_jack_kctl)
@@ -2197,7 +2570,7 @@ static void jack_fn(struct work_struct *w)
 		dev_info(fx.atc->card->dev, "X-Fi 20K2: rear mic jack %s\n", rj ? "in use" : "empty");
 	}
 	jack_auto();
-	schedule_delayed_work(&jack_work, msecs_to_jiffies(FX_JACK_MS));
+	queue_delayed_work(CT_SYSTEM_WQ, &jack_work, msecs_to_jiffies(FX_JACK_MS));
 }
 
 static int mute_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
@@ -2214,7 +2587,7 @@ static int mute_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		return 0;
 	WRITE_ONCE(fx_auto_mute, v);
 	if (fx.atc && !READ_ONCE(fx.gone) && READ_ONCE(fx.live))
-		mod_delayed_work(system_wq, &jack_work, 0);
+		mod_delayed_work(CT_SYSTEM_WQ, &jack_work, 0);
 	return 1;
 }
 
@@ -2229,7 +2602,7 @@ static void ovr_fn(struct work_struct *w)
 		return;
 	WRITE_ONCE(fx_rear_ovr_on, true);
 	if (fx.atc && !READ_ONCE(fx.gone) && READ_ONCE(fx.live))
-		mod_delayed_work(system_wq, &jack_work, 0);
+		mod_delayed_work(CT_SYSTEM_WQ, &jack_work, 0);
 }
 static DECLARE_DELAYED_WORK(ovr_work, ovr_fn);
 
@@ -2240,7 +2613,7 @@ static void front_on_fn(struct work_struct *w)
 		return;
 	WRITE_ONCE(fx_front_off, false);
 	if (fx.atc && !READ_ONCE(fx.gone) && READ_ONCE(fx.live))
-		mod_delayed_work(system_wq, &jack_work, 0);
+		mod_delayed_work(CT_SYSTEM_WQ, &jack_work, 0);
 }
 static DECLARE_DELAYED_WORK(front_on_work, front_on_fn);
 
@@ -2251,7 +2624,7 @@ static void ovr_apply_now(void)
 
 	if (!fx.atc || READ_ONCE(fx.gone) || !READ_ONCE(fx.live))
 		return;
-	mod_delayed_work(system_wq, &jack_work, 0);
+	mod_delayed_work(CT_SYSTEM_WQ, &jack_work, 0);
 	flush_delayed_work(&jack_work);
 	if ((spk == 1 && fx_spk_on == 0) || (fhp == 1 && fx_fhp_on == 0))	/* only when an output just went off */
 		msleep(FX_OVR_SETTLE_MS);
@@ -2278,7 +2651,7 @@ static int ovr_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			WRITE_ONCE(fx_front_off, true);
 			ovr_apply_now();
 		}
-		mod_delayed_work(system_wq, &ovr_work, msecs_to_jiffies(FX_OVR_ON_MS));
+		mod_delayed_work(CT_SYSTEM_WQ, &ovr_work, msecs_to_jiffies(FX_OVR_ON_MS));
 		return 1;
 	}
 	cancel_delayed_work(&ovr_work);	/* Front Headphones: the speakers muted now, the front panel after the volume */
@@ -2287,7 +2660,7 @@ static int ovr_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		ovr_apply_now();
 	}
 	if (READ_ONCE(fx_front_off))
-		mod_delayed_work(system_wq, &front_on_work, msecs_to_jiffies(FX_FRONT_ON_MS));
+		mod_delayed_work(CT_SYSTEM_WQ, &front_on_work, msecs_to_jiffies(FX_FRONT_ON_MS));
 	return 1;
 }
 
@@ -2315,20 +2688,39 @@ static int line_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	return 0;
 }
 
+/* Shared by the ALSA enum and the compatibility switch; fx.lock held. */
+static int line_request(bool on)
+{
+	if (fx.gone)
+		return -ENODEV;
+	if (on && fx.live && (!fx_mic_ok || !fx_rec_ok))
+		return -EBUSY;
+	if (on && spdif_selected()) {
+		WRITE_ONCE(fx_spdif_resume, false);
+		spdif_rx_stop(true);
+		spdif_notify();
+	}
+	if (on == fx_line_want)
+		return 0;
+	WRITE_ONCE(fx_line_want, on);
+	if (fx.live && fx_mic_ok && fx_rec_ok)
+		line_set(on);
+	return 1;
+}
+
 static int line_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
-	bool v = !!uv->value.integer.value[0];
-	int e = 1;
+	int e;
 
 	if (!fx.atc)
 		return -ENODEV;
 	mutex_lock(&fx.lock);
-	if (v == fx_line_want)
-		e = 0;
-	else {
-		WRITE_ONCE(fx_line_want, v);	/* also without a DSP: the next load applies it */
-		if (fx.live && fx_mic_ok && fx_rec_ok && !fx.gone)
-			line_set(v);
+	e = line_request(!!uv->value.integer.value[0]);
+	if (e > 0) {
+		const struct fx_ctl *c = find(FX_REC_SOURCE);
+
+		if (c && c->kctl)
+			snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_VALUE, &c->kctl->id);
 	}
 	mutex_unlock(&fx.lock);
 	return e;
@@ -2340,6 +2732,99 @@ static const struct snd_kcontrol_new fx_line_ctl = {
 	.info = snd_ctl_boolean_mono_info,
 	.get = line_get,
 	.put = line_put,
+};
+
+static int spdif_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(fx_spdif_at) || READ_ONCE(fx_spdif_resume);
+	return 0;
+}
+
+/* the input itself, on; fx.lock held */
+static int spdif_on(void)
+{
+	int e;
+
+	if (!fx.live || fx.gone || !fx_stream_ready || !fx_spdif.input || !fx_rec_ok || !fx_mic_ok || fx_tap_test)
+		return -EBUSY;
+	if (fx_line_want || fx_line_at) {
+		e = line_request(false);
+		if (e < 0)
+			return e;
+		if (e > 0)
+			line_notify();
+	}
+	return spdif_rx_start();
+}
+
+/* Shared by the enum and compatibility switch; fx.lock held. */
+static int spdif_request(bool on)
+{
+	int e;
+
+	/* Chosen while the DSP is being loaded: remembered as Line-In is, on once it runs (ct_w2fx_stream_started; if it can't be:
+	 * ct_w2fx_spdif_settle). Around every sleep the desktop session loses the sound devices for a moment (the NVIDIA driver's
+	 * screen switch); PipeWire then sets the card up afresh during the resume's load - first the best port, Mic, which ends the
+	 * wish kept by the driver, then the user's. That was refused here: the mic after every sleep (2026-12-23, user's test). */
+	if (on && fx_spdif_added && !fx.gone && !(fx.live && fx_stream_ready)) {
+		if (fx_spdif_resume)
+			return 0;
+		if (fx_line_want && line_request(false) > 0)
+			line_notify();
+		WRITE_ONCE(fx_spdif_resume, true);
+		return 1;
+	}
+	if (on == fx_spdif_at)
+		return 0;
+	if (on) {
+		bool was = spdif_selected();
+
+		e = spdif_on();
+		/* not started: still chosen, and silent, not the mic. The put says 'changed', no error: the source IS another one now
+		 * (Codex recheck R3: an error, and the desktop kept showing the old input, which recorded nothing any more) */
+		WRITE_ONCE(fx_spdif_resume, e && !fx.gone && fx_spdif_added);
+		if (e) {
+			if (!fx_spdif_resume)
+				return e;
+			dev_warn(fx.atc->card->dev, "X-Fi 20K2: S/PDIF capture did not start (%d) - recording silence until an input is picked\n", e);
+			return !was;
+		}
+	} else {
+		if (!fx.live || fx.gone)
+			return -EBUSY;
+		spdif_rx_stop(true);
+	}
+	if (find(FX_EAX_REC))
+		eax_route();
+	return 1;
+}
+
+static int spdif_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	bool on = !!uv->value.integer.value[0];
+	int e;
+
+	if (!fx.atc)
+		return -ENODEV;
+	mutex_lock(&fx.lock);
+	if (fx_spdif_resume && !on) {		/* chosen but not running: off = it doesn't come back */
+		e = 1;
+		WRITE_ONCE(fx_spdif_resume, false);
+	} else
+		e = spdif_request(on);
+	if (e > 0)
+		rec_source_notify(SNDRV_CTL_EVENT_MASK_VALUE);
+	mutex_unlock(&fx.lock);
+	return e;
+}
+
+static const struct snd_kcontrol_new fx_spdif_ctl = {
+	/* Compatibility / boot reset only: the capture enum is the mixer UI. */
+	.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+	.name = "DSP S/PDIF Capture Switch",
+	.info = snd_ctl_boolean_mono_info,
+	.get = spdif_get,
+	.put = spdif_put,
 };
 
 static int linevol_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
@@ -2387,7 +2872,6 @@ static const struct snd_kcontrol_new fx_linevol_ctl = {
 	.put = linevol_put,
 	.tlv = { .p = fx_line_tlv },
 };
-static bool fx_line_added;
 
 /* the two Line-In controls, both or neither: PipeWire's Line In port needs the switch, the tray's row the level. Codex recheck
  * 77301A6E #3: the switch went first and counted as done, so a failed level left the port without its level for good. Now the
@@ -2409,7 +2893,17 @@ static unsigned int line_register(void)
 		dev_warn(fx.atc->card->dev, "X-Fi 20K2: the Line-In switch could not be added - no Line-In until the next load\n");
 		return 0;
 	}
+	mutex_lock(&fx.lock);
+	fx_line_kctl = s;
 	fx_line_added = true;
+	{
+		const struct fx_ctl *c = find(FX_REC_SOURCE);
+
+		if (c && c->kctl)
+			snd_ctl_notify(fx.atc->card, SNDRV_CTL_EVENT_MASK_INFO | SNDRV_CTL_EVENT_MASK_VALUE,
+				       &c->kctl->id);
+	}
+	mutex_unlock(&fx.lock);
 	return 2;
 }
 
@@ -2770,11 +3264,17 @@ static int parse(const u8 *d, size_t size, size_t off, u32 count, struct fx_ctl 
 	return 0;
 }
 
-void ct_w2fx_offline(void)
+void ct_w2fx_offline(bool dead)
 {
 	if (!fx.atc)
 		return;
 	mutex_lock(&fx.lock);
+	if (dead) {
+		fx_spdif_at = fx_spdif_tx_at = false;
+		WRITE_ONCE(fx_spdif_idle, false);
+		rec_mic_publish();
+	} else
+		spdif_stop(false);
 	fx.live = false;
 	fx_stream_ready = false;
 	fx_rx5_route = false;			/* the load rewrites the routing; io_quiet switches receiver 5 off */
@@ -2784,9 +3284,39 @@ void ct_w2fx_offline(void)
 	ct_legacy_controls(fx.atc->card, true);	/* (re)load, halt, suspend: the original mixer active again until a load ends */
 	cancel_delayed_work_sync(&bass_work);
 	cancel_delayed_work_sync(&jack_work);
+	jack_in_unknown();
 	cancel_delayed_work_sync(&xover_work);
 	cancel_work_sync(&surround_work);
 	cancel_work_sync(&capture_work);
+}
+
+/* before a sleep (ct_wm20k2_suspend): S/PDIF stays chosen, the next load starts it again (none after this sleep: silent till then) */
+void ct_w2fx_suspend(void)
+{
+	if (!fx.atc)
+		return;
+	mutex_lock(&fx.lock);
+	if (fx_spdif_at)
+		WRITE_ONCE(fx_spdif_resume, true);
+	mutex_unlock(&fx.lock);
+	ct_w2fx_offline(false);
+}
+
+/* the load after a sleep is over (or did not start) and S/PDIF is not back: say so. It stays chosen and silent (fx_spdif_resume) */
+void ct_w2fx_spdif_settle(void)
+{
+	if (!fx.atc)
+		return;
+	mutex_lock(&fx.lock);
+	if (fx_spdif_resume && !(fx.live && fx_stream_ready))	/* (else spdif_request said it) */
+		dev_warn(fx.atc->card->dev, "X-Fi 20K2: no DSP, so no S/PDIF capture: recording silence until it runs or an input is picked\n");
+	mutex_unlock(&fx.lock);
+}
+
+/* ct_w2rec.c (softirq): the DSP records again after a sleep but S/PDIF is not on yet - silence, never the mic instead */
+bool ct_w2fx_rec_hold(void)
+{
+	return READ_ONCE(fx_spdif_resume);
 }
 
 /*
@@ -2944,6 +3474,9 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 	}
 	/* the mic layout with the table, before 'live' (Codex B8: published after it, a put in between used the old graph's data) */
 	fx_mic_ok = fx.atc->hw->model == CTSB0880 && mic_layout_ok(d, off);
+	fx_spdif = (struct ct_spdif_layout){ };
+	if (winmode_spdif && fx.atc->hw->model == CTSB0880)
+		ct_spdif_check(&fx_spdif, d, off, true, 2);
 	fx_tap_test = 0;				/* the load wrote the 'Mic' AMOPs back */
 	fx_line_at = false;				/* ... and selected the mic ADC (a frozen driver's load can't: fx_line_adc) */
 	fx.live = !fx.mismatch;
@@ -3053,6 +3586,18 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 	}
 	if (!fx_line_added && fx_mic_ok && fx_rec_ok)
 		added += line_register();
+	if (!fx_spdif_added && fx_spdif.input && fx_mic_ok && fx_rec_ok) {
+		struct snd_kcontrol *k = snd_ctl_new1(&fx_spdif_ctl, NULL);
+
+		if (k && !snd_ctl_add(fx.atc->card, k)) {
+			mutex_lock(&fx.lock);
+			fx_spdif_kctl = k;
+			fx_spdif_added = true;
+			rec_source_notify(SNDRV_CTL_EVENT_MASK_INFO | SNDRV_CTL_EVENT_MASK_VALUE);
+			mutex_unlock(&fx.lock);
+			added++;
+		}
+	}
 	if (!fx_inuse_added && fx_mic_ok) {
 		struct snd_kcontrol *k = snd_ctl_new1(&fx_inuse_ctl, NULL);
 
@@ -3074,7 +3619,7 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 		fx_auto_seen = -1;
 		mutex_unlock(&fx.lock);
 		if (READ_ONCE(fx.live))
-			mod_delayed_work(system_wq, &jack_work, 0);
+			mod_delayed_work(CT_SYSTEM_WQ, &jack_work, 0);
 	}
 
 	for (unsigned int i = 0; i < fx.n && !fx.mismatch; i++) {
@@ -3082,7 +3627,9 @@ int ct_w2fx_loaded(const u8 *d, size_t size, size_t off, u32 count)
 		struct snd_kcontrol_new kn = {
 			.iface = c->raw || ct_fw_ctl_hidden(c->name) ? SNDRV_CTL_ELEM_IFACE_CARD :
 				 SNDRV_CTL_ELEM_IFACE_MIXER,	/* RAW and the hidden ones: not in alsamixer */
-			.name = c->name,
+			/* ALSA simple mixer strips the Capture Enum suffix and puts it in F4. */
+			.name = !strcmp(c->name, FX_REC_SOURCE) ?
+				"DSP Recording Source Capture Enum" : c->name,
 			.info = fx_info,
 			.get = fx_get,
 			.put = fx_put,
@@ -3142,8 +3689,14 @@ void ct_w2fx_stream_started(void)
 		return;
 	mutex_lock(&fx.lock);
 	fx_stream_ready = true;
+	if (fx.live && !fx.gone) {
+		spdif_tx_start();
+		spdif_idle_start();			/* (before S/PDIF comes back after a sleep, below) */
+	}
 	if (fx.live && fx_mic_ok && (fx_mic_front || fx_route_test))	/* the load left the rear mic (Line-In: nothing, mic_apply) */
 		mic_apply(fx_mic_front);
+	if (fx_spdif_resume)			/* back from a sleep (an error: ct_w2fx_spdif_settle says so) */
+		spdif_request(true);
 	mutex_unlock(&fx.lock);
 }
 
@@ -3153,6 +3706,7 @@ void ct_w2fx_stream_stopping(void)
 	if (!fx.atc)
 		return;
 	mutex_lock(&fx.lock);
+	spdif_stop(fx.live);
 	fx_stream_ready = false;
 	if (fx_rx5_route && fx_mic_ok && !fx.gone) {
 		if (fx_tap_test == 2) {		/* the front tap holds receiver 5 too */
@@ -3185,6 +3739,7 @@ void ct_w2fx_free(void)
 	if (!fx.atc)
 		return;
 	mutex_lock(&fx.lock);
+	spdif_stop(false);
 	fx.live = false;
 	fx.gone = true;
 	WRITE_ONCE(fx_route_in, false);
@@ -3206,6 +3761,8 @@ void ct_w2fx_free(void)
 	WRITE_ONCE(fx_rear_ovr_on, false);
 	WRITE_ONCE(fx_front_off, false);
 	fx_hp_jack_kctl = NULL;			/* (the control goes with the card; the poll is stopped) */
+	fx_jack_in_kctl = NULL;
+	fx_jack_in = -1;
 	fx_hp_jack = false;
 	mutex_lock(&fx.lock);
 	for (unsigned int i = 0; i < fx.n; i++)
@@ -3227,6 +3784,10 @@ void ct_w2fx_free(void)
 	svm_pg = 0;
 	mm_fit = false;
 	fx_mic_ok = fx_tap_ok = fx_front_on = fx_mic_gated = fx_stream_ready = fx_rx5_route = false;
+	fx_spdif_at = fx_spdif_tx_at = fx_spdif_added = fx_spdif_resume = false;
+	fx_spdif_kctl = NULL;
+	fx_spdif = (struct ct_spdif_layout){ };
+	fx_line_kctl = NULL;
 	fx_rec_ok = fx_line_at = fx_line_added = false;	/* (want, level and fx_line_adc stay: the card's ADC, the user's choice) */
 	fx_tap_test = 0;
 	fx_route_test = 0;			/* a diagnostic route must not carry over to the next card (Codex recheck B3) */

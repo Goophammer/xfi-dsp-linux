@@ -23,6 +23,7 @@
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include "ctatc.h"
+#include "ct_tick.h"
 #include "ct_wm20k2.h"
 #include "ct_w2play.h"
 #include "ct_w2fx.h"
@@ -214,8 +215,11 @@ static enum hrtimer_restart w2play_tick(struct hrtimer *t)
 	unsigned long flags;
 	bool elapsed, xrun;
 
+	/* A pause and its release can both come while an older run of this function still works (the trigger can't wait for it). The
+	 * timer is then queued again, and moving a queued timer's time breaks the kernel's timer queue. So under the lock: the
+	 * start queues it, and a run that finds it queued leaves it alone; the next time is set before the lock is given back. */
 	spin_lock_irqsave(&p->lock, flags);
-	if (!p->running || !p->ss) {
+	if (!p->running || !p->ss || hrtimer_is_queued(t)) {
 		spin_unlock_irqrestore(&p->lock, flags);
 		return HRTIMER_NORESTART;
 	}
@@ -225,14 +229,15 @@ static enum hrtimer_restart w2play_tick(struct hrtimer *t)
 	elapsed = p->elapsed;
 	xrun = p->xrun;
 	p->xrun = false;
+	if (!xrun)
+		hrtimer_forward_now(t, ns_to_ktime((u64)(w2play_period_us ? w2play_period_us : 2000) * 1000));
 	spin_unlock_irqrestore(&p->lock, flags);
 	if (xrun) {				/* the mode changed under an open stream: make the client notice (Codex B9) */
-		snd_pcm_stop_xrun(p->ss);	/* the trigger only try-cancels this timer: no deadlock */
+		ct_tick_tell(p->ss, t, true);
 		return HRTIMER_NORESTART;
 	}
 	if (elapsed)
-		snd_pcm_period_elapsed(p->ss);
-	hrtimer_forward_now(t, ns_to_ktime((u64)(w2play_period_us ? w2play_period_us : 2000) * 1000));
+		ct_tick_tell(p->ss, t, false);
 	return HRTIMER_RESTART;
 }
 
@@ -304,8 +309,8 @@ static int w2play_trigger(struct snd_pcm_substream *ss, int cmd)
 		p->surround = false;
 		p->t0 = ktime_get();
 		p->running = true;
+		hrtimer_start(&p->timer, ns_to_ktime((u64)w2play_period_us * 1000), HRTIMER_MODE_REL_SOFT);	/* locked: see the tick */
 		spin_unlock_irqrestore(&p->lock, flags);
-		hrtimer_start(&p->timer, ns_to_ktime((u64)w2play_period_us * 1000), HRTIMER_MODE_REL_SOFT);
 		dev_info(dev, "X-Fi 20K2 DSP playback: started (%u ch, lead %u frames, tick %u us)\n",
 			 p->ch, w2play_lead_frames, w2play_period_us);
 		return 0;

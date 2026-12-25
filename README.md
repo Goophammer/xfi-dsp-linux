@@ -11,16 +11,17 @@ The normal Linux driver plays sound through the X-Fi but leaves its DSP unused. 
 
 ## Feature status
 
-Two modes. You pick one, and the tray app switches between them without a reboot:
+Three modes. You pick one, and the tray app switches between them without a reboot:
 
 | Mode | For | Input from apps |
 |---|---|---|
 | `hp` | Headphones or stereo speakers: 7.1 downmixed by CMSS-3D, with EAX rooms and voice effects | up to 7.1 |
 | `ent51` | 5.1 speakers, with subwoofer, EAX rooms, CMSS-3D Xpand/Surround on the card | up to 5.1 |
+| `ent71` | 7.1 speakers, identical to 5.1 with additional side speakers (20K1 cards need [four-contact plugs](INSTALL.md)) | up to 7.1 |
 
-Both are Creative's Entertainment Mode. The stereo speaker mode `ent` was dropped: `hp` with CMSS-3D for Speakers gives its spread, with EAX, voice effects and 7.1 input on top.
+All are Creative's Entertainment Mode. The stereo speaker mode `ent` was dropped: `hp` with CMSS-3D for Speakers gives its spread, with EAX, voice effects and 7.1 input on top.
 
-Rows that name a mode apply only to it; the others apply to all.
+Rows that name a mode apply only to it; the others apply to all. What is said about `ent51` applies to `ent71` too.
 
 | Feature | Status |
 |---|---|
@@ -44,16 +45,19 @@ Rows that name a mode apply only to it; the others apply to all.
 | Stereo output on the green jack | ✅ |
 | Front panel header (your PC case's headphone and mic jacks) | ✅ |
 | Muting speakers when front panel headphones are plugged in | ✅ |
+| Which jacks have something plugged in, and whether S/PDIF In gets a signal (tray, Jacks tab; X-Fi Titanium) | ✅ |
 | Taskbar volume, controlling the DSP | ✅ |
 | Channel levels: how loud each channel of a game or movie plays, with a test noise per channel (tray, Channels tab) | ✅ |
 | 5.1 speakers with subwoofer: Bass Redirection, crossover 10-200 Hz (mode `ent51`) | ✅ |
+| 7.1 speakers with subwoofer, the same effects (mode `ent71`) | ✅ (tested on the X-Fi Titanium and the XtremeGamer) |
 | **Recording** | |
 | Microphone recording and Mic Monitor, with its own level (-40 to 0 dB, as Windows' slider) | ✅ |
 | Nine voice effects for recordings, calls and Mic Monitor: pitch, frequency shift, ring modulator, vocal morpher, chorus, flanger, auto wah, distortion, parametric EQ (mode `hp`, [see Voice effects](#voice-effects)) | ✅ \* |
 | EAX in microphone recordings and calls, or only in Mic Monitor (mode `hp`) | ✅ |
 | Mic Boost | ✅ |
 | What U Hear (record everything you hear), with its own level slider in `hp` and `ent51` (in `ent51` front left/right only) | ✅ |
-| Line-In (X-Fi Titanium only)| ✅ |
+| Line-In (X-Fi Titanium, SB073x, SB046x) | ✅ |
+| S/PDIF stereo PCM input and output on SB0880 (experimental; untested on 20K1), see [S/PDIF](docs/CONTROLS.md#spdif) | ✅ |
 | **System** | |
 | Sleep and resume | ✅ |
 | Automatic rebuild after kernel updates (DKMS) | ✅ |
@@ -61,8 +65,7 @@ Rows that name a mode apply only to it; the others apply to all.
 | CMSS-3D test in the tray app (mode `hp`) | ✅ |
 | Switching between the modes in the tray app, without a reboot | ✅ |
 | **Not done** | |
-| 4.1 and 7.1 speakers | ❌ |
-| Digital input and output (S/PDIF, optical) | ❌ |
+| 4.1 speakers | ❌ |
 | Dolby Digital Live and DTS Connect | ❌ |
 | MIDI: the card's SoundFont synthesizer and MIDI ports | ❌ |
 | The X-Fi I/O Drive | ❌ |
@@ -73,8 +76,8 @@ Rows that name a mode apply only to it; the others apply to all.
 
 - **An X-Fi card**, one of:
   - **20K1:** tested on the Sound Blaster X-Fi XtremeGamer (SB073x), PCI `1102:0005`, subsystem `1102:0031`. The SB0460 XtremeMusic (subsystem `1102:0021`) has community-tested playback/effects and model-specific mic and mute support. Experimental: SB055x (`0022`, `002f`) has GPIO-based mic/line selection, Mic Boost and Auto-Mute. Eight other SB046x subsystems (`0023`, `0025`, `0026`, `0027`, `0028`, `002c`, `002d`, `002e`) use the matching SB0460 profile. These are untested on hardware.
-  - **20K2, X-Fi Titanium:** the Titanium Fatal1ty, PCI `1102:000b`, subsystem `1102:0043`: revision 03 (Champion) is tested, revision 04 (Professional) gets the same card memory settings but hasn't been tested.
-    - Other SB0880 boards (subsystems `0041`, `0042`, or `0043` with another revision) can **try experimental DSP support** (`sudo env XFI_ANY_BOARD=1 ...` answers yes, `=0` no). RAM settings are selected from the hardware straps (4–64 MiB, types 0/2/3); unknown controller states and unsuitable RAM are refused. Untested: the DSP may not start, or the card may hang the PC until a full power-off. Save your work before trying.
+  - **20K2, X-Fi Titanium:** the Titanium Fatal1ty, PCI `1102:000b`, subsystem `1102:0043`: revision 03 (Champion) is tested, revision 04 (Professional) gets the same card memory settings but hasn't been tested. Subsystem `1102:0042` revision 04 is reported working by a user ([#10](https://github.com/Goophammer/xfi-dsp-linux/issues/10)).
+    - Other SB0880 boards (subsystems `0041`, `0044`, `0045`, `0046`, `0048`, or `0042` and `0043` with another revision) can **try experimental DSP support** (`sudo env XFI_ANY_BOARD=1 ...` answers yes, `=0` no). RAM settings are selected from the hardware straps (4–64 MiB, types 0/2/3); unknown controller states and unsuitable RAM are refused. Untested: the DSP may not start, or the card may hang the PC until a full power-off. Save your work before trying.
     - Other Titanium subsystems, Titanium HD and OEM models remain in normal sound card mode pending RAM and audio routing qualification. Reports help ([Help wanted](#help-wanted)).
 - **Linux 7.0 or newer recommended.** An SB0460 community report also used Arch Linux 6.18 LTS; compatibility with other older kernels is not established.
 - **PipeWire with WirePlumber**
@@ -107,7 +110,7 @@ Full instructions are in **[INSTALL.md](INSTALL.md)**. The test in step 5 closes
    cd xfi-dsp-linux
    ```
 2. Download [Creative's X-Fi driver installer](https://support.creative.com/downloads/download.aspx?nDownloadId=100271), version 2.30.0012, and drop it into `creative/`.
-3. Install the build tools and your kernel's headers.
+3. Install the [build tools and other prerequisites](INSTALL.md#2-install-the-build-tools-once).
 4. Build. This also unpacks the two files it needs from the installer:
    ```bash
    ./build.sh
@@ -116,7 +119,7 @@ Full instructions are in **[INSTALL.md](INSTALL.md)**. The test in step 5 closes
    ```bash
    ./src/xfi_test.sh
    ```
-6. Install permanently. This installs both modes and starts in `hp`; the tray app switches between them:
+6. Install permanently. This installs all modes and starts in `hp`; the tray app switches between them:
    ```bash
    sudo ./src/xfi_dsp_install.sh install-dkms
    ```
@@ -129,7 +132,7 @@ On a Titanium, reboot after step 6: its driver can only be replaced with a power
 - **Several effects at once can clip,** and so can Bass Boost on music that already has a lot of bass, or CMSS-3D near Surround in `hp` (it gets louder there). Lower the level or the volume.
 - **Music and games in `hp`:** the driver notices what plays. A game's surround goes to CMSS-3D's speakers around you. On stereo (music, stereo-only games) the Stereo Envelopment slider sets how far it is spread around you; on surround the slider does nothing.
 - **What U Hear in voice chat** lets other people hear everything you hear, including their own voices.
-- **What U Hear can clip** when several effects make the sound louder than full scale. In `hp`, turn its level down (Microphone tab). Turn effects off when you play a recording back, or they are applied a second time.
+- **What U Hear can clip** when several effects make the sound louder than full scale. In `hp`, turn its level down (Recording tab). Turn effects off when you play a recording back, or they are applied a second time.
 
 ### On SB055x (experimental)
 
@@ -137,9 +140,9 @@ On a Titanium, reboot after step 6: its driver can only be replaced with a power
 
 ### On the X-Fi Titanium
 
-- **Both modes**, switched from the tray in about 10 seconds without reloading the driver.
-- **Line-In** (Microphone tab: Record from **Line-In**, or the input port *Line In* in your desktop's sound settings): the rear pink jack becomes a stereo line input for a phone, a player, a console or another PC. The mic is off while it is chosen. *Line-In Monitor* plays it on the card while it is recorded, about 20 ms late: fine for music, too late to play an instrument live.
-- **Front panel:** the headphone jack works, and so does the front mic. **Mic jack: Auto** (Microphone tab, the default) records from the front mic while something is plugged into it and from the rear jack otherwise; **Rear** or **Front** picks one by hand. For the front mic **Mic Boost** sets its level, as the card has no analog boost for it.
+- **All modes**, switched from the tray in about 10 seconds without reloading the driver.
+- **Line-In** (Recording tab: Record from **Line-In**, or the input port *Line In* in your desktop's sound settings): the card's mic jack (the FlexiJack) becomes a stereo line input for a phone, a player, a console or another PC. The mic is off while it is chosen. *Line-In Monitor* plays it on the card while it is recorded, about 20 ms late: fine for music, too late to play an instrument live.
+- **Front panel:** the headphone jack works, and so does the front mic. **Mic jack: Auto** (Recording tab, the default) records from the front mic while something is plugged into it and from the rear jack otherwise; **Rear** or **Front** picks one by hand. For the front mic **Mic Boost** sets its level, as the card has no analog boost for it.
 - **Sleep and wake** work. **Updating the driver needs a power cycle**: the Titanium only resets without power, so a plain reload leaves it silent. Reboot, or use `sudo ./src/xfi_dsp_install.sh reload` (a short S3 sleep: press a key once the screen is dark, or it wakes by itself after about 15 seconds; it refuses on PCs without S3).
 
 ### Known problems
@@ -175,7 +178,7 @@ The recipes in this project hold those hardware register values, and refer to th
 If you have an X-Fi, especially a different model, please open an issue with:
 
 - card model, distro, kernel version (`uname -r`), PCI slot or adapter
-- project version/commit, mode (`hp` or `ent51`), what works and what doesn't
+- project version/commit, mode (`hp`, `ent51` or `ent71`), what works and what doesn't
 - output of:
 
   ```bash

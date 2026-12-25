@@ -4,7 +4,7 @@
 # Installed to /usr/local/sbin/xfi-dsp-mode by xfi_dsp_install.sh, with every mode's firmware and its helpers in
 # /usr/local/share/xfi-dsp. Runs as root: the tray app calls it through pkexec, and a polkit rule
 # (/etc/polkit-1/rules.d/49-xfi-dsp.rules) lets the user who installed it do that without a password.
-#   xfi-dsp-mode hp|ent51
+#   xfi-dsp-mode hp|ent51|ent71		(ent71 = 7.1 speakers; 20K1 cards: tested on the XtremeGamer only)
 # Takes about 10 s: WirePlumber stops (apps keep running, PipeWire moves their sound back after), the card is reset, the installed driver loaded again, the DSP started in the new
 # mode, then the PipeWire output set up for it (7.1 or 5.1). A program that uses the X-Fi directly (not through PipeWire)
 # must be closed first: the switch is refused while one has it open.
@@ -12,10 +12,10 @@ set -u
 S=/usr/local/share/xfi-dsp
 M=${1:-}
 case "$M" in
-hp|ent51) ;;
+hp|ent51|ent71) ;;
 enthp) M=hp ;;		# its name until 2026-11-25
 ent) M=hp ;;		# dropped 2026-11-26: hp's CMSS-3D for: Speakers does what it did
-*) echo "usage: xfi-dsp-mode hp|ent51"; exit 1 ;;
+*) echo "usage: xfi-dsp-mode hp|ent51|ent71"; exit 1 ;;
 esac
 [ "$(id -u)" = 0 ] || { echo "run as root: pkexec xfi-dsp-mode $M"; exit 1; }
 
@@ -30,6 +30,9 @@ forget_port_pick() {
 	return 0
 }
 
+# one switch (or reload) at a time, both cards: a second one would unload or load the driver under the first
+exec 9>/run/xfi-dsp-mode.lock && flock -n 9 || { echo "another mode switch is running - try again"; exit 1; }
+
 # ---- X-Fi Titanium (2026-11-29): the other firmware IN the running driver - no reload (a Titanium needs a power cycle for
 # that); ~10 s of silence; the mode is saved only once it runs; PipeWire as for the XtremeGamer -------------------------------
 W2=/sys/kernel/xfi_dsp/winmode20k2
@@ -37,8 +40,7 @@ if [ -w "$W2" ] && [ ! -e /sys/kernel/xfi_dsp/winmode ]; then
 	[ -f "/lib/firmware/ctxfi/xfi20k2-dsp-$M.bin" ] || { echo "/lib/firmware/ctxfi/xfi20k2-dsp-$M.bin missing - install again"; exit 1; }
 	U=$(cat /etc/xfi-dsp-user 2>/dev/null) && [ -n "$U" ] || { echo "/etc/xfi-dsp-user missing - install again"; exit 1; }
 	as_user() { runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$U")" "$@"; }
-	exec 9>/run/xfi-dsp-mode.lock && flock -n 9 || { echo "another mode switch is running - try again"; exit 1; }
-	OLD=$(cat /etc/xfi-dsp-mode 2>/dev/null); case "$OLD" in hp|ent51) ;; *) OLD=hp ;; esac
+	OLD=$(cat /etc/xfi-dsp-mode 2>/dev/null); case "$OLD" in hp|ent51|ent71) ;; *) OLD=hp ;; esac
 	ti_load() {	# $1 = mode; 0 = running in it
 		local s
 		case "$(cat "$W2")" in "[running]"*) echo "a DSP load is running - try again in a moment"; return 1 ;; esac
@@ -52,7 +54,7 @@ if [ -w "$W2" ] && [ ! -e /sys/kernel/xfi_dsp/winmode ]; then
 		( cd "$S" && as_user env XFI_MODE="$1" ./src/xfi_dsp_install.sh pipewire >/dev/null ) ||
 			{ echo "setting up the PipeWire output failed"; ok=1; }
 		sleep 2
-		pw=$(as_user "$S/src/xfi_profile.sh" 2>&1) || { echo "selecting the X-Fi DSP output in PipeWire failed: $pw"; ok=1; }
+		pw=$(as_user "$S/src/xfi_profile.sh" keep-defaults 2>&1) || { echo "selecting the X-Fi DSP output in PipeWire failed: $pw"; ok=1; }
 		return $ok
 	}
 	# WirePlumber off DURING the load (2026-12-04): with it running, PipeWire kept the X-Fi's playback device open and fed
@@ -136,7 +138,16 @@ as_user() { runuser -u "$U" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$U")" "$@
 
 # on failure: the previous mode back (firmware, /etc/xfi-dsp-mode), started again, so the next boot is not left on
 # a mode that failed
-OLD=$(cat /etc/xfi-dsp-mode 2>/dev/null || echo hp)
+# (the mode that RUNS, not the saved one: an install names another there before the reboot, and a failed start then had nothing to go
+# back to - Codex review 2026-12-24 A2. Empty: no DSP, or a driver that doesn't say)
+running_mode() {
+	case "$(cat /sys/kernel/xfi_dsp/winmode 2>/dev/null)" in running*) ;; *) return 0 ;; esac
+	[ "$(cat /sys/kernel/xfi_dsp/channels 2>/dev/null)" != 0 ] || return 0	# its controls are not all there yet
+	if amixer -c XFi cget 'name=DSP Bass Redirection Playback Switch' >/dev/null 2>&1; then
+		case "$(cat /sys/kernel/xfi_dsp/channels 2>/dev/null)" in 6) echo ent51 ;; 8) echo ent71 ;; esac
+	elif amixer -c XFi cget 'name=DSP EAX Preset' >/dev/null 2>&1; then echo hp; fi
+}
+OLD=$(running_mode); [ -n "$OLD" ] || OLD=$(cat /etc/xfi-dsp-mode 2>/dev/null || echo hp)
 case "$OLD" in enthp|gamehp|hp71|ent) OLD=hp ;; esac	# old names (a firmware no longer installed under them)
 ERR=
 # (2026-12-18) ONE gap for the apps, as on the Titanium: WirePlumber stopped here, before the reload, and started once by the
@@ -152,12 +163,18 @@ MASTER=$(amixer -c XFi cget 'name=DSP Master Playback Volume' 2>/dev/null | sed 
 # start with headphones in, until the autostart's alsactl restore turned it on again (2026-12-18)
 AM=$(amixer -c XFi cget 'name=DSP Auto Mute Speakers Playback Switch' 2>/dev/null | sed -n 's/.*: values=\(on\|off\)$/\1/p' | head -1)
 AMARG=; [ "$AM" = on ] && AMARG=winmode_auto_mute=1
+# Preserve the optional experimental S/PDIF disable across 20K1 mode reloads.
+if [ "$(cat /sys/module/snd_ctxfi/parameters/winmode_spdif 2>/dev/null)" = N ]; then
+	AMARG="$AMARG winmode_spdif=0"
+fi
 trap 'as_user systemctl --user start wireplumber 2>/dev/null' EXIT
 as_user systemctl --user stop wireplumber 2>/dev/null
 forget_port_pick
 start() {	# $1 = mode
-	install -m 644 "/lib/firmware/ctxfi/xfi20k1-dsp-$1.bin" /lib/firmware/ctxfi/xfi20k1-dsp.bin || { ERR="installing the firmware failed"; return 1; }
-	echo "$1" > /etc/xfi-dsp-mode
+	# both written beside the old ones first, so a full disk leaves everything as it was
+	local fw=/lib/firmware/ctxfi/xfi20k1-dsp.bin mf=/etc/xfi-dsp-mode
+	{ install -m 644 "/lib/firmware/ctxfi/xfi20k1-dsp-$1.bin" "$fw.new" && echo "$1" > "$mf.new" && mv -f "$fw.new" "$fw" && mv -f "$mf.new" "$mf"; } ||
+		{ rm -f "$fw.new" "$mf.new"; ERR="saving the mode or its firmware failed (disk full?)"; echo "$ERR"; return 1; }
 	echo "== $1: resetting the card and loading the driver"
 	SUDO_USER=$U TESTFW=0 KO="$KO" KEEP_AUDIO_STOPPED=1 INSMOD_ARGS="$AMARG" "$S/rearm.sh" >/dev/null || { ERR="reloading the driver failed (see: journalctl -k)"; echo "$ERR"; return 1; }
 	echo "== starting the DSP"
@@ -169,6 +186,12 @@ start() {	# $1 = mode
 	*) ERR="the DSP is not running ($(cat /sys/kernel/xfi_dsp/winmode 2>/dev/null || echo 'no /sys/kernel/xfi_dsp/winmode'); see: journalctl -k)"
 	   echo "$ERR"; return 1 ;;
 	esac
+	# is it the mode asked for? (its controls come a moment after 'running')
+	local i m=
+	for i in 1 2 3 4 5 6 7 8 9 10; do m=$(running_mode); [ "$m" = "$1" ] && break; sleep 0.3; done
+	if [ "$m" != "$1" ] && { [ -n "$m" ] || [ -e /sys/kernel/xfi_dsp/channels ]; }; then	# (no such file: a driver that can't say)
+		ERR="another firmware started (${m:-the driver does not say which})"; echo "$ERR"; return 1
+	fi
 	NOW=$(amixer -c XFi cget 'name=DSP Master Playback Volume' 2>/dev/null | sed -n 's/.*: values=\([0-9]*\).*/\1/p' | head -1)
 	[ -n "$MASTER" ] && { [ -z "$NOW" ] || [ "$NOW" -gt "$MASTER" ]; } &&
 		amixer -q -c XFi cset 'name=DSP Master Playback Volume' "$MASTER" 2>/dev/null	# never louder than before
@@ -177,7 +200,7 @@ start() {	# $1 = mode
 		{ ERR="setting up the PipeWire output failed"; echo "$ERR"; return 1; }
 	sleep 2
 	# the DSP runs from here: a profile failure is reported (exit 2, as on the Titanium), not a reason to go back
-	PW=$(as_user "$S/src/xfi_profile.sh" 2>&1) || PWFAIL="selecting the X-Fi DSP output in PipeWire failed: $PW"
+	PW=$(as_user "$S/src/xfi_profile.sh" keep-defaults 2>&1) || PWFAIL="selecting the X-Fi DSP output in PipeWire failed: $PW"
 }
 PWFAIL=
 if start "$M"; then

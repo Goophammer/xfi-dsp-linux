@@ -3,8 +3,14 @@
 What works, the tested cards and systems: [README](README.md). This package has no Creative driver files: the firmware is built
 on your PC from Creative's own files (step 1), so `firmware/*.bin` contains Creative's code - keep it to yourself.
 
-Two modes, switched in the tray app without a reboot: `hp` (default; headphones or stereo speakers) and `ent51` (5.1
-speakers: front on the green jack, rear on gray, center and subwoofer on orange).
+Modes, switched in the tray app without a reboot: `hp` (default; headphones or stereo speakers), `ent51` (5.1 speakers:
+front on the green jack, rear on gray - on an X-Fi Titanium on black -, center and subwoofer on orange) and `ent71` (7.1
+speakers: the same jacks plus side speakers, on a Titanium on gray).
+
+**7.1 on the XtremeGamer and other 20K1 cards** (tested on the XtremeGamer; on the others please report). These cards have no jack
+of their own for the side speakers. On the XtremeGamer they are on the fourth contact of the gray (side right) and orange (side left) jack, so you need
+Creative's 7.1 cables or other plugs with four contacts. With ordinary plugs the side speakers stay silent and their sound is
+missing: use `ent51` then.
 
 ## 1. Put the Creative files in place
 
@@ -52,7 +58,7 @@ As your normal user, in this folder:
 ```bash
 ./build.sh
 ```
-This builds the driver and the firmware of both modes. Only one: name it, e.g. `./build.sh ent51`.
+This builds the driver and the firmware of all modes. Only one: name it, e.g. `./build.sh ent51`.
 
 ## 4. Try it (until the next reboot)
 
@@ -81,11 +87,11 @@ installed from NVIDIA's `.run` file was the cause there; use a packaged one, or 
 sudo ./src/xfi_dsp_install.sh install-dkms
 ```
 This installs the driver through DKMS (rebuilt for every new kernel), the firmware, the PipeWire profile, the tray app and
-an autostart service. It starts in `hp` (`sudo env XFI_MODE=ent51 ...` for `ent51`). On Fedora/Nobara it can sit for several
+an autostart service. It starts in `hp` (`sudo env XFI_MODE=ent51 ...` for `ent51`; `ent71` the same way). On Fedora/Nobara it can sit for several
 minutes at "Executing post-transaction command"; let it finish. Then **reboot**.
 
-- **Later updates:** `sudo ./src/xfi_dsp_install.sh reload` instead of a reboot (the PC sleeps in S3 for a moment; press a key
-  if it doesn't wake after about 15 seconds).
+- **Later updates:** `./build.sh` again (driver and firmware), install as above, then `sudo ./src/xfi_dsp_install.sh reload` instead of a reboot. With an X-Fi
+  Titanium the PC sleeps in S3 for a moment (press a key if it doesn't wake after about 15 seconds); an XtremeGamer is reloaded without that. This regenerates the PipeWire profile and replaces a running tray app with the installed one.
 - **Another SB0880 Titanium than the tested board:** the install asks whether to try experimental RAM settings; default no.
 - **Without DKMS:** `install-nodkms` instead of `install-dkms`, for the running kernel only: after a kernel update run
   `./build.sh` and install again.
@@ -105,8 +111,8 @@ add **`modprobe.blacklist=snd_ctxfi`** at the end of the line starting with `lin
 ## Tray app
 
 Started at login (red bars while the DSP runs, grey when it doesn't). Click it for all the effects; it **restores your
-settings after every boot**, which the driver alone doesn't. **Mode** switches between `hp` and `ent51` (about 10 s of
-silence), and each mode keeps its own settings. **Skin** in the icon's right-click menu changes the look. All controls are
+settings after every boot**, which the driver alone doesn't. **Mode** switches between `hp`, `ent51` and `ent71` (about 10 s of
+silence), and each mode keeps its own settings (Mic jack is one for all). **Skin** in the icon's right-click menu changes the look. All controls are
 also in `alsamixer -c XFi` ([list](docs/CONTROLS.md)).
 
 ## Good to know

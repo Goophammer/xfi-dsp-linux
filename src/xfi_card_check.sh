@@ -36,10 +36,16 @@ for d in /sys/bus/pci/devices/*; do
 			esac
 			continue
 		fi
+		if [ "$sv" = 0x1102 ] && [ "$sd" = 0x0042 ] && [ "$rev" = 0x04 ]; then
+			echo "X-Fi Titanium (subsystem 1102:0042, revision 04): supported - reported working (GitHub issue #10)."
+			continue
+		fi
 		echo "NOTE: this X-Fi Titanium (subsystem ${sv#0x}:${sd#0x}) is not a supported board (1102:0043). The driver keeps its"
 		echo "      DSP mode off there: it plays as a plain sound card. RAM and board-specific audio routing are not yet qualified."
-		[ "$sv" = 0x1102 ] && { [ "$sd" = 0x0041 ] || [ "$sd" = 0x0042 ] || [ "$sd" = 0x0045 ]; } &&
-			echo "      It is an SB0880: the install offers experimental strap-selected RAM support (untested)."
+		case "$sv:$sd" in
+		0x1102:0x0041|0x1102:0x0042|0x1102:0x0044|0x1102:0x0045|0x1102:0x0046|0x1102:0x0048)
+			echo "      It is an SB0880: the install offers experimental strap-selected RAM support (untested)." ;;
+		esac
 		echo "      You can help: send the output of 'lspci -nnv -d 1102:000b' and 'journalctl -k -b | grep X-Fi'." ;;
 	esac
 done

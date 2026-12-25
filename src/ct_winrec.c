@@ -26,6 +26,7 @@
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include "ctatc.h"
+#include "ct_tick.h"
 #include "cthw20k1.h"
 #include "ct_dsp_fx.h"
 #include "ct_winmode.h"
@@ -72,7 +73,9 @@ struct winrec {
 	bool sync;			/* take the next valid position as c_last (start, or after a bad read) */
 	snd_pcm_uframes_t hw_ptr, period_acc;
 	u64 frames, ticks, bad;
-	u64 silent;			/* frames of silence delivered since t0 (no recording path) */
+	u64 silent;			/* frames of silence delivered since q0 (no recording path) */
+	ktime_t q0;			/* when that silence began: it can start in the middle of a recording */
+	bool quiet;
 	ktime_t t0;
 };
 
@@ -100,7 +103,8 @@ static int cap_pos(struct winrec *r)
 
 static const struct snd_pcm_hardware winrec_hw = {
 	.info		= SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_BATCH |
-			  SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+			  SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
+			  SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME,
 	.formats	= SNDRV_PCM_FMTBIT_S32_LE,
 	.rates		= SNDRV_PCM_RATE_48000,
 	.rate_min	= 48000,
@@ -123,14 +127,15 @@ static enum hrtimer_restart winrec_tick(struct hrtimer *t)
 	u32 n, i, l, rr, *dst;
 	int c = -1;
 
+	/* locked, and never moved while queued: see winplay_tick */
 	spin_lock_irqsave(&r->lock, flags);
-	if (!r->running || !r->ss) {
+	if (!r->running || !r->ss || hrtimer_is_queued(t)) {
 		spin_unlock_irqrestore(&r->lock, flags);
 		return HRTIMER_NORESTART;
 	}
 	rt = r->ss->runtime;
 	r->ticks++;
-	if (r->loop && ct_winmode_running()) {
+	if (r->loop && ct_winmode_running() && !ct_winmode_rec_hold()) {
 		c = cap_pos(r);
 		if (c == -1) {			/* a position outside the loop now and then: skip this tick */
 			r->bad++;
@@ -143,13 +148,24 @@ static enum hrtimer_restart winrec_tick(struct hrtimer *t)
 		 * No recording path (Windows mode not up, or the card is gone): silence in real time. Signed and capped:
 		 * a negative count once became ~4 billion frames in this timer - a frozen PC for seconds (2026-10-30).
 		 */
-		s64 due = ktime_us_delta(ktime_get(), r->t0) * 48 / 1000 - (s64)r->silent;
+		s64 due;
+
+		if (!r->quiet) {
+			r->quiet = true;
+			r->q0 = ktime_get();
+			r->silent = 0;
+		}
+		due = ktime_us_delta(ktime_get(), r->q0) * 48 / 1000 - (s64)r->silent;
 
 		n = (u32)clamp_t(s64, due, 0, rt->buffer_size);
 		r->silent += n;
 		dst = (u32 *)rt->dma_area;
 		i = 0;
 		goto silence;
+	}
+	if (r->quiet) {				/* back from silence: not what the loop holds from before */
+		r->quiet = false;
+		r->sync = true;
 	}
 	if (r->sync) {
 		r->sync = false;
@@ -195,10 +211,10 @@ silence:
 	}
 	r->frames += n;
 out:
+	hrtimer_forward_now(t, ns_to_ktime((u64)(winrec_period_us ? winrec_period_us : 2000) * 1000));
 	spin_unlock_irqrestore(&r->lock, flags);
 	if (elapsed)
-		snd_pcm_period_elapsed(r->ss);
-	hrtimer_forward_now(t, ns_to_ktime((u64)(winrec_period_us ? winrec_period_us : 2000) * 1000));
+		ct_tick_tell(r->ss, t, false);
 	return HRTIMER_RESTART;
 }
 
@@ -246,15 +262,18 @@ static int winrec_trigger(struct snd_pcm_substream *ss, int cmd)
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
-		c = (r->loop && ct_winmode_running()) ? cap_pos(r) : -2;
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		c = (r->loop && ct_winmode_running() && !ct_winmode_rec_hold()) ? cap_pos(r) : -2;
 		spin_lock_irqsave(&r->lock, flags);
 		r->c_last = c < 0 ? 0 : c;
 		r->sync = c < 0;		/* recording path but no valid position yet: sync on the first good one */
 		r->frames = r->ticks = r->bad = r->silent = 0;
+		r->quiet = false;
 		r->t0 = ktime_get();
 		r->running = true;
+		hrtimer_start(&r->timer, ns_to_ktime((u64)winrec_period_us * 1000), HRTIMER_MODE_REL_SOFT);	/* locked: see the tick */
 		spin_unlock_irqrestore(&r->lock, flags);
-		hrtimer_start(&r->timer, ns_to_ktime((u64)winrec_period_us * 1000), HRTIMER_MODE_REL_SOFT);
 		if (c != -2)
 			dev_info(dev, "X-Fi Windows mic: recording from converter %u loop %#x (%u frames x %u ch)\n",
 				 ct_winmode_cap_src(), r->va, r->nloop, r->nch);
@@ -262,6 +281,8 @@ static int winrec_trigger(struct snd_pcm_substream *ss, int cmd)
 			dev_info(dev, "X-Fi Windows mic: no recording path (Windows mode not running or its firmware has none) - silence\n");
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:		/* (2026-12-23, as GitHub PR 11 on the 20K2) unhandled, the timer ran on into a freed buffer */
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		spin_lock_irqsave(&r->lock, flags);
 		r->running = false;
 		spin_unlock_irqrestore(&r->lock, flags);

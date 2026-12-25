@@ -33,6 +33,7 @@ int ct_winmode_set_master(unsigned int v);	/* -ENOENT: the firmware has none */
 bool ct_winmode_has_master(void);
 void ct_winmode_jack_create(struct ct_atc *atc);	/* 'Front Headphone Jack' (20K1 models with front sense), at card creation */
 bool ct_winmode_running(void);
+bool ct_winmode_rec_hold(void);	/* record silence: S/PDIF is chosen but not running */
 /* a firmware with 7.1 input and a stereo route of its own (hp): ct_winplay tells which kind of sound plays; any context */
 bool ct_winmode_route_input(void);
 void ct_winmode_surround(bool on);

@@ -1,9 +1,10 @@
 #!/bin/bash
 # build.sh - build the X-Fi DSP driver and firmware on THIS computer (no root needed).
-#   ./build.sh               driver (src/snd-ctxfi.ko) + every mode's firmware for both cards: hp and ent51 for the
+#   ./build.sh               driver (src/snd-ctxfi.ko) + every mode's firmware: hp and ent51 for both cards, the
 #                            XtremeGamer (firmware/xfi20k1-dsp-<mode>.bin) and the Titanium (firmware/xfi20k2-dsp-<mode>.bin,
-#                            converted from the XtremeGamer's) - the tray app switches between them
-#   ./build.sh ent51         driver + only the firmwares named (hp, ent51)
+#                            converted from the XtremeGamer's), and ent71 (7.1 speakers, made from ent51) for both
+#                            (20K1: tested on the XtremeGamer only) - the tray app switches between them
+#   ./build.sh ent51         driver + only the firmwares named (hp, ent51, ent71)
 # Needs: Creative's installer or the two Creative driver files in creative/ (see INSTALL.md), python3, make, gcc, kernel headers.
 set -eu
 [ "$(id -u)" != 0 ] || { echo "run ./build.sh WITHOUT sudo (as root it leaves root-owned files in this folder)"; exit 1; }
@@ -11,15 +12,15 @@ cd "$(dirname "$(readlink -f "$0")")"
 MODES=()
 for a in "$@"; do
 	case "$a" in
-	hp|ent51) MODES+=("$a") ;;
+	hp|ent51|ent71) MODES+=("$a") ;;
 	enthp) MODES+=(hp) ;;	# its name until 2026-11-25
 	gamehp|hp71) echo "the Game mode $a was dropped (2026-11-25): building hp"; MODES+=(hp) ;;
 	ent) echo "the stereo speaker mode ent was dropped (2026-11-26): building hp (its CMSS-3D for: Speakers does what ent did)"; MODES+=(hp) ;;
-	all) MODES=(hp ent51) ;;	# the default anyway
-	*) sed -n '2,6p' "$0"; exit 1 ;;
+	all) MODES=(hp ent51 ent71) ;;	# the default anyway
+	*) sed -n '2,7p' "$0"; exit 1 ;;
 	esac
 done
-[ ${#MODES[@]} -gt 0 ] || MODES=(hp ent51)
+[ ${#MODES[@]} -gt 0 ] || MODES=(hp ent51 ent71)
 need() { command -v "$1" >/dev/null || { echo "missing: $1 ($2)"; exit 1; }; }
 need python3 "install python3"
 need make "install make (package: make / build-essential)"
@@ -60,6 +61,14 @@ make -C "$KB" M="$PWD/src" modules
 
 for m in $(printf '%s\n' "${MODES[@]}" | awk '!s[$0]++'); do
 	echo "== building the $m firmware from your Creative files"
+	if [ "$m" = ent71 ]; then	# ent51 with Creative's module for 7.1 speakers, both cards
+		out=firmware/xfi20k1-dsp-$m.bin
+		if ! python3 src/spk_modes.py ent71 > "$out.log" 2>&1; then
+			cat "$out.log"; rm -f "$out.log"
+			echo "the ent71 firmware could not be built"; exit 1
+		fi
+		head -1 "$out.log" | cut -d: -f1,2; rm -f "$out.log"; echo "   Titanium: firmware/xfi20k2-dsp-$m.bin"; continue
+	fi
 	# to a temporary file, the exit status checked (Codex review 2026-11-29: '| head -1' hid a failed generator - 'Done.' after
 	# an error, and a write that broke half-way left a damaged firmware under the real name)
 	out=firmware/xfi20k1-dsp-$m.bin

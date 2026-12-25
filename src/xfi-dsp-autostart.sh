@@ -35,7 +35,7 @@ if [ -w "$W2" ] && [ ! -w "$W" ]; then
 	fi
 	case "$(cat "$W2")" in *"not qualified"*|*"not available"*) log "Titanium: $(cat "$W2") - it plays as a plain sound card"; exit 0 ;; esac
 	case "$(cat "$W2")" in done:*"stream on"*) log "already running: $(cat "$W2")"; exit 0 ;; esac
-	M=$(cat /etc/xfi-dsp-mode 2>/dev/null); case "$M" in hp|ent51) ;; *) M=hp ;; esac
+	M=$(cat /etc/xfi-dsp-mode 2>/dev/null); case "$M" in hp|ent51|ent71) ;; *) M=hp ;; esac
 	[ -f "/lib/firmware/ctxfi/xfi20k2-dsp-$M.bin" ] || { log "no /lib/firmware/ctxfi/xfi20k2-dsp-$M.bin - install again"; exit 1; }
 	# alsactl restores the normal driver's settings when the card appears; that must land BEFORE the load stops the driver's
 	# own writes (2026-11-28: the ADC stayed on line-in)
@@ -57,7 +57,14 @@ if [ -w "$W2" ] && [ ! -w "$W" ]; then
 	*) log "DSP start FAILED: $s"; exit 1 ;;
 	esac
 	# the effects as they were: alsa-state stored every control at shutdown, but at card-add the DSP's did not exist yet
-	alsactl restore XFi 2>/dev/null && log "effect settings restored" || log "no saved effect settings (first boot?)"
+	# (-I: no 'init to defaults' if something does not match; the exit code and the first errors are said - before, any error
+	# read 'no saved effect settings', Codex review 2026-12-23 A7. The tray puts its own settings back at login either way)
+	if ! grep -qs '^state\.XFi {' "${ASOUND_STATE:-/var/lib/alsa/asound.state}"; then log "no saved effect settings (first boot?)"
+	elif E=$(alsactl -I restore XFi 2>&1); then log "effect settings restored"
+	else log "restoring the effect settings failed or was incomplete (alsactl exit code $?): $(printf '%s\n' "$E" | head -3 | tr '\n' ';' | cut -c1-400)"; fi
+	# Digital capture is a temporary experiment, not a saved input selection.
+	amixer -q -c XFi cset iface=CARD,name='DSP S/PDIF Capture Switch' off 2>/dev/null ||
+		amixer -q -c XFi cset name='DSP S/PDIF Capture Switch' off 2>/dev/null
 	# ...except the voice effect: Off after every start, no surprise voice in a call (README; the tray never restores it). The
 	# restore above brought back the one of the last shutdown (2026-12-02: Frequency shifter after a reboot). Off = the chain
 	# empty too (the driver keeps them in step).
@@ -80,6 +87,28 @@ if [ -e "$MARK" ]; then
 fi
 case "$(cat "$W")" in running*|loading*) log "already $(cat "$W")"; exit 0 ;; esac
 
+# after a card swap in this PC (Codex review 2026-12-23 A4): the tray's switch on a Titanium saves the mode, but not this card's
+# firmware file. The PipeWire output is set up again by the
+# tray when it does not fit
+# (firmware first; the saved mode then says what the firmware file IS, also when the wanted one is missing or can't be copied -
+# recheck R1: it was saved either way. No file per mode, an old install: started as it is)
+FWD=${XFI_FWDIR:-/lib/firmware/ctxfi} MF=${XFI_MODEFILE:-/etc/xfi-dsp-mode}
+M=$(cat "$MF" 2>/dev/null); N=$M
+case "$N" in hp|ent51|ent71)
+	if [ -f "$FWD/xfi20k1-dsp-$N.bin" ] && ! cmp -s "$FWD/xfi20k1-dsp-$N.bin" "$FWD/xfi20k1-dsp.bin"; then
+		if install -m 644 "$FWD/xfi20k1-dsp-$N.bin" "$FWD/xfi20k1-dsp.bin.new" && mv -f "$FWD/xfi20k1-dsp.bin.new" "$FWD/xfi20k1-dsp.bin"; then
+			log "another X-Fi was in this PC: firmware set to $N"
+		else
+			rm -f "$FWD/xfi20k1-dsp.bin.new"; log "could not copy the $N firmware (disk full?)"
+		fi
+	fi
+	IS=; for m in "$N" hp ent51 ent71; do [ -n "$IS" ] || ! cmp -s "$FWD/xfi20k1-dsp-$m.bin" "$FWD/xfi20k1-dsp.bin" || IS=$m; done
+	if [ -n "$IS" ] && [ "$IS" != "$M" ]; then
+		if echo "$IS" > "$MF.new" && mv -f "$MF.new" "$MF"; then log "mode $IS (was $M)"
+		else rm -f "$MF.new"; log "could not save the mode $IS - starting it all the same"; fi
+	fi ;;
+esac
+
 { mkdir -p "$(dirname "$MARK")" && date > "$MARK" && sync; } ||
 	{ log "could not write the crash guard $MARK (disk full?) - not starting the DSP this boot"; echo normal > "$W"; exit 1; }
 # systemd stops us on a normal reboot or shutdown; a freeze or power loss can't, so only those leave the marker - unless the
@@ -90,7 +119,11 @@ echo start > "$W" || { rm -f "$MARK"; log "could not start: $(cat "$W")"; exit 1
 for _ in $(seq 240); do
 	s=$(cat "$W")
 	case "$s" in
-	running*) rm -f "$MARK"; sync; log "DSP running"; pw_rescan; exit 0 ;;
+	running*) rm -f "$MARK"; sync; log "DSP running"
+		# 20K1 has no explicit alsactl restore here; still reset the temporary source before rescan.
+		amixer -q -c XFi cset iface=CARD,name='DSP S/PDIF Capture Switch' off 2>/dev/null ||
+		amixer -q -c XFi cset name='DSP S/PDIF Capture Switch' off 2>/dev/null
+		pw_rescan; exit 0 ;;
 	failed*)  rm -f "$MARK"; sync; log "DSP start failed: ${s#failed: }"; exit 1 ;;
 	esac
 	sleep 0.5

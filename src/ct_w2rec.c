@@ -19,6 +19,7 @@
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include "ctatc.h"
+#include "ct_tick.h"
 #include "ct_wm20k2.h"
 #include "ct_w2fx.h"
 #include "ct_w2rec.h"
@@ -46,7 +47,7 @@ struct w2rec {
 	snd_pcm_uframes_t hw_ptr, period_acc;
 	u64 frames, ticks, bad, silent;
 	ktime_t t0;
-	bool elapsed, mono;
+	bool elapsed, mono, hold;
 };
 
 static const struct snd_pcm_hardware w2rec_hw = {
@@ -128,7 +129,7 @@ static int tick_copy(void *ctx, const struct ct_wm20k2_loop *li)
 	for (u32 i = 0; i < n; i++) {
 		const u32 *f = li->loop + (size_t)r->c_last * li->ch;
 
-		put_frame(r, rt, f[l], f[rr]);
+		put_frame(r, rt, r->hold ? 0 : f[l], r->hold ? 0 : f[rr]);
 		if (++r->c_last >= nloop)
 			r->c_last = 0;
 	}
@@ -141,20 +142,22 @@ static enum hrtimer_restart w2rec_tick(struct hrtimer *t)
 	unsigned long flags;
 	bool elapsed;
 
+	/* locked, and never moved while queued: see w2play_tick */
 	spin_lock_irqsave(&r->lock, flags);
-	if (!r->running || !r->ss) {
+	if (!r->running || !r->ss || hrtimer_is_queued(t)) {
 		spin_unlock_irqrestore(&r->lock, flags);
 		return HRTIMER_NORESTART;
 	}
 	r->ticks++;
 	r->elapsed = false;
 	r->mono = w2rec_mono && ct_w2fx_rec_mono();
+	r->hold = ct_w2fx_rec_hold();
 	ct_wm20k2_rec_access(tick_copy, r);
 	elapsed = r->elapsed;
+	hrtimer_forward_now(t, ns_to_ktime((u64)(w2rec_period_us ? w2rec_period_us : 2000) * 1000));
 	spin_unlock_irqrestore(&r->lock, flags);
 	if (elapsed)
-		snd_pcm_period_elapsed(r->ss);
-	hrtimer_forward_now(t, ns_to_ktime((u64)(w2rec_period_us ? w2rec_period_us : 2000) * 1000));
+		ct_tick_tell(r->ss, t, false);
 	return HRTIMER_RESTART;
 }
 
@@ -202,9 +205,9 @@ static int w2rec_trigger(struct snd_pcm_substream *ss, int cmd)
 		r->frames = r->ticks = r->bad = r->silent = 0;
 		r->t0 = ktime_get();
 		r->running = true;
+		hrtimer_start(&r->timer, ns_to_ktime((u64)w2rec_period_us * 1000), HRTIMER_MODE_REL_SOFT);	/* locked: see the tick */
 		spin_unlock_irqrestore(&r->lock, flags);
 		ct_w2fx_capture(true);		/* EAX 'Apply to recording' feeds the voice only now */
-		hrtimer_start(&r->timer, ns_to_ktime((u64)w2rec_period_us * 1000), HRTIMER_MODE_REL_SOFT);
 		dev_info(dev, "X-Fi 20K2 DSP capture: started\n");
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:

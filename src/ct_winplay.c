@@ -27,6 +27,7 @@
 #include <sound/pcm.h>
 #include <sound/tlv.h>
 #include "ctatc.h"
+#include "ct_tick.h"
 #include "cthw20k1.h"
 #include "ct_dsp_fx.h"
 #include "ct_winplay.h"
@@ -143,7 +144,8 @@ static void loop_silence(struct winplay *p)
 static const struct snd_pcm_hardware winplay_hw = {
 	/* BATCH: the position advances in winplay_period_us steps - lets PipeWire/PulseAudio plan their headroom */
 	.info		= SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_BATCH |
-			  SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER,
+			  SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER |
+			  SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME,
 	.formats	= SNDRV_PCM_FMTBIT_S32_LE,
 	.rates		= SNDRV_PCM_RATE_48000,
 	.rate_min	= 48000,
@@ -170,8 +172,11 @@ static enum hrtimer_restart winplay_tick(struct hrtimer *t)
 	bool multi = false;
 	struct ct_chlevel_run lv = { .flat = true };	/* per-channel levels (ct_chlevel.c) */
 
+	/* A pause and its release can both come while an older run of this function still works (the trigger can't wait for it). The
+	 * timer is then queued again, and moving a queued timer's time breaks the kernel's timer queue. So under the lock: the
+	 * start queues it, and a run that finds it queued leaves it alone; the next time is set before the lock is given back. */
 	spin_lock_irqsave(&p->lock, flags);
-	if (!p->running || !p->ss) {
+	if (!p->running || !p->ss || hrtimer_is_queued(t)) {
 		spin_unlock_irqrestore(&p->lock, flags);
 		return HRTIMER_NORESTART;
 	}
@@ -259,10 +264,10 @@ advance:
 		ct_winmode_surround(p->surround);
 	}
 out:
+	hrtimer_forward_now(t, ns_to_ktime((u64)(winplay_period_us ? winplay_period_us : 2000) * 1000));
 	spin_unlock_irqrestore(&p->lock, flags);
 	if (elapsed)
-		snd_pcm_period_elapsed(p->ss);
-	hrtimer_forward_now(t, ns_to_ktime((u64)(winplay_period_us ? winplay_period_us : 2000) * 1000));
+		ct_tick_tell(p->ss, t, false);
 	return HRTIMER_RESTART;
 }
 
@@ -372,8 +377,12 @@ static int winplay_trigger(struct snd_pcm_substream *ss, int cmd)
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
-		c = p->loop ? conv_pos(p) : -1;
-		if (p->loop && c < 0)
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		/* a resume comes without a prepare and before the DSP is loaded again: the re-initialised converter then reads 0, which
+		 * looks like the loop's start, and the stream would stand still. So free-run, winplay_tick takes the loop once it runs */
+		c = p->loop && ct_winmode_running() ? conv_pos(p) : -1;
+		if (p->loop && c < 0 && ct_winmode_running())
 			dev_warn(dev, "X-Fi Windows path: the playback converter is not running inside its loop (CA %#x) - discarding until it is\n",
 				 rd(p, SRC_CA(p)));
 		spin_lock_irqsave(&p->lock, flags);
@@ -387,8 +396,8 @@ static int winplay_trigger(struct snd_pcm_substream *ss, int cmd)
 		p->frames = p->ticks = p->resyncs = p->bad = p->late = 0;
 		p->t0 = ktime_get();
 		p->running = true;
+		hrtimer_start(&p->timer, ns_to_ktime((u64)winplay_period_us * 1000), HRTIMER_MODE_REL_SOFT);	/* locked: see the tick */
 		spin_unlock_irqrestore(&p->lock, flags);
-		hrtimer_start(&p->timer, ns_to_ktime((u64)winplay_period_us * 1000), HRTIMER_MODE_REL_SOFT);
 		if (p->loop)
 			dev_info(dev, "X-Fi Windows path: playing into converter loop %#x..%#x (%u frames), lead %u frames, tick %u us\n",
 				 p->sa, p->la, p->nloop, winplay_lead_frames, winplay_period_us);
@@ -396,6 +405,8 @@ static int winplay_trigger(struct snd_pcm_substream *ss, int cmd)
 			dev_info(dev, "X-Fi Windows path: Windows mode not running - discarding until it is\n");
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:		/* (2026-12-23, as GitHub PR 11 on the 20K2) unhandled, the timer ran on into a freed buffer */
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		spin_lock_irqsave(&p->lock, flags);
 		p->running = false;
 		spin_unlock_irqrestore(&p->lock, flags);
